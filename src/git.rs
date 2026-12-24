@@ -1,0 +1,675 @@
+use std::{
+    path::{Component, Path, PathBuf},
+    process::Command,
+};
+
+use axum::{
+    Json,
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use serde_json::{Value, json};
+
+use crate::ws::AppState;
+
+/// 单侧内容大小上限（512 KiB）：超过后不返回正文，避免把大文件整段送进浏览器。
+const MAX_SIDE_BYTES: u64 = 512 * 1024;
+/// 二进制探测读取的字节数。
+const BINARY_PROBE_BYTES: usize = 8 * 1024;
+
+#[derive(serde::Deserialize)]
+pub struct RepoQuery {
+    pub path: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct DiffQuery {
+    pub path: Option<String>,
+    pub file: Option<String>,
+    pub scope: Option<String>,
+    pub hash: Option<String>,
+    #[serde(rename = "oldPath")]
+    pub old_path: Option<String>,
+}
+
+struct Repo {
+    root: PathBuf,
+    has_head: bool,
+}
+
+fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
+    let mut response = (
+        status,
+        Json(json!({
+            "error": message.into(),
+        })),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+fn json_value(value: Value) -> Response {
+    let mut response = Json(value).into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+fn require_auth(headers: &HeaderMap, state: &AppState) -> Result<(), Response> {
+    if crate::authorized(headers, &state.token) {
+        Ok(())
+    } else {
+        Err(api_error(StatusCode::UNAUTHORIZED, "配对码无效"))
+    }
+}
+
+fn run_git(root: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        // 后台查询不取得可选的锁（例如刷新索引），也不应等待终端输入或运行钩子/编辑器。
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", ":")
+        .args(["-c", "log.showSignature=false"])
+        .args(args)
+        .output()
+}
+
+fn open_repo(state: &AppState, raw_path: Option<&str>) -> Result<Repo, Response> {
+    let requested = raw_path
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "缺少仓库路径"))?;
+    let canonical = PathBuf::from(requested)
+        .canonicalize()
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "目录不存在或无法访问"))?;
+    if !canonical.starts_with(&state.home) || !canonical.is_dir() {
+        return Err(api_error(StatusCode::FORBIDDEN, "只能访问主目录下的项目"));
+    }
+    let output = run_git(&canonical, &["rev-parse", "--show-toplevel"])
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("无法执行 git：{error}")))?;
+    if !output.status.success() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "该目录不是 Git 仓库"));
+    }
+    let root_text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let root = PathBuf::from(root_text)
+        .canonicalize()
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "无法解析仓库根目录"))?;
+    if !root.starts_with(&state.home) {
+        return Err(api_error(StatusCode::FORBIDDEN, "仓库根目录不在允许范围内"));
+    }
+    let has_head = run_git(&root, &["rev-parse", "--verify", "HEAD"])
+        .ok()
+        .is_some_and(|output| output.status.success());
+    Ok(Repo { root, has_head })
+}
+
+/// 将客户端给出的仓库相对路径规范化为绝对路径，并拒绝绝对路径、`..` 和符号链接逃逸。
+fn resolve_file(repo: &Repo, raw: &str) -> Result<(String, PathBuf), Response> {
+    if raw.is_empty() || raw.len() > 4096 || raw.contains('\0') {
+        return Err(api_error(StatusCode::BAD_REQUEST, "文件路径无效"));
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "文件路径必须是仓库相对路径"));
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(api_error(StatusCode::BAD_REQUEST, "文件路径越界"));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "文件路径无效"));
+    }
+    let relative = normalized
+        .to_str()
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "文件路径必须是 UTF-8"))?
+        .to_string();
+    if relative.starts_with(".git/") || relative == ".git" {
+        return Err(api_error(StatusCode::FORBIDDEN, "不允许访问 .git 内部文件"));
+    }
+
+    let absolute = repo.root.join(&normalized);
+    // 逐个检查已有路径段：工作区中指向仓库外的符号链接不能作为比较来源读取。
+    let mut cursor = repo.root.clone();
+    for part in normalized.components() {
+        cursor.push(part);
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(api_error(StatusCode::FORBIDDEN, "不支持通过符号链接读取仓库外文件"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => return Err(api_error(StatusCode::BAD_REQUEST, "无法读取文件路径")),
+        }
+    }
+    let parent_ok = match absolute.parent() {
+        Some(parent) if parent.exists() => parent
+            .canonicalize()
+            .map(|canonical| canonical.starts_with(&repo.root))
+            .unwrap_or(false),
+        Some(_) => true,
+        None => false,
+    };
+    if !parent_ok {
+        return Err(api_error(StatusCode::FORBIDDEN, "文件路径越界"));
+    }
+    Ok((relative, absolute))
+}
+
+fn read_worktree_file(absolute: &Path) -> Result<Vec<u8>, Response> {
+    let metadata = std::fs::symlink_metadata(absolute).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            api_error(StatusCode::NOT_FOUND, "文件已在工作区中被删除或移动")
+        } else {
+            api_error(StatusCode::BAD_REQUEST, "无法读取工作区文件")
+        }
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(api_error(StatusCode::FORBIDDEN, "不支持读取符号链接内容"));
+    }
+    if metadata.is_dir() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "目标是目录，无法作为文本比较"));
+    }
+    if metadata.len() > MAX_SIDE_BYTES {
+        return Err(api_error(StatusCode::PAYLOAD_TOO_LARGE, "文件超过 512 KiB，无法在浏览器中比较"));
+    }
+    std::fs::read(absolute).map_err(|_| api_error(StatusCode::BAD_REQUEST, "无法读取工作区文件"))
+}
+
+/// 读取某个版本中的文件内容；文件在该版本中不存在时返回 `None`。
+fn read_git_object(repo: &Repo, spec: &str) -> Result<Option<Vec<u8>>, Response> {
+    let output = run_git(&repo.root, &["cat-file", "blob", spec])
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "无法执行 git cat-file"))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    if output.stdout.len() as u64 > MAX_SIDE_BYTES {
+        return Err(api_error(StatusCode::PAYLOAD_TOO_LARGE, "文件超过 512 KiB，无法在浏览器中比较"));
+    }
+    Ok(Some(output.stdout))
+}
+
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(BINARY_PROBE_BYTES).any(|byte| *byte == 0)
+}
+
+fn decode_text(bytes: &[u8]) -> Option<String> {
+    if is_binary(bytes) {
+        return None;
+    }
+    String::from_utf8(bytes.to_vec()).ok()
+}
+
+fn human_label(status: &str) -> &'static str {
+    match status {
+        "untracked" => "未跟踪",
+        "added" => "新增",
+        "deleted" => "删除",
+        "renamed" => "重命名",
+        "conflicted" => "冲突",
+        _ => "修改",
+    }
+}
+
+/// 把 porcelain v2 的 XY 两位字母归并为界面使用的状态。
+fn status_label(old_status: char, new_status: char) -> &'static str {
+    match (old_status, new_status) {
+        ('?', '?') => "untracked",
+        ('U', _) | (_, 'U') => "conflicted",
+        ('A', _) | (_, 'A') => "added",
+        ('D', _) | (_, 'D') => "deleted",
+        ('R', _) | ('C', _) | (_, 'R') | (_, 'C') => "renamed",
+        _ => "modified",
+    }
+}
+
+fn legacy_kind(status: &str) -> &'static str {
+    match status {
+        "untracked" => "added",
+        "added" => "added",
+        "deleted" => "deleted",
+        "renamed" => "renamed",
+        _ => "modified",
+    }
+}
+
+fn branch_name(repo: &Repo) -> Option<String> {
+    let output = run_git(&repo.root, &["symbolic-ref", "--short", "-q", "HEAD"]).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+pub async fn git_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<RepoQuery>,
+) -> Response {
+    if let Err(response) = require_auth(&headers, &state) {
+        return response;
+    }
+    let repo = match open_repo(&state, query.path.as_deref()) {
+        Ok(repo) => repo,
+        Err(response) => {
+            // 非 Git 目录不是接口错误：前端需要区分“不是仓库”和“无法访问”。
+            if response.status() == StatusCode::BAD_REQUEST {
+                return json_value(json!({
+                    "root": null,
+                    "branch": null,
+                    "hasHead": false,
+                    "isRepo": false,
+                    "changes": [],
+                    "staged": [],
+                    "files": [],
+                }));
+            }
+            return response;
+        }
+    };
+    let root_text = repo.root.to_string_lossy().to_string();
+    let output = match run_git(
+        &repo.root,
+        &["status", "--porcelain=v2", "-z", "--untracked-files=all"],
+    ) {
+        Ok(output) => output,
+        Err(_) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "无法执行 git status"),
+    };
+    if !output.status.success() {
+        return api_error(StatusCode::BAD_REQUEST, "无法读取 Git 状态");
+    }
+
+    let mut changes = Vec::new();
+    let mut staged = Vec::new();
+    let mut legacy = Vec::new();
+    let mut records = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty());
+    while let Some(record) = records.next() {
+        let text = String::from_utf8_lossy(record);
+        if text.starts_with("# ") {
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix("? ") {
+            // `--untracked-files=all` 列出具体文件；去掉可能的目录标记即可。
+            let file = rest.trim_end_matches('/').to_string();
+            changes.push(json!({
+                "path": file,
+                "status": "untracked",
+                "label": human_label("untracked"),
+                "code": "??",
+                "staged": false,
+                "origPath": null,
+            }));
+            legacy.push(json!({
+                "path": file,
+                "status": "added",
+                "code": "??",
+                "staged": false,
+                "state": "untracked",
+            }));
+            continue;
+        }
+        if text.starts_with("u ") {
+            // u XY sub m1 m2 m3 mW h1 h2 h3 path
+            let fields: Vec<&str> = text.splitn(11, ' ').collect();
+            if fields.len() < 11 {
+                continue;
+            }
+            let file = fields[10].to_string();
+            let xy = fields[1];
+            changes.push(json!({
+                "path": file,
+                "status": "conflicted",
+                "label": human_label("conflicted"),
+                "code": xy,
+                "staged": false,
+                "origPath": null,
+            }));
+            legacy.push(json!({
+                "path": file,
+                "status": "modified",
+                "code": xy,
+                "staged": false,
+            }));
+            continue;
+        }
+        let (kind, rest) = if let Some(rest) = text.strip_prefix("1 ") {
+            (1, rest)
+        } else if let Some(rest) = text.strip_prefix("2 ") {
+            (2, rest)
+        } else {
+            continue;
+        };
+        let field_count = if kind == 2 { 9 } else { 8 };
+        let parts: Vec<&str> = rest.splitn(field_count, ' ').collect();
+        if parts.len() < field_count {
+            continue;
+        }
+        let xy = parts[0];
+        let mut chars = xy.chars();
+        let old_status = chars.next().unwrap_or('.');
+        let new_status = chars.next().unwrap_or('.');
+        let file = parts[field_count - 1].to_string();
+        let orig_path = if kind == 2 {
+            records.next().map(|value| String::from_utf8_lossy(value).to_string())
+        } else {
+            None
+        };
+        let staged_flag = old_status != '.' && old_status != '?';
+        let unstaged_flag = new_status != '.' && new_status != '?';
+        if staged_flag {
+            let label = status_label(old_status, '.');
+            staged.push(json!({
+                "path": file,
+                "status": label,
+                "label": human_label(label),
+                "code": xy,
+                "staged": true,
+                "origPath": orig_path,
+            }));
+        }
+        if unstaged_flag {
+            let label = status_label('.', new_status);
+            changes.push(json!({
+                "path": file,
+                "status": label,
+                "label": human_label(label),
+                "code": xy,
+                "staged": false,
+                "origPath": orig_path,
+            }));
+        }
+        let shown = status_label(old_status, new_status);
+        legacy.push(json!({
+            "path": file,
+            "status": legacy_kind(shown),
+            "code": xy,
+            "staged": staged_flag && !unstaged_flag,
+        }));
+    }
+
+    json_value(json!({
+        "root": root_text,
+        "isRepo": true,
+        "branch": branch_name(&repo),
+        "hasHead": repo.has_head,
+        "changes": changes,
+        "staged": staged,
+        "files": legacy,
+    }))
+}
+
+/// 组合差异响应的公共部分；旧内容与新内容都为空时仍会返回，由前端显示“没有差异”。
+fn diff_payload(old_content: Option<Vec<u8>>, new_content: Option<Vec<u8>>, mut meta: Value) -> Response {
+    let old_binary = old_content.as_deref().is_some_and(is_binary);
+    let new_binary = new_content.as_deref().is_some_and(is_binary);
+    let binary = old_binary || new_binary;
+    let old_size = old_content.as_ref().map(Vec::len);
+    let new_size = new_content.as_ref().map(Vec::len);
+    if let Some(object) = meta.as_object_mut() {
+        object.insert("binary".into(), json!(binary));
+        object.insert("oldSize".into(), json!(old_size));
+        object.insert("newSize".into(), json!(new_size));
+        if binary {
+            object.insert("oldText".into(), Value::Null);
+            object.insert("newText".into(), Value::Null);
+        } else {
+            let old_text = old_content
+                .as_deref()
+                .and_then(decode_text)
+                .unwrap_or_default();
+            let new_text = new_content
+                .as_deref()
+                .and_then(decode_text)
+                .unwrap_or_default();
+            object.insert("oldText".into(), json!(old_text));
+            object.insert("newText".into(), json!(new_text));
+            // 不是二进制但无法按 UTF-8 解码时，两侧文字会退化为空，标记出来让前端提示。
+            let lossy = old_content.as_deref().is_some_and(|bytes| decode_text(bytes).is_none())
+                || new_content.as_deref().is_some_and(|bytes| decode_text(bytes).is_none());
+            object.insert("unreadableEncoding".into(), json!(lossy));
+        }
+    }
+    json_value(meta)
+}
+
+/// 单个工作区文件的差异：
+/// - `scope=unstaged`（默认）比较暂存区与工作区，适用于「更改」分组；未跟踪文件原始侧为空；
+/// - `scope=staged` 比较 HEAD 与暂存区，适用于「暂存的更改」分组；
+/// - `scope=worktree` 比较 HEAD 与工作区（整体未提交差异）。
+///
+/// 对重命名文件，旧内容按 `origPath` 从 HEAD 读取；因此支持 `oldPath` 查询参数。
+pub async fn git_diff(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<DiffQuery>,
+) -> Response {
+    if let Err(response) = require_auth(&headers, &state) {
+        return response;
+    }
+    let repo = match open_repo(&state, query.path.as_deref()) {
+        Ok(repo) => repo,
+        Err(response) => return response,
+    };
+    let raw_file = match query.file.as_deref() {
+        Some(value) if !value.is_empty() => value,
+        _ => return api_error(StatusCode::BAD_REQUEST, "缺少文件路径"),
+    };
+    let (relative, absolute) = match resolve_file(&repo, raw_file) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let scope = query.scope.as_deref().unwrap_or("unstaged");
+    let declared_old_path = query
+        .old_path
+        .as_deref()
+        .and_then(|value| resolve_file(&repo, value).ok())
+        .map(|(path, _)| path);
+    let old_path = declared_old_path.as_deref().unwrap_or(&relative);
+    let old_relative = old_path.to_string();
+
+    let old_content = match scope {
+        "staged" | "worktree" => {
+            if repo.has_head {
+                match read_git_object(&repo, &format!("HEAD:{old_relative}")) {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                }
+            } else {
+                None
+            }
+        }
+        "unstaged" => match read_git_object(&repo, &format!(":{old_relative}")) {
+            Ok(value) => value,
+            Err(response) => return response,
+        },
+        _ => return api_error(StatusCode::BAD_REQUEST, "不支持的 scope"),
+    };
+    let new_content = match scope {
+        "staged" => match read_git_object(&repo, &format!(":{relative}")) {
+            Ok(value) => value,
+            Err(response) => return response,
+        },
+        _ => match read_worktree_file(&absolute) {
+            Ok(value) => Some(value),
+            Err(response) => {
+                // 已删除文件属于正常 diff 状态：工作区侧为空。只有 HEAD/暂存区也没有该文件时才报错。
+                if old_content.is_none() {
+                    return response;
+                }
+                None
+            }
+        },
+    };
+
+    let meta = json!({
+        "path": relative,
+        "oldPath": old_relative,
+        "scope": scope,
+        "oldLabel": match scope {
+            "staged" => "HEAD",
+            "unstaged" => "暂存区",
+            _ => "HEAD",
+        },
+        "newLabel": match scope {
+            "staged" => "暂存区",
+            _ => "工作区",
+        },
+        "oldMissing": old_content.is_none(),
+        "newMissing": new_content.is_none(),
+        "error": null,
+    });
+    diff_payload(old_content, new_content, meta)
+}
+
+pub async fn git_commit_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<DiffQuery>,
+) -> Response {
+    if let Err(response) = require_auth(&headers, &state) {
+        return response;
+    }
+    let repo = match open_repo(&state, query.path.as_deref()) {
+        Ok(repo) => repo,
+        Err(response) => return response,
+    };
+    let raw_file = match query.file.as_deref() {
+        Some(value) if !value.is_empty() => value,
+        _ => return api_error(StatusCode::BAD_REQUEST, "缺少文件路径"),
+    };
+    let (relative, _absolute) = match resolve_file(&repo, raw_file) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let hash = match query.hash.as_deref() {
+        Some(value) => value,
+        None => return api_error(StatusCode::BAD_REQUEST, "缺少提交哈希"),
+    };
+    if hash.len() < 4
+        || hash.len() > 40
+        || !hash.chars().all(|character| character.is_ascii_hexdigit())
+    {
+        return api_error(StatusCode::BAD_REQUEST, "提交哈希无效");
+    }
+    let meta = match run_git(&repo.root, &["show", "-s", "--format=%H%x1f%P", hash]) {
+        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout).to_string(),
+        Ok(_) => return api_error(StatusCode::NOT_FOUND, "提交不存在"),
+        Err(_) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "无法读取提交信息"),
+    };
+    let mut fields = meta.split('\x1f');
+    let full_hash = fields.next().unwrap_or("").trim().to_string();
+    let parent = fields.next().unwrap_or("").split_whitespace().next().map(str::to_string);
+
+    // 提交中的文件名以提交里的名字为准；对于重命名，旧内容在父提交中的 `oldPath` 里。
+    let old_relative = query
+        .old_path
+        .as_deref()
+        .and_then(|value| resolve_file(&repo, value).ok())
+        .map(|(path, _)| path)
+        .unwrap_or_else(|| relative.clone());
+    let old_content = match &parent {
+        Some(parent_hash) => {
+            match read_git_object(&repo, &format!("{parent_hash}:{old_relative}")) {
+                Ok(value) => value,
+                Err(response) => return response,
+            }
+        }
+        None => None,
+    };
+    let new_content = match read_git_object(&repo, &format!("{full_hash}:{relative}")) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if old_content.is_none() && new_content.is_none() {
+        return api_error(StatusCode::NOT_FOUND, "该提交中未找到此文件");
+    }
+
+    let meta = json!({
+        "path": relative,
+        "oldPath": old_relative,
+        "scope": "commit",
+        "hash": full_hash,
+        "oldLabel": match parent {
+            Some(_) => "父提交",
+            None => "空文件（根提交）",
+        },
+        "newLabel": "当前提交",
+        "oldMissing": old_content.is_none(),
+        "newMissing": new_content.is_none(),
+        "error": null,
+    });
+    diff_payload(old_content, new_content, meta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_repo() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "myserver-git-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Command::new("git").arg("-C").arg(&dir).args(["init", "-q"]).status().unwrap();
+        Command::new("git").arg("-C").arg(&dir).args(["config", "user.email", "test@example.com"]).status().unwrap();
+        Command::new("git").arg("-C").arg(&dir).args(["config", "user.name", "Test"]).status().unwrap();
+        dir
+    }
+
+    #[test]
+    fn detects_binary_and_invalid_utf8() {
+        assert!(is_binary(b"abc\0def"));
+        assert!(!is_binary(b"plain text\n"));
+        assert!(decode_text(b"plain").is_some());
+        assert!(decode_text(b"\xff\xfe").is_none());
+    }
+
+    #[test]
+    fn resolves_only_paths_inside_repository() {
+        let root = temp_repo();
+        let repo = Repo {
+            root: root.clone(),
+            has_head: false,
+        };
+        assert!(resolve_file(&repo, "../outside").is_err());
+        assert!(resolve_file(&repo, "/etc/passwd").is_err());
+        assert!(resolve_file(&repo, "a/../../b").is_err());
+        assert!(resolve_file(&repo, ".git/config").is_err());
+        assert!(resolve_file(&repo, "src/main.rs").is_ok());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rejects_symlink_escape() {
+        let root = temp_repo();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc", root.join("leak")).unwrap();
+        let repo = Repo {
+            root: root.clone(),
+            has_head: false,
+        };
+        assert!(resolve_file(&repo, "leak/passwd").is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

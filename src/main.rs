@@ -1,260 +1,433 @@
-use std::process::ExitCode;
+mod git;
+mod session;
+mod ws;
 
-use anyhow::Result;
-use clap::{Parser, Subcommand};
-use myserver::display::{DisplayManager, DisplayMode, Side};
-use myserver::service;
+use std::{io::Read, net::SocketAddr, path::PathBuf, process::Command, sync::Arc};
 
-/// 后台显示管理服务。
+use anyhow::{Context, Result};
+use axum::{
+    Json, Router,
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode},
+    routing::get,
+};
+use clap::Parser;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tower_http::services::ServeDir;
+
+use crate::{
+    session::{SessionManager, ShellSpec},
+    ws::{AppState, websocket_handler},
+};
+
 #[derive(Parser)]
-#[command(name = "myserver", version, about = "显示器管理与热插拔守护进程")]
-struct Cli {
-    #[command(subcommand)]
-    command: Option<Command>,
+#[command(about = "仅本机访问的浏览器终端")]
+struct Args {
+    #[arg(long, default_value = "127.0.0.1:3000")]
+    listen: SocketAddr,
+    #[arg(long, default_value = "frontend/dist")]
+    web_root: PathBuf,
 }
 
-#[derive(Subcommand)]
-enum Command {
-    /// 列出当前所有显示器（含已关闭的），编号可用于 layout。
-    List,
-    /// 仅列出处于开启状态的显示器。
-    Enabled,
-    /// 开启或关闭显示器。
-    ///
-    /// 例: myserver set HDMI-A-1 off
-    Set {
-        /// 显示器名，如 eDP-1、HDMI-A-1。
-        output: String,
-        /// on 开启，off 关闭。
-        #[arg(value_enum)]
-        state: OnOff,
-    },
-    /// 显示当前主显示器。
-    Primary,
-    /// 设置主显示器（逻辑坐标原点，类似 Windows 的"设为主显示器"）。
-    SetPrimary {
-        /// 显示器名，如 eDP-1、HDMI-A-1。
-        output: String,
-    },
-    /// 把一块显示器摆到另一块的左侧/右侧/上方/下方。
-    ///
-    /// 例: myserver place HDMI-A-1 --side right --of eDP-1
-    Place {
-        /// 要移动的显示器。
-        output: String,
-        /// 位于参照显示器的哪一侧。
-        #[arg(long, value_enum)]
-        side: SideArg,
-        /// 参照显示器。
-        #[arg(long = "of")]
-        anchor: String,
-    },
-    /// 用编号摆放，编号与 list 输出一致（从 1 开始）。
-    ///
-    /// 读作「1 的左边是 2」：把 2 号摆到 1 号的左侧。
-    /// 例: myserver layout 1 left 2
-    Layout {
-        /// 作为参照的显示器编号（"谁的旁边"）。
-        anchor: usize,
-        /// 参照显示器的这一侧。
-        #[arg(value_enum)]
-        side: SideArg,
-        /// 摆放到该侧的显示器编号。
-        neighbor: usize,
-    },
-    /// 设置显示模式，如 1920x1080@120 或 1920x1080；auto 交给 niri 自动选择。
-    Mode {
-        /// 显示器名。
-        output: String,
-        /// 模式。
-        mode: String,
-    },
-    /// 把焦点切到指定显示器。
-    Focus {
-        /// 显示器名。
-        output: String,
-    },
-    /// 应用配置里保存的布局（不启动守护进程）。
-    Apply,
-    /// 启动守护进程，监听热插拔并自动恢复布局。
-    Daemon {
-        /// 输出更详细的日志。
-        #[arg(long)]
-        verbose: bool,
-    },
-}
-
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum OnOff {
-    On,
-    Off,
-}
-
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum SideArg {
-    Left,
-    Right,
-    Above,
-    Below,
-}
-
-impl From<SideArg> for Side {
-    fn from(value: SideArg) -> Self {
-        match value {
-            SideArg::Left => Side::Left,
-            SideArg::Right => Side::Right,
-            SideArg::Above => Side::Above,
-            SideArg::Below => Side::Below,
-        }
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    if !args.listen.ip().is_loopback() {
+        anyhow::bail!("安全限制：终端服务只能绑定本机回环地址");
     }
-}
 
-fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("错误: {err:#}");
-            ExitCode::FAILURE
-        }
-    }
-}
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .context("HOME 未设置")?
+        .canonicalize()
+        .context("无法解析 HOME 目录")?;
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+    let sessions = Arc::new(SessionManager::new(ShellSpec {
+        program: shell,
+        home: home.clone(),
+    }));
 
-fn run(cli: Cli) -> Result<()> {
-    match cli.command {
-        None | Some(Command::List) => list(),
-        Some(Command::Enabled) => enabled(),
-        Some(Command::Set { output, state }) => {
-            let mut manager = DisplayManager::new()?;
-            manager.set_enabled(&output, matches!(state, OnOff::On))?;
-            list()
-        }
-        Some(Command::Primary) => primary(),
-        Some(Command::SetPrimary { output }) => {
-            let mut manager = DisplayManager::new()?;
-            manager.set_primary(&output)?;
-            list()
-        }
-        Some(Command::Place {
-            output,
-            side,
-            anchor,
-        }) => {
-            let mut manager = DisplayManager::new()?;
-            manager.place(&output, side.into(), &anchor)?;
-            list()
-        }
-        Some(Command::Layout {
-            anchor,
-            side,
-            neighbor,
-        }) => {
-            let mut manager = DisplayManager::new()?;
-            // "1 的左边是 2" 等价于"2 位于 1 的左边"。
-            manager.place_by_index(neighbor, side.into(), anchor)?;
-            list()
-        }
-        Some(Command::Mode { output, mode }) => {
-            let mut manager = DisplayManager::new()?;
-            if mode.eq_ignore_ascii_case("auto") {
-                manager.set_auto(&output)?;
-            } else {
-                manager.set_mode_loose(&output, parse_mode(&mode)?)?;
-            }
-            list()
-        }
-        Some(Command::Focus { output }) => {
-            let mut manager = DisplayManager::new()?;
-            manager.focus(&output)
-        }
-        Some(Command::Apply) => {
-            let mut manager = DisplayManager::new()?;
-            manager.apply_saved_layout()?;
-            list()
-        }
-        Some(Command::Daemon { verbose }) => {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?;
-            runtime.block_on(service::run(verbose))
-        }
-    }
-}
+    let token = random_token()?;
+    let token: Arc<str> = token.into();
+    let state = AppState {
+        token: Arc::clone(&token),
+        sessions,
+        home,
+    };
 
-fn list() -> Result<()> {
-    let mut manager = DisplayManager::new()?;
-    let primary = manager.primary()?.map(|o| o.name);
-    for (index, output) in manager.outputs()?.iter().enumerate() {
-        let state = if output.enabled { "on " } else { "off" };
-        let marker = if Some(&output.name) == primary.as_ref() {
-            "★"
-        } else {
-            " "
-        };
-        let geometry = output
-            .logical
-            .map(|l| format!("{}x{} @ {},{}", l.width, l.height, l.x, l.y))
-            .unwrap_or_else(|| "-".to_string());
-        println!(
-            "{marker} {}. [{state}] {:<12} {:<42} {geometry}",
-            index + 1,
-            output.name,
-            output.label()
+    if !args.web_root.is_dir() {
+        eprintln!(
+            "提示：未找到前端构建目录 {}，请先在 frontend 中运行 npm run build",
+            args.web_root.display()
         );
-        if let Some(mode) = output.current_mode {
-            println!("        current mode: {mode}");
-        }
     }
+
+    let app = Router::new()
+        .route("/ws", get(websocket_handler))
+        .route("/api/folders", get(folders))
+        .route("/api/git", get(git::git_status))
+        .route("/api/git/diff", get(git::git_diff))
+        .route("/api/commit/file", get(git::git_commit_file))
+        .route("/api/timeline", get(git_timeline))
+        .route("/api/commit", get(git_commit))
+        .fallback_service(ServeDir::new(&args.web_root).append_index_html_on_directories(true))
+        .with_state(state);
+
+    let listener = TcpListener::bind(args.listen).await?;
+    let address = listener.local_addr()?;
+    println!("本机终端：http://{address}");
+    if ws::REQUIRE_PAIRING {
+        println!("配对码：{token}");
+    } else {
+        println!("配对码校验已关闭");
+    }
+
+    tokio::select! {
+        result = axum::serve(listener, app) => result?,
+        _ = tokio::signal::ctrl_c() => {}
+    }
+
     Ok(())
 }
 
-fn enabled() -> Result<()> {
-    let mut manager = DisplayManager::new()?;
-    for output in manager.enabled_outputs()? {
-        let geometry = output
-            .logical
-            .map(|l| format!("{}x{} @ {},{}", l.width, l.height, l.x, l.y))
-            .unwrap_or_else(|| "-".to_string());
-        println!("{:<12} {:<42} {geometry}", output.name, output.label());
-    }
-    Ok(())
+fn random_token() -> Result<String> {
+    let mut bytes = [0u8; 24];
+    std::fs::File::open("/dev/urandom")
+        .context("无法读取系统随机源")?
+        .read_exact(&mut bytes)
+        .context("无法生成配对码")?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn primary() -> Result<()> {
-    let mut manager = DisplayManager::new()?;
-    match manager.primary()? {
-        Some(output) => {
-            println!("{}", output.name);
-            println!("  {}", output.label());
-            if let Some(logical) = output.logical {
-                println!(
-                    "  {}x{} @ {},{} scale {}",
-                    logical.width, logical.height, logical.x, logical.y, logical.scale
-                );
+#[derive(serde::Deserialize)]
+struct FolderQuery {
+    path: Option<PathBuf>,
+}
+
+pub(crate) fn authorized(headers: &HeaderMap, token: &str) -> bool {
+    if !ws::REQUIRE_PAIRING {
+        return true;
+    }
+    headers.get("x-pairing-code").and_then(|v| v.to_str().ok()) == Some(token)
+}
+
+async fn folders(
+    State(state): State<ws::AppState>,
+    headers: HeaderMap,
+    Query(query): Query<FolderQuery>,
+) -> Result<Json<Value>, StatusCode> {
+    if !authorized(&headers, &state.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let requested = query.path.unwrap_or_else(|| state.home.clone());
+    let path = requested
+        .canonicalize()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !path.starts_with(&state.home) || !path.is_dir() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(&path)
+        .map_err(|_| StatusCode::FORBIDDEN)?
+        .flatten()
+    {
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with('.') {
+                entries.push(json!({"name": name, "path": entry.path()}));
             }
         }
-        None => println!("没有已开启的显示器"),
     }
-    Ok(())
+    entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Ok(Json(
+        json!({"path": path, "parent": (path != state.home).then(|| path.parent()).flatten(), "entries": entries}),
+    ))
 }
 
-/// 解析 `1920x1080@120` 或 `1920x1080` 形式的模式。
-fn parse_mode(text: &str) -> Result<DisplayMode> {
-    let (resolution, refresh) = match text.split_once('@') {
-        Some((res, hz)) => (res, Some(hz)),
-        None => (text, None),
+async fn git_timeline(
+    State(state): State<ws::AppState>,
+    headers: HeaderMap,
+    Query(query): Query<FolderQuery>,
+) -> Result<Json<Value>, StatusCode> {
+    if !authorized(&headers, &state.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let path = query
+        .path
+        .ok_or(StatusCode::BAD_REQUEST)?
+        .canonicalize()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !path.starts_with(&state.home) || !path.is_dir() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let Some(path) = path.to_str() else {
+        return Err(StatusCode::BAD_REQUEST);
     };
-    let (width, height) = resolution
-        .split_once(['x', 'X'])
-        .ok_or_else(|| anyhow::anyhow!("模式格式应为 1920x1080@120，收到 `{text}`"))?;
-    let refresh_mhz = match refresh {
-        Some(hz) => (hz.trim().parse::<f64>()? * 1000.0).round() as u32,
-        // 0 表示未指定，由 set_mode_loose 选同分辨率下的最高刷新率。
-        None => 0,
+    let output = Command::new("git")
+        .args([
+            "-C",
+            path,
+            "log",
+            "--all",
+            "--topo-order",
+            "-40",
+            "--date=iso-strict",
+            "--pretty=format:%H%x1f%P%x1f%s%x1f%an%x1f%ae%x1f%ad%x1f%D%x1e",
+        ])
+        .output()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if !output.status.success() {
+        return Ok(Json(json!({"commits": []})));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let commits: Vec<Value> = text
+        .split('\x1e')
+        .filter_map(|record| {
+            let mut fields = record.trim().split('\x1f');
+            let hash = fields.next()?;
+            if hash.is_empty() {
+                return None;
+            }
+            let parents: Vec<&str> = fields.next().unwrap_or("").split_whitespace().collect();
+            let subject = fields.next().unwrap_or("");
+            let author = fields.next().unwrap_or("");
+            let email = fields.next().unwrap_or("");
+            let date = fields.next().unwrap_or("");
+            let decorations = fields.next().unwrap_or("");
+            Some(json!({
+                "hash": hash,
+                "short": &hash[..hash.len().min(7)],
+                "parents": parents,
+                "subject": subject,
+                "author": author,
+                "email": email,
+                "date": date,
+                "refs": parse_refs(decorations),
+            }))
+        })
+        .collect();
+    Ok(Json(json!({ "commits": commits })))
+}
+
+fn parse_refs(raw: &str) -> Vec<Value> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.split(", ")
+        .filter_map(|item| {
+            let item = item.trim();
+            if item.is_empty() {
+                return None;
+            }
+            let (kind, name) = if let Some(name) = item.strip_prefix("HEAD -> ") {
+                ("head", name)
+            } else if item == "HEAD" {
+                ("head", "HEAD")
+            } else if let Some(name) = item.strip_prefix("tag: ") {
+                ("tag", name)
+            } else if item.contains('/') {
+                ("remote", item)
+            } else {
+                ("branch", item)
+            };
+            Some(json!({ "kind": kind, "name": name }))
+        })
+        .collect()
+}
+
+#[derive(serde::Deserialize)]
+struct CommitQuery {
+    path: Option<PathBuf>,
+    hash: Option<String>,
+}
+
+async fn git_commit(
+    State(state): State<ws::AppState>,
+    headers: HeaderMap,
+    Query(query): Query<CommitQuery>,
+) -> Result<Json<Value>, StatusCode> {
+    if !authorized(&headers, &state.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let path = query
+        .path
+        .ok_or(StatusCode::BAD_REQUEST)?
+        .canonicalize()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !path.starts_with(&state.home) || !path.is_dir() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let Some(path) = path.to_str() else {
+        return Err(StatusCode::BAD_REQUEST);
     };
-    Ok(DisplayMode {
-        width: width.trim().parse()?,
-        height: height.trim().parse()?,
-        refresh_mhz,
-    })
+    let hash = query.hash.ok_or(StatusCode::BAD_REQUEST)?;
+    if hash.len() < 4
+        || hash.len() > 40
+        || !hash.chars().all(|character| character.is_ascii_hexdigit())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let meta = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "-C",
+            path,
+            "show",
+            "-s",
+            "--date=iso-strict",
+            "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%ad%x1f%s%x1f%b",
+            &hash,
+        ])
+        .output()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if !meta.status.success() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let meta_text = String::from_utf8_lossy(&meta.stdout);
+    let mut fields = meta_text.splitn(7, '\x1f');
+    let full_hash = fields.next().unwrap_or("").trim().to_string();
+    let parents: Vec<String> = fields
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let author = fields.next().unwrap_or("").trim().to_string();
+    let email = fields.next().unwrap_or("").trim().to_string();
+    let date = fields.next().unwrap_or("").trim().to_string();
+    let subject = fields.next().unwrap_or("").trim().to_string();
+    let body = fields.next().unwrap_or("").trim().to_string();
+
+    // 用 `-z` 读取重命名信息，避免路径含空格或特殊字符时解析错位。
+    let numstat = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "-C",
+            path,
+            "show",
+            "--format=",
+            "--numstat",
+            "-z",
+            "-M",
+            &hash,
+        ])
+        .output()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let name_status = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "-C",
+            path,
+            "show",
+            "--format=",
+            "--name-status",
+            "-z",
+            "-M",
+            &hash,
+        ])
+        .output()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut stats: Vec<(String, String, String)> = Vec::new();
+    let mut stat_records = numstat
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty());
+    while let Some(record) = stat_records.next() {
+        let text = String::from_utf8_lossy(record);
+        let mut parts = text.splitn(3, '\t');
+        let Some(added) = parts.next() else { continue };
+        let Some(deleted) = parts.next() else { continue };
+        let Some(first_path) = parts.next() else { continue };
+        if first_path.is_empty() {
+            // 重命名：`added\tdeleted\t\0old\0new`
+            let old_path = stat_records
+                .next()
+                .map(|value| String::from_utf8_lossy(value).to_string())
+                .unwrap_or_default();
+            let new_path = stat_records
+                .next()
+                .map(|value| String::from_utf8_lossy(value).to_string())
+                .unwrap_or_default();
+            stats.push((added.to_string(), deleted.to_string(), new_path));
+            if !old_path.is_empty() {
+                stats.push((added.to_string(), deleted.to_string(), old_path));
+            }
+        } else {
+            stats.push((added.to_string(), deleted.to_string(), first_path.to_string()));
+        }
+    }
+
+    let mut files: Vec<Value> = Vec::new();
+    let mut status_records = name_status
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty());
+    while let Some(status_record) = status_records.next() {
+        let status_text = String::from_utf8_lossy(status_record).to_string();
+        let kind = status_text.chars().next().unwrap_or('M');
+        if kind == 'R' || kind == 'C' {
+            let old_path = status_records
+                .next()
+                .map(|value| String::from_utf8_lossy(value).to_string())
+                .unwrap_or_default();
+            let new_path = status_records
+                .next()
+                .map(|value| String::from_utf8_lossy(value).to_string())
+                .unwrap_or_default();
+            let (added, deleted) = stats
+                .iter()
+                .find(|(_, _, path)| *path == new_path)
+                .or_else(|| stats.iter().find(|(_, _, path)| *path == old_path))
+                .map(|(added, deleted, _)| (added.clone(), deleted.clone()))
+                .unwrap_or_default();
+            files.push(json!({
+                "path": new_path,
+                "oldPath": old_path,
+                "status": kind.to_string(),
+                "label": if kind == 'R' { "重命名" } else { "新增" },
+                "added": added,
+                "deleted": deleted,
+            }));
+        } else {
+            let file = status_records
+                .next()
+                .map(|value| String::from_utf8_lossy(value).to_string())
+                .unwrap_or_default();
+            let (added, deleted) = stats
+                .iter()
+                .find(|(_, _, path)| *path == file)
+                .map(|(added, deleted, _)| (added.clone(), deleted.clone()))
+                .unwrap_or_default();
+            let label = match kind {
+                'A' => "新增",
+                'D' => "删除",
+                'M' => "修改",
+                'T' => "类型变更",
+                _ => "修改",
+            };
+            files.push(json!({
+                "path": file,
+                "oldPath": null,
+                "status": kind.to_string(),
+                "label": label,
+                "added": added,
+                "deleted": deleted,
+            }));
+        }
+    }
+
+    Ok(Json(json!({
+        "hash": full_hash,
+        "short": &full_hash[..full_hash.len().min(7)],
+        "parents": parents,
+        "subject": subject,
+        "body": body,
+        "author": author,
+        "email": email,
+        "date": date,
+        "files": files,
+    })))
 }
