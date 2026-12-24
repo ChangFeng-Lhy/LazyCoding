@@ -1,0 +1,483 @@
+@use 'tokens' as design;
+
+/* One radius scale and a shared continuous superellipse across every surface. */
+
+.app-shell {
+  min-height: min(480px, 100svh);
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--radius-page);
+}
+
+.topbar {
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-panel);
+  background: var(--panel2);
+}
+
+.brand-mark,
+.project-tab,
+.settings-button,
+.project-tab.active {
+  border-radius: var(--radius-control);
+}
+
+.workspace,
+.workspace.hasDiff {
+  min-width: 0;
+  gap: 8px;
+  background: transparent;
+}
+
+.git-pane,
+.main-pane,
+.term-pane {
+  min-width: 0;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-panel);
+  background: var(--panel2);
+}
+
+.main-pane {
+  overflow: hidden;
+}
+
+.git-pane {
+  overflow: hidden;
+  border-right: 1px solid var(--line-soft);
+}
+
+.term-pane {
+  overflow: hidden;
+  border-left: 1px solid var(--line-soft);
+}
+
+.pane-heading {
+  border-bottom-color: var(--line-soft);
+}
+
+.pane-heading .count,
+.sc-group-count,
+.history-ref,
+.history-ref-more {
+  border-radius: var(--radius-pill);
+}
+
+.main-tabs {
+  height: 42px;
+  gap: 5px;
+  padding: 6px 8px 0;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--panel2);
+}
+
+.main-tab {
+  border-radius: var(--radius-control) var(--radius-control) 0 0;
+  transition: color 150ms var(--ease-surface), background-color 150ms var(--ease-surface);
+}
+
+.main-tab.active {
+  border-radius: var(--radius-control);
+}
+
+.main-tab.active::after,
+.term-item.selected::before {
+  border-radius: var(--radius-pill);
+}
+
+.terminal-toolbar,
+.terminal-status {
+  background: var(--panel2);
+}
+
+.terminal-hosts {
+  border-radius: var(--radius-component);
+}
+
+.terminal-hosts.split .terminal-host.visible {
+  overflow: hidden;
+  border-radius: var(--radius-control);
+}
+
+.terminal-hosts.split .terminal-host.visible.primary-pane {
+  border-radius: var(--radius-control) 0 0 var(--radius-control);
+}
+
+.terminal-hosts.split .terminal-host.visible:not(.primary-pane) {
+  border-radius: 0 var(--radius-control) var(--radius-control) 0;
+}
+
+.term-item {
+  border-radius: var(--radius-control);
+  transition: background-color 150ms var(--ease-surface), color 150ms var(--ease-surface);
+}
+
+.term-item.selected:before {
+  top: 12px;
+  bottom: 12px;
+  width: 3px;
+}
+
+.terminal-icon,
+.term-rename-input,
+.terminal-context-menu,
+.terminal-context-menu button,
+.folder-modal,
+.modal-close,
+.folder-path button,
+.folder-entry,
+.folder-entry.selected,
+.folder-modal .primary,
+.settings-button,
+.no-project .primary,
+.terminal-empty button,
+.history-child-row.file,
+.commit-file-row,
+.diff-back,
+.diff-scope,
+.diff-state .state-symbol,
+.diff-state .diff-retry {
+  border-radius: var(--radius-control);
+}
+
+.welcome-mark {
+  border-radius: var(--radius-component);
+}
+
+.empty-symbol,
+.diff-state .state-symbol,
+.local-state i,
+.connection i,
+.terminal-status i,
+.app-foot i,
+.term-item > i,
+.note-dot,
+.sc-tree-row .sc-glyph {
+  border-radius: 50%;
+}
+
+.sc-tree-row,
+.history-row,
+.history-child-row,
+.history-load-more,
+.file-row,
+.folder-entry,
+.terminal-context-menu .menu-separator,
+.diff-state {
+  transition: background-color 140ms var(--ease-surface), color 140ms var(--ease-surface);
+}
+
+.sc-tree-row,
+.history-row,
+.history-child-row,
+.history-load-more,
+.commit-file-row {
+  border-radius: var(--radius-row);
+}
+
+.history-ref {
+  overflow: hidden;
+}
+
+.no-project {
+  min-height: 0;
+  margin: 0 10px 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-panel);
+  background: var(--panel2);
+}
+
+.app-foot {
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-component);
+  background: var(--panel2);
+}
+
+.modal-backdrop {
+  backdrop-filter: blur(4px);
+}
+
+.folder-modal {
+  overflow: hidden;
+  border-radius: var(--radius-modal);
+  animation: surface-enter 220ms var(--ease-surface) both;
+}
+
+.folder-entry {
+  margin: 0 7px;
+  padding-right: 9px;
+  padding-left: 9px;
+  width: calc(100% - 14px);
+}
+
+.folder-modal .primary {
+  white-space: nowrap;
+}
+
+.terminal-context-menu {
+  border-radius: var(--radius-component);
+  animation: menu-enter 140ms var(--ease-surface) both;
+}
+
+.terminal-context-menu button {
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+
+.link-button,
+.end-action,
+.open-button {
+  border-radius: var(--radius-control);
+}
+
+.app-shell :is(button, input, select, textarea) {
+  border-radius: var(--radius-control);
+}
+
+button:focus-visible,
+.term-item:focus-visible,
+.history-row:focus-visible,
+.sc-tree-row:focus-visible {
+  z-index: 1;
+}
+
+.sc-tree-row:focus-visible,
+.history-row:focus-visible {
+  outline-color: var(--amber);
+  outline-offset: -2px;
+}
+
+@keyframes surface-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes menu-enter {
+  from {
+    opacity: 0;
+    transform: translateY(3px) scale(.98);
+    transform-origin: top left;
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    transform-origin: top left;
+  }
+}
+
+@supports (corner-shape: superellipse(4)) {
+  :is(
+    .app-shell,
+    .topbar,
+    .brand-mark,
+    .project-tab,
+    .settings-button,
+    .workspace,
+    .git-pane,
+    .main-pane,
+    .term-pane,
+    .pane-heading .count,
+    .sc-group-count,
+    .history-ref,
+    .history-ref-more,
+    .main-tab,
+    .terminal-hosts,
+    .terminal-hosts.split .terminal-host.visible,
+    .term-item,
+    .terminal-icon,
+    .term-rename-input,
+    .terminal-context-menu,
+    .terminal-context-menu button,
+    .folder-modal,
+    .modal-close,
+    .folder-path button,
+    .folder-entry,
+    .folder-entry.selected,
+    .folder-modal .primary,
+    .no-project,
+    .no-project .primary,
+    .terminal-empty button,
+    .welcome-mark,
+    .app-foot,
+    .sc-tree-row,
+    .history-row,
+    .history-child-row,
+    .history-load-more,
+    .commit-file-row,
+    .diff-back,
+    .diff-scope,
+    .diff-state .diff-retry,
+    .link-button,
+    .end-action,
+    .open-button
+  ) {
+    corner-shape: superellipse(4);
+  }
+}
+
+@supports (clip-path: shape(from 1px 0, hline to 100%, vline to 100%, close)) {
+  @supports not (corner-shape: superellipse(4)) {
+    :is(.app-shell) {
+      --continuous-corner-radius: var(--radius-page);
+    }
+    :is(.folder-modal) {
+      --continuous-corner-radius: var(--radius-modal);
+    }
+    :is(
+      .topbar,
+      .git-pane,
+      .main-pane,
+      .term-pane,
+      .no-project,
+      .terminal-context-menu
+    ) {
+      --continuous-corner-radius: var(--radius-panel);
+    }
+    :is(
+      .brand-mark,
+      .settings-button,
+      .main-tab,
+      .terminal-hosts,
+      .term-item,
+      .terminal-icon,
+      .term-rename-input,
+      .terminal-context-menu button,
+      .modal-close,
+      .folder-path button,
+      .folder-entry,
+      .folder-modal .primary,
+      .no-project .primary,
+      .terminal-empty button,
+      .welcome-mark,
+      .diff-back,
+      .diff-state .diff-retry,
+      .link-button,
+      .end-action,
+      .open-button,
+      button,
+      input,
+      select,
+      textarea
+    ) {
+      --continuous-corner-radius: var(--radius-control);
+    }
+    :is(
+      .sc-tree-row,
+      .history-row,
+      .history-child-row,
+      .history-load-more,
+      .commit-file-row
+    ) {
+      --continuous-corner-radius: var(--radius-row);
+    }
+    :is(
+      .app-shell,
+      .topbar,
+      .brand-mark,
+      .project-tab.active,
+      .settings-button,
+      .git-pane,
+      .main-pane,
+      .term-pane,
+      .main-tab.active,
+      .terminal-hosts:not(.split),
+      .term-item,
+      .terminal-icon,
+      .term-rename-input,
+      .terminal-context-menu,
+      .terminal-context-menu button,
+      .folder-modal,
+      .modal-close,
+      .folder-path button,
+      .folder-entry.selected,
+      .folder-modal .primary,
+      .no-project,
+      .no-project .primary,
+      .terminal-empty button,
+      .welcome-mark,
+      .sc-tree-row,
+      .history-row,
+      .history-child-row,
+      .history-load-more,
+      .commit-file-row,
+      .diff-back,
+      .diff-state .diff-retry,
+      .link-button,
+      .end-action,
+      .open-button
+    ) {
+      @include design.continuous-shape
+    }
+    .app-shell :is(button, input, select, textarea):focus-visible {
+      outline-offset: -3px;
+    }
+  }
+}
+
+@media (max-width: design.$breakpoint-tablet) {
+  .workspace,
+  .workspace.hasDiff {
+    grid-template-columns: min(var(--git-pane-width, 280px), 240px, 33vw) minmax(220px, 1fr) 170px;
+    gap: 7px;
+  }
+}
+
+@media (max-width: design.$breakpoint-mobile) {
+  .app-shell {
+    gap: 6px;
+    padding: 7px;
+  }
+  .workspace,
+  .workspace.hasDiff {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .workspace.hasDiff .main-pane {
+    border-radius: var(--radius-control);
+  }
+  .no-project {
+    margin: 0 6px 6px;
+    border-radius: var(--radius-control);
+  }
+  .folder-modal {
+    width: min(520px, 100%);
+    max-height: min(600px, calc(100svh - 28px));
+    border-radius: var(--radius-panel);
+  }
+  .folder-modal footer {
+    flex-wrap: wrap;
+  }
+  .folder-modal footer .primary {
+    margin-left: auto;
+  }
+  .settings-hint {
+    text-align: left;
+  }
+  .terminal-context-menu {
+    max-width: calc(100vw - 16px);
+  }
+  .app-foot {
+    border-radius: var(--radius-row);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .folder-modal,
+  .terminal-context-menu {
+    animation: none;
+  }
+  .term-item,
+  .main-tab,
+  .sc-tree-row,
+  .history-row,
+  .history-child-row,
+  .history-load-more,
+  .terminal-context-menu button {
+    transition: none;
+  }
+}

@@ -1,0 +1,81 @@
+@use 'sass:map';
+
+$radius-scale: (
+  page: 22px,
+  modal: 20px,
+  panel: 16px,
+  component: 10px,
+  control: 8px,
+  row: 6px,
+  pill: 999px,
+);
+
+$breakpoint-tablet: 900px;
+$breakpoint-mobile: 650px;
+
+$palette: (
+  canvas: #151a1e,
+  panel: #1e252a,
+  panel-raised: #20292e,
+  border: #343e43,
+  border-soft: #2b3439,
+  text: #e4e9e7,
+  muted: #96a2a4,
+  dim: #6f7c80,
+  amber: #e2ad4f,
+  green: #78c69a,
+  red: #dc8175,
+);
+
+:root {
+  font-family: "Avenir Next", "Segoe UI Variable", "Noto Sans SC", system-ui, sans-serif;
+  color: #{map.get($palette, text)};
+  background: #{map.get($palette, canvas)};
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+
+  --bg: #{map.get($palette, canvas)};
+  --panel: #{map.get($palette, panel)};
+  --panel2: #{map.get($palette, panel-raised)};
+  --line: #{map.get($palette, border)};
+  --line-soft: #{map.get($palette, border-soft)};
+  --text: #{map.get($palette, text)};
+  --muted: #{map.get($palette, muted)};
+  --dim: #{map.get($palette, dim)};
+  --amber: #{map.get($palette, amber)};
+  --green: #{map.get($palette, green)};
+  --red: #{map.get($palette, red)};
+
+  --radius-page: #{map.get($radius-scale, page)};
+  --radius-modal: #{map.get($radius-scale, modal)};
+  --radius-panel: #{map.get($radius-scale, panel)};
+  --radius-component: #{map.get($radius-scale, component)};
+  --radius-control: #{map.get($radius-scale, control)};
+  --radius-row: #{map.get($radius-scale, row)};
+  --radius-pill: #{map.get($radius-scale, pill)};
+  --ease-surface: cubic-bezier(.16, 1, .3, 1);
+  --mono: "JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+}
+
+@mixin continuous-shape($radius: var(--continuous-corner-radius)) {
+  clip-path: shape(
+    from #{$radius} 0,
+    hline to calc(100% - #{$radius}),
+    curve to 100% #{$radius} with
+      calc(100% - #{$radius} * .09) 0 /
+      100% calc(#{$radius} * .09),
+    vline to calc(100% - #{$radius}),
+    curve to calc(100% - #{$radius}) 100% with
+      100% calc(100% - #{$radius} * .09) /
+      calc(100% - #{$radius} * .09) 100%,
+    hline to #{$radius},
+    curve to 0 calc(100% - #{$radius}) with
+      calc(#{$radius} * .91) 100% /
+      0 calc(100% - #{$radius} * .09),
+    vline to #{$radius},
+    curve to #{$radius} 0 with
+      0 calc(#{$radius} * .09) /
+      calc(#{$radius} * .09) 0,
+    close
+  );
+}

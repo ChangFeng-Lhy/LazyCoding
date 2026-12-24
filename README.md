@@ -2,9 +2,19 @@
 
 Rust 在本机创建一个真实 PTY shell，Vue + TypeScript + Vite 提供浏览器界面。命令、Codex 和 Git 都在本机运行，浏览器只负责显示终端与转发按键。
 
-## 开发时运行
+## 一键启动
 
-需要 Rust、Node.js/npm 和本机可用的 `$SHELL`。
+需要 Rust、Node.js/npm 和本机可用的 `$SHELL`。在仓库根目录执行：
+
+```sh
+./start.sh
+```
+
+脚本会编译并启动 Rust 服务，同时在固定端口 `8888` 启动 Vite 开发服务器。打开 `http://127.0.0.1:8888`，按 `Ctrl+C` 会同时停止前后端。
+
+Rust 后端默认使用 `127.0.0.1:3000`；如果该端口已被占用，脚本会自动寻找 `3000-3099` 中的空闲端口，并同步给 Vite 代理。也可通过 `MYSERVER_BACKEND_PORT=端口 ./start.sh` 指定后端端口。
+
+## 开发时运行
 
 ```sh
 # 终端 A：Rust WebSocket 服务
@@ -16,7 +26,7 @@ npm install
 npm run dev
 ```
 
-打开 Vite 输出的 `http://127.0.0.1:5173`，输入终端 A 中显示的随机配对码。Vite 会把 `/ws` 代理到 `127.0.0.1:3000`。
+打开 `http://127.0.0.1:8888`。Vite 会把 `/ws` 和 `/api` 代理到 `127.0.0.1:3000`；后端端口不同时可执行 `MYSERVER_BACKEND_PORT=3001 npm run dev`。
 
 ## 单服务运行
 

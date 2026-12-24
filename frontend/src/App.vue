@@ -39,6 +39,7 @@ type Project = {
 type Term = {
   key: string
   label: string
+  path: string
   id?: number
   terminal?: Terminal
   fit?: FitAddon
@@ -55,6 +56,8 @@ type Selection = {
   commitSubtitle?: string
 }
 type RequestRecord = { seq: number; controller: AbortController }
+type TermMenu = { x: number; y: number; path: string; key: string }
+type RenameTarget = { path: string; key: string }
 
 const TOKEN_KEY = 'myserver.pairing-code'
 const PROJECTS_KEY = 'myserver.projects'
@@ -117,10 +120,15 @@ const activePath = ref(
 )
 const terms = ref<Record<string, Term[]>>(Object.fromEntries(savedProjects.map(project => [
   project.path,
-  (project.terms ?? []).map(term => ({ ...term, status: 'idle' as const })),
+  (project.terms ?? []).map(term => ({ ...term, path: project.path, status: 'idle' as const })),
 ])))
 const activeTerm = ref('')
 const lastTerms = ref<Record<string, string>>({})
+const splitTermKeys = ref<Record<string, string>>({})
+const termMenu = ref<TermMenu | null>(null)
+const renamingTerm = ref<RenameTarget | null>(null)
+const renameValue = ref('')
+const renameInput = ref<HTMLInputElement | null>(null)
 const picker = ref(false)
 const folderPath = ref('')
 const folders = ref<Folder[]>([])
@@ -160,6 +168,13 @@ const activeProject = computed(() => projects.value.find(project => project.path
 const activeGitProject = computed(() => activeProject.value)
 const currentTerms = computed(() => terms.value[activePath.value] ?? [])
 const selectedTerm = computed(() => currentTerms.value.find(term => term.key === activeTerm.value))
+const activeSplitTermKey = computed(() => splitTermKeys.value[activePath.value] ?? '')
+const selectedSplitTerm = computed(() => currentTerms.value.find(term => term.key === activeSplitTermKey.value))
+const contextTerm = computed(() => {
+  const menu = termMenu.value
+  if (!menu) return undefined
+  return (terms.value[menu.path] ?? []).find(term => term.key === menu.key)
+})
 const connected = computed(() => selectedTerm.value?.status === 'connected')
 const gitFiles = computed(() => activeGitProject.value?.files ?? [])
 const stagedFiles = computed(() => activeGitProject.value?.staged ?? [])
@@ -571,6 +586,9 @@ function addProject() {
 function closeProject(path: string) {
   abortProjectRequests(path)
   for (const term of terms.value[path] ?? []) dispose(term, true)
+  clearSplitTerm(path)
+  if (termMenu.value?.path === path) closeTermMenu()
+  if (renamingTerm.value?.path === path) cancelRename()
   projects.value = projects.value.filter(project => project.path !== path)
   delete terms.value[path]
   if (activePath.value === path) {
@@ -642,35 +660,96 @@ function termKey() {
   return `${Date.now()}-${Math.random().toString(16).slice(2, 7)}`
 }
 
-async function newTerm() {
-  if (!activeProject.value) return
+function createTerm(path = activePath.value) {
+  if (!path) return
+  const list = terms.value[path] ??= []
   const term: Term = {
     key: termKey(),
-    label: `终端 ${(terms.value[activePath.value]?.length ?? 0) + 1}`,
+    label: `终端 ${list.length + 1}`,
+    path,
     status: 'idle',
   }
-  terms.value[activePath.value] ??= []
-  terms.value[activePath.value]!.push(term)
-  activeTerm.value = term.key
+  list.push(term)
   save()
+  return list[list.length - 1]
+}
+
+async function newTerm() {
+  const term = createTerm()
+  if (!term) return
+  activeTerm.value = term.key
   await nextTick()
   connect(term)
 }
 
+function setSplitTerm(path: string, key: string) {
+  splitTermKeys.value = { ...splitTermKeys.value, [path]: key }
+}
+
+function clearSplitTerm(path: string) {
+  if (!splitTermKeys.value[path]) return
+  const next = { ...splitTermKeys.value }
+  delete next[path]
+  splitTermKeys.value = next
+}
+
+function activateTerm(term: Term) {
+  if (term.path !== activePath.value) return
+  const splitKey = splitTermKeys.value[term.path]
+  if (splitKey === term.key) {
+    const previous = activeTerm.value
+    activeTerm.value = term.key
+    if (previous && previous !== term.key) setSplitTerm(term.path, previous)
+    else clearSplitTerm(term.path)
+    return
+  }
+  if (activeTerm.value !== term.key) activeTerm.value = term.key
+}
+
 async function selectTerm(term: Term) {
-  activeTerm.value = term.key
+  activateTerm(term)
   await nextTick()
   if (term.terminal && term.host) {
-    term.fit?.fit()
+    fitTerminal(term)
     term.terminal.focus()
   } else {
     connect(term)
   }
 }
 
+async function splitTerm(term: Term) {
+  if (!term || term.path !== activePath.value || splitTermKeys.value[term.path]) return
+  activateTerm(term)
+  if (term.status === 'idle') connect(term)
+  const split = createTerm(term.path)
+  if (!split) return
+  setSplitTerm(term.path, split.key)
+  await nextTick()
+  connect(split)
+  fitTerminal(term)
+  fitTerminal(split)
+}
+
+async function unsplitTerm(path = activePath.value) {
+  clearSplitTerm(path)
+  await nextTick()
+  if (path === activePath.value) fitTerminal(selectedTerm.value)
+}
+
+function onTerminalFocus(term: Term) {
+  if (term.path !== activePath.value || activeTerm.value === term.key) return
+  activateTerm(term)
+}
+
+function isTermVisible(term: Term) {
+  return term.path === activePath.value
+    && (activeTerm.value === term.key || activeSplitTermKey.value === term.key)
+}
+
 function connect(term: Term) {
-  const cwd = Object.keys(terms.value).find(path => (terms.value[path] ?? []).includes(term))
-  if (term.status === 'connecting' || term.status === 'connected' || !cwd) return
+  if (term.status === 'connecting' || term.status === 'connected') return
+  if (!(terms.value[term.path] ?? []).some(item => item.key === term.key)) return
+  const cwd = term.path
   term.terminal?.reset()
   term.status = 'connecting'
   const socket = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`)
@@ -735,15 +814,21 @@ function mountTerminal(term: Term) {
   terminal.onResize(({ cols, rows }) => send(term, { type: 'resize', cols, rows }))
   term.terminal = terminal
   term.fit = fit
-  term.observer = new ResizeObserver(() => fit.fit())
+  term.observer = new ResizeObserver(() => fitTerminal(term))
   term.observer.observe(term.host)
-  fit.fit()
+  fitTerminal(term)
   send(term, { type: 'resize', cols: terminal.cols, rows: terminal.rows })
-  terminal.focus()
+  if (activeTerm.value === term.key) terminal.focus()
 }
 
 function send(term: Term, data: object) {
   if (term.socket?.readyState === WebSocket.OPEN) term.socket.send(JSON.stringify(data))
+}
+
+function fitTerminal(term: Term | undefined) {
+  // 隐藏面板中的 xterm 尺寸为 0，直接 fit 会把 PTY 压成 2×1。
+  if (!term?.terminal || !term.host || !term.host.clientWidth || !term.host.clientHeight) return
+  term.fit?.fit()
 }
 
 function dispose(term: Term, end: boolean) {
@@ -757,19 +842,90 @@ function dispose(term: Term, end: boolean) {
 }
 
 function endTerm(term: Term) {
+  const path = term.path
+  const splitKey = splitTermKeys.value[path]
   dispose(term, true)
   term.status = 'ended'
-  const list = terms.value[activePath.value] ?? []
-  terms.value[activePath.value] = list.filter(item => item !== term)
-  if (activeTerm.value === term.key) activeTerm.value = list.find(item => item !== term)?.key ?? ''
+  const remaining = (terms.value[path] ?? []).filter(item => item !== term)
+  terms.value[path] = remaining
+  if (splitKey === term.key) clearSplitTerm(path)
+  if (path === activePath.value && activeTerm.value === term.key) {
+    if (splitKey && splitKey !== term.key && remaining.some(item => item.key === splitKey)) {
+      activeTerm.value = splitKey
+      clearSplitTerm(path)
+    } else {
+      activeTerm.value = remaining[0]?.key ?? ''
+    }
+  }
 }
 
-function pauseTerm(term: Term | undefined) {
-  if (!term?.socket) return
-  term.socket.onclose = null
-  term.socket.close()
-  term.socket = undefined
-  if (term.status === 'connected') term.status = 'idle'
+function openTermMenu(event: MouseEvent, term: Term) {
+  event.preventDefault()
+  event.stopPropagation()
+  const menuWidth = 190
+  const menuHeight = 168
+  termMenu.value = {
+    x: Math.max(8, Math.min(event.clientX, window.innerWidth - menuWidth - 8)),
+    y: Math.max(8, Math.min(event.clientY, window.innerHeight - menuHeight - 8)),
+    path: term.path,
+    key: term.key,
+  }
+}
+
+function closeTermMenu() {
+  termMenu.value = null
+}
+
+function terminateMenuTerm() {
+  const term = contextTerm.value
+  closeTermMenu()
+  if (term) endTerm(term)
+}
+
+async function splitMenuTerm() {
+  const term = contextTerm.value
+  closeTermMenu()
+  if (term) await splitTerm(term)
+}
+
+async function unsplitMenuTerm() {
+  const path = termMenu.value?.path ?? activePath.value
+  closeTermMenu()
+  await unsplitTerm(path)
+}
+
+async function renameMenuTerm() {
+  const term = contextTerm.value
+  closeTermMenu()
+  if (term) await startRename(term)
+}
+
+async function startRename(term: Term) {
+  renamingTerm.value = { path: term.path, key: term.key }
+  renameValue.value = term.label
+  await nextTick()
+  renameInput.value?.focus()
+  renameInput.value?.select()
+}
+
+function commitRename() {
+  const target = renamingTerm.value
+  if (!target) return
+  const term = (terms.value[target.path] ?? []).find(item => item.key === target.key)
+  const label = renameValue.value.trim()
+  if (term && label) {
+    term.label = label
+    save()
+  }
+  renamingTerm.value = null
+}
+
+function cancelRename() {
+  renamingTerm.value = null
+}
+
+function setRenameInput(element: unknown) {
+  renameInput.value = element instanceof HTMLInputElement ? element : null
 }
 
 function startGitResize(event: PointerEvent) {
@@ -830,8 +986,11 @@ function refreshWhenVisible() {
   if (!document.hidden) refreshActive(false)
 }
 
-watch(activePath, async (path, previous) => {
-  pauseTerm((terms.value[previous] ?? []).find(term => term.key === lastTerms.value[previous]))
+// 切换终端时保持后台 WebSocket 连接。Codex 等全屏 TUI 依赖持续输出增量，
+// 断线后只重放截断的历史无法还原静态区域，输入框会消失。
+watch(activePath, async path => {
+  closeTermMenu()
+  cancelRename()
   activeTerm.value = lastTerms.value[path] ?? (terms.value[path] ?? [])[0]?.key ?? ''
   selection.value = null
   diffData.value = null
@@ -848,22 +1007,40 @@ watch(activePath, async (path, previous) => {
   const term = selectedTerm.value
   if (term) {
     if (term.status === 'idle') connect(term)
-    else term.fit?.fit()
+    else fitTerminal(term)
   }
+  fitTerminal(selectedSplitTerm.value)
 })
 
-watch(activeTerm, async (key, previous) => {
+watch(activeTerm, async key => {
   if (activePath.value && key) lastTerms.value[activePath.value] = key
-  pauseTerm((terms.value[activePath.value] ?? []).find(term => term.key === previous))
   await nextTick()
   const term = selectedTerm.value
   if (term) {
     if (term.status === 'idle') connect(term)
-    term.fit?.fit()
+    fitTerminal(term)
   }
+  fitTerminal(selectedSplitTerm.value)
+})
+
+watch(activeSplitTermKey, async () => {
+  await nextTick()
+  fitTerminal(selectedTerm.value)
+  fitTerminal(selectedSplitTerm.value)
+})
+
+watch(mainView, async view => {
+  if (view !== 'terminal') return
+  await nextTick()
+  fitTerminal(selectedTerm.value)
+  fitTerminal(selectedSplitTerm.value)
 })
 
 function onKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && termMenu.value) {
+    closeTermMenu()
+    return
+  }
   if (!event.altKey || event.ctrlKey || event.metaKey) return
   if (event.key === 'ArrowUp') {
     event.preventDefault()
@@ -982,14 +1159,26 @@ refreshTimer = window.setInterval(() => {
       <div class="git-resizer" :class="{ dragging: draggingResizer === 'git' }" title="拖动调整源代码管理宽度" @pointerdown="startGitResize"></div>
     </aside>
       <section class="main-pane"><div class="main-tabs"><button class="main-tab" :class="{active:mainView==='terminal'}" @click="mainView='terminal'"><span>›_</span> 终端</button><button v-if="selection" class="main-tab diff-tab" :class="{active:mainView==='diff'}" @click="mainView='diff'"><span>↔</span><span class="main-tab-name" :title="selection.file.path">{{selection.file.path}}</span><i class="tab-x" @click.stop="closeDiff()">×</i></button></div>
-        <div class="terminal-pane" v-show="mainView==='terminal'"><div class="terminal-toolbar"><div class="crumb"><span>{{activeProject.name}}</span><span class="slash">/</span><span class="path-text">{{activeProject.path}}</span></div><div class="terminal-actions"><span class="connection" :class="{online:connected}"><i></i>{{connected?'已连接':'未连接'}}</span><button v-if="selectedTerm" class="end-action" @click="endTerm(selectedTerm!)">结束终端</button></div></div><div class="terminal-hosts"><div v-for="t in Object.values(terms).flat()" :key="t.key" :ref="el=>t.host=el as HTMLDivElement" class="terminal-host" :class="{visible:activePath===Object.keys(terms).find(path=>(terms[path]??[]).includes(t)) && activeTerm===t.key}"></div><div v-if="!currentTerms.length" class="terminal-empty"><span class="prompt">›_</span><h2>从终端开始</h2><p>在 <code>{{activeProject.path}}</code> 中运行 Codex、Git 或其他本机命令。</p><button @click="newTerm">＋ 新建终端</button></div></div><div class="terminal-status"><span><i></i>{{selectedTerm?.status==='connected'?'PTY 已就绪':selectedTerm?.status==='connecting'?'正在连接…':'等待终端'}}</span><span>{{selectedTerm?.label??'无活动终端'}}</span></div></div>
+        <div class="terminal-pane" v-show="mainView==='terminal'"><div class="terminal-toolbar"><div class="crumb"><span>{{activeProject.name}}</span><span class="slash">/</span><span class="path-text">{{activeProject.path}}</span></div><div class="terminal-actions"><span class="connection" :class="{online:connected}"><i></i>{{connected?'已连接':'未连接'}}</span><button v-if="selectedTerm" class="end-action" @click="endTerm(selectedTerm!)">结束终端</button></div></div><div class="terminal-hosts" :class="{ split: !!activeSplitTermKey }"><div v-for="t in Object.values(terms).flat()" :key="t.key" :ref="el=>t.host=el as HTMLDivElement" class="terminal-host" :class="{ visible: isTermVisible(t), 'primary-pane': activeTerm===t.key }" :style="{ order: activeTerm===t.key ? 0 : 1 }" @focusin="onTerminalFocus(t)" @contextmenu.prevent.stop="openTermMenu($event,t)"></div><div v-if="!currentTerms.length" class="terminal-empty"><span class="prompt">›_</span><h2>从终端开始</h2><p>在 <code>{{activeProject.path}}</code> 中运行 Codex、Git 或其他本机命令。</p><button @click="newTerm">＋ 新建终端</button></div></div><div class="terminal-status"><span><i></i>{{selectedTerm?.status==='connected'?'PTY 已就绪':selectedTerm?.status==='connecting'?'正在连接…':'等待终端'}}</span><span>{{selectedTerm?.label??'无活动终端'}}</span></div></div>
         <DiffPanel v-show="mainView==='diff'" :diff="diffData" :loading="diffLoading" :error="diffError" :title="selection?.commitHash ? selection.file.path : selection?.file.path" :subtitle="selection?.commitHash ? `${selection.commitTitle} · ${selection.commitSubtitle}` : selection?.file.origPath ? `${selection.file.origPath} → ${selection.file.path}` : undefined" @back="closeDiff" @retry="retryDiff" />
       </section>
-      <aside class="term-pane"><div class="pane-heading"><span>终端</span><button class="add-term" title="新建终端" @click="newTerm">＋</button></div><div class="term-list"><button v-for="(t,index) in currentTerms" :key="t.key" class="term-item" :class="{selected:activeTerm===t.key}" @click="selectTerm(t)"><span class="terminal-icon">›_</span><span class="term-copy"><strong>{{t.label}}</strong><small>{{t.status==='connected'?'运行中':t.status==='connecting'?'正在连接':'已结束'}}</small></span><i :class="t.status"></i><span class="term-number">{{String(index+1).padStart(2,'0')}}</span></button></div><button class="new-term-row" @click="newTerm"><span>＋</span> 新建终端</button><div class="term-note"><span class="note-dot"></span>每个终端独立运行<br><span class="note-indent">切换项目不会结束进程</span></div></aside>
+      <aside class="term-pane"><div class="pane-heading"><span>终端</span><button class="add-term" title="新建终端" @click="newTerm">＋</button></div><div class="term-list"><div v-for="(t,index) in currentTerms" :key="t.key" class="term-item" :class="{selected:activeTerm===t.key, 'split-pane':activeSplitTermKey===t.key}" role="button" tabindex="0" @click="selectTerm(t)" @keydown.enter.prevent="selectTerm(t)" @keydown.space.prevent="selectTerm(t)" @contextmenu.prevent.stop="openTermMenu($event,t)"><span class="terminal-icon">›_</span><span class="term-copy"><input v-if="renamingTerm?.path===t.path && renamingTerm?.key===t.key" :ref="setRenameInput" v-model="renameValue" class="term-rename-input" aria-label="终端名称" @click.stop @contextmenu.stop @keydown.enter.stop.prevent="commitRename" @keydown.esc.stop.prevent="cancelRename" @blur="commitRename" /><template v-else><strong :title="t.label">{{t.label}}</strong><small>{{t.status==='connected'?'运行中':t.status==='connecting'?'正在连接':'已结束'}}</small></template></span><i :class="t.status"></i><span class="term-number">{{String(index+1).padStart(2,'0')}}</span></div></div><button class="new-term-row" @click="newTerm"><span>＋</span> 新建终端</button><div class="term-note"><span class="note-dot"></span>每个终端独立运行<br><span class="note-indent">切换项目不会结束进程</span></div></aside>
     </section>
     <section v-else class="no-project"><div class="welcome-mark">⌘</div><h1>先打开一个文件夹</h1><p>选择本机项目目录。终端将在该目录中启动，Git 变更也会显示在工作区。</p><button class="primary" @click="openPicker">打开文件夹</button><div class="home-hint">可浏览 <code>$HOME</code> 及其子目录</div><template v-if="REQUIRE_PAIRING"><label class="home-code-label" for="home-code">服务配对码</label><input id="home-code" v-model="code" class="home-code" type="password" placeholder="粘贴服务启动时显示的配对码"></template></section>
     <div v-if="picker" class="modal-backdrop" @click.self="picker=false"><section class="folder-modal"><header><div><h2>打开文件夹</h2><p>选择一个本机项目目录</p></div><button class="modal-close" @click="picker=false">×</button></header><div v-if="REQUIRE_PAIRING&&!code" class="pairing-row"><label for="pairing-code">服务配对码</label><input id="pairing-code" v-model="code" type="password" placeholder="粘贴 Rust 服务启动时显示的配对码" @change="browse()"></div><div class="folder-path"><span>⌂</span><code>{{folderPath||'$HOME'}}</code><button v-if="folderParent" @click="browse(folderParent)">↑ 上级</button></div><div class="folder-list"><button v-for="f in folders" :key="f.path" class="folder-entry" :class="{selected:folderPath===f.path}" @dblclick="browse(f.path)" @click="folderPath=f.path"><span>▰</span>{{f.name}}<b>›</b></button><div v-if="!folders.length" class="folder-empty">此目录没有可浏览的子文件夹</div></div><p v-if="folderError" class="folder-error">{{folderError}}</p><footer><span>仅限 $HOME 内的目录</span><button class="primary" :disabled="!folderPath" @click="addProject">打开此文件夹</button></footer></section></div>
     <div v-if="settings" class="modal-backdrop" @click.self="settings=false"><section class="folder-modal"><header><div><h2>设置</h2><p>默认打开的文件夹</p></div><button class="modal-close" @click="settings=false">×</button></header><div class="folder-path"><span>⌂</span><code>{{settingsPath||'$HOME'}}</code><button v-if="settingsParent" @click="browseSettings(settingsParent)">↑ 上级</button></div><div class="folder-list"><button v-for="f in settingsFolders" :key="f.path" class="folder-entry" :class="{selected:settingsPath===f.path}" @dblclick="browseSettings(f.path)" @click="settingsPath=f.path"><span>▰</span>{{f.name}}<b>›</b></button><div v-if="!settingsFolders.length" class="folder-empty">此目录没有可浏览的子文件夹</div></div><p v-if="settingsError" class="folder-error">{{settingsError}}</p><footer><button class="link-button" @click="saveDefaultFolder('')">恢复为 $HOME</button><span class="settings-hint">{{defaultFolder?'当前默认：'+defaultFolder:'未设置，使用 $HOME'}}</span><button class="primary" :disabled="!settingsPath" @click="pickDefaultHere">设为默认文件夹</button></footer></section></div>
     <footer class="app-foot"><span><i></i>本地 PTY · WebSocket</span><span>命令在你的机器上运行</span></footer>
   </main>
+  <Teleport to="body">
+    <template v-if="termMenu">
+      <div class="terminal-context-backdrop" @pointerdown="closeTermMenu" @contextmenu.prevent="closeTermMenu"></div>
+      <div class="terminal-context-menu" :style="{ left: `${termMenu.x}px`, top: `${termMenu.y}px` }" role="menu" @contextmenu.prevent>
+        <button type="button" role="menuitem" @click="terminateMenuTerm"><span class="menu-icon">×</span>终止终端</button>
+        <button type="button" role="menuitem" :disabled="!!splitTermKeys[termMenu.path]" @click="splitMenuTerm"><span class="menu-icon">◫</span>拆分终端</button>
+        <button type="button" role="menuitem" :disabled="!splitTermKeys[termMenu.path]" @click="unsplitMenuTerm"><span class="menu-icon">▣</span>取消拆分终端</button>
+        <div class="menu-separator"></div>
+        <button type="button" role="menuitem" @click="renameMenuTerm"><span class="menu-icon">✎</span>重命名</button>
+      </div>
+    </template>
+  </Teleport>
 </template>
