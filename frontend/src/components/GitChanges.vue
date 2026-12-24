@@ -1,14 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-
-export type GitFile = {
-  path: string
-  status: string
-  label?: string
-  code: string
-  staged?: boolean
-  origPath?: string | null
-}
+import type { GitFile } from '../gitTypes'
 
 const props = defineProps<{
   changes: GitFile[]
@@ -17,6 +9,7 @@ const props = defineProps<{
   loading: boolean
   error: string
   noRepo: boolean
+  projectPath?: string
 }>()
 
 const emit = defineEmits<{
@@ -25,21 +18,142 @@ const emit = defineEmits<{
   (e: 'refresh'): void
 }>()
 
+type TreeFile = {
+  kind: 'file'
+  key: string
+  name: string
+  path: string
+  file: GitFile
+}
+
+type TreeFolder = {
+  kind: 'folder'
+  key: string
+  name: string
+  path: string
+  children: TreeEntry[]
+  fileCount: number
+}
+
+type TreeEntry = TreeFile | TreeFolder
+type VisibleRow = {
+  kind: 'file' | 'folder'
+  key: string
+  depth: number
+  name: string
+  path: string
+  file?: GitFile
+  folder?: TreeFolder
+}
+
 const allFiles = computed<GitFile[]>(() => [
   ...props.staged.map(file => ({ ...file, staged: true })),
   ...props.changes.map(file => ({ ...file, staged: false })),
 ])
+const total = computed(() => allFiles.value.length)
 const selectedIndex = computed(() => allFiles.value.findIndex(file => fileKey(file) === props.selectedKey))
 const positionText = computed(() =>
   allFiles.value.length ? `${Math.max(selectedIndex.value + 1, 0)}/${allFiles.value.length}` : '0/0',
 )
-const total = computed(() => allFiles.value.length)
 const stagedExpanded = ref(true)
 const changesExpanded = ref(true)
+const collapsedDirs = ref<Set<string>>(new Set())
+const copyState = ref('')
+
+function buildTree(files: GitFile[], group: 'staged' | 'change'): TreeEntry[] {
+  type MutableFolder = {
+    kind: 'folder'
+    key: string
+    name: string
+    path: string
+    childMap: Map<string, TreeFile | MutableFolder>
+  }
+  const root: MutableFolder = {
+    kind: 'folder',
+    key: `${group}:`,
+    name: '',
+    path: '',
+    childMap: new Map(),
+  }
+
+  for (const file of files) {
+    const segments = file.path.split('/').filter(Boolean)
+    if (!segments.length) continue
+    let parent = root
+    segments.forEach((segment, index) => {
+      const last = index === segments.length - 1
+      const path = segments.slice(0, index + 1).join('/')
+      const key = `${group}:${last ? 'f' : 'd'}:${path}`
+      if (last) {
+        const leaf: TreeFile = { kind: 'file', key, name: segment, path: file.path, file }
+        parent.childMap.set(segment, leaf)
+        return
+      }
+      let folder = parent.childMap.get(segment)
+      if (!folder || folder.kind !== 'folder') {
+        folder = { kind: 'folder', key, name: segment, path, childMap: new Map() }
+        parent.childMap.set(segment, folder)
+      }
+      parent = folder as MutableFolder
+    })
+  }
+
+  function finalize(folder: MutableFolder): TreeEntry[] {
+    const entries: TreeEntry[] = []
+    for (const entry of folder.childMap.values()) {
+      if (entry.kind === 'file') {
+        entries.push(entry)
+        continue
+      }
+      const children = finalize(entry)
+      const fileCount = children.reduce((count, child) => count + (child.kind === 'file' ? 1 : child.fileCount), 0)
+      entries.push({
+        kind: 'folder',
+        key: entry.key,
+        name: entry.name,
+        path: entry.path,
+        children,
+        fileCount,
+      })
+    }
+    return entries.sort((left, right) => {
+      if (left.kind !== right.kind) return left.kind === 'folder' ? -1 : 1
+      return left.name.localeCompare(right.name, 'zh-CN')
+    })
+  }
+
+  return finalize(root)
+}
+
+const stagedTree = computed(() => buildTree(props.staged, 'staged'))
+const changesTree = computed(() => buildTree(props.changes, 'change'))
+
+function flattenTree(entries: TreeEntry[], depth = 0, rows: VisibleRow[] = []): VisibleRow[] {
+  for (const entry of entries) {
+    if (entry.kind === 'file') {
+      rows.push({ kind: 'file', key: entry.key, depth, name: entry.name, path: entry.path, file: entry.file })
+      continue
+    }
+    rows.push({ kind: 'folder', key: entry.key, depth, name: entry.name, path: entry.path, folder: entry })
+    if (!collapsedDirs.value.has(entry.key)) flattenTree(entry.children, depth + 1, rows)
+  }
+  return rows
+}
+
+const stagedRows = computed(() => flattenTree(stagedTree.value))
+const changesRows = computed(() => flattenTree(changesTree.value))
 
 function fileKey(file: GitFile) {
   return `${file.staged ? 'staged' : 'change'}:${file.path}`
 }
+
+function toggleFolder(key: string) {
+  const next = new Set(collapsedDirs.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  collapsedDirs.value = next
+}
+
 function glyph(file: GitFile) {
   switch (file.status) {
     case 'added': return 'A'
@@ -50,6 +164,7 @@ function glyph(file: GitFile) {
     default: return 'M'
   }
 }
+
 function statusText(file: GitFile) {
   const fallback: Record<string, string> = {
     added: '新增',
@@ -61,93 +176,127 @@ function statusText(file: GitFile) {
   }
   return file.label ?? fallback[file.status] ?? '修改'
 }
+
 function fileTitle(file: GitFile) {
   return file.origPath && file.origPath !== file.path ? `${file.origPath} → ${file.path}` : file.path
 }
-function splitPath(path: string) {
-  const index = path.lastIndexOf('/')
-  return index < 0
-    ? { name: path, dir: '' }
-    : { name: path.slice(index + 1), dir: path.slice(0, index + 1) }
+
+async function copyDiagnostics() {
+  const text = [
+    `路径: ${props.projectPath ?? '(未知)'}`,
+    `错误: ${props.error}`,
+    `时间: ${new Date().toISOString()}`,
+  ].join('\n')
+  try {
+    await navigator.clipboard.writeText(text)
+    copyState.value = '已复制'
+    window.setTimeout(() => { copyState.value = '' }, 1600)
+  } catch {
+    copyState.value = '复制失败'
+  }
 }
 </script>
 
 <template>
   <div class="sc-body">
-    <div v-if="error" class="sc-msg error" role="alert">
+    <div v-if="error" class="sc-error-state" role="alert">
+      <div class="sc-error-icon">!</div>
       <strong>无法读取 Git 状态</strong>
-      <p :title="error">{{ error }}</p>
-      <button type="button" @click="emit('refresh')">重试</button>
-    </div>
-    <div v-else-if="loading && !total" class="sc-msg loading" role="status"><span class="sc-spinner"></span>正在读取 Git 状态…</div>
-    <div class="sc-nav">
-      <button class="sc-step" :disabled="!total" title="上一个变更 (Alt+↑)" @click="emit('navigate', 'prev')">↑</button>
-      <button class="sc-step" :disabled="!total" title="下一个变更 (Alt+↓)" @click="emit('navigate', 'next')">↓</button>
-      <span class="sc-position" :title="`当前第 ${positionText} 个变更文件`">{{ positionText }}</span>
-      <span class="sc-total">{{ total ? `${total} 个变更` : '无变更' }}</span>
+      <p>{{ error }}</p>
+      <code v-if="projectPath" :title="projectPath">{{ projectPath }}</code>
+      <div class="sc-error-actions">
+        <button type="button" @click="emit('refresh')">重试</button>
+        <button type="button" class="secondary" @click="copyDiagnostics">{{ copyState || '复制诊断' }}</button>
+      </div>
     </div>
 
-    <div v-if="total" class="sc-groups" :class="{ under: loading }">
-      <section class="sc-group">
-        <header class="sc-group-head">
-          <button class="sc-group-toggle" type="button" :aria-expanded="stagedExpanded" :aria-label="`${stagedExpanded ? '收起' : '展开'}暂存的更改`" @click="stagedExpanded = !stagedExpanded">{{ stagedExpanded ? '⌄' : '›' }}</button>
-          <span class="sc-group-title">暂存的更改</span>
-          <span class="sc-group-count">{{ staged.length }}</span>
-        </header>
-        <div v-if="stagedExpanded && staged.length" class="sc-list">
-          <button
-            v-for="file in staged"
-            :key="'s:' + file.path"
-            class="sc-file enter"
-            :class="{ selected: selectedKey === 'staged:' + file.path }"
-            :title="fileTitle(file)"
-            @click="emit('select', { ...file, staged: true })"
-          >
-            <span class="sc-glyph" :class="file.status">{{ glyph(file) }}</span>
-            <span class="sc-copy">
-              <span class="sc-name" :title="file.path">{{ splitPath(file.path).name }}</span>
-              <span v-if="splitPath(file.path).dir" class="sc-dir" :title="file.path">{{ splitPath(file.path).dir }}</span>
-            </span>
-            <span class="sc-badge" :class="file.status">{{ statusText(file) }}</span>
+    <div v-else-if="loading && !total" class="sc-state" role="status">
+      <span class="sc-spinner"></span>
+      <span>正在读取 Git 状态…</span>
+    </div>
+
+    <template v-else>
+      <div class="sc-nav">
+        <button class="sc-step" :disabled="!total" title="上一个变更 (Alt+↑)" @click="emit('navigate', 'prev')">↑</button>
+        <button class="sc-step" :disabled="!total" title="下一个变更 (Alt+↓)" @click="emit('navigate', 'next')">↓</button>
+        <span class="sc-position" :title="`当前第 ${positionText} 个变更文件`">{{ positionText }}</span>
+        <span v-if="loading" class="sc-spinner compact" aria-hidden="true"></span>
+        <span class="sc-total">{{ total ? `${total} 个变更` : '无变更' }}</span>
+      </div>
+
+      <div v-if="noRepo" class="sc-state">
+        <strong>不是 Git 仓库</strong>
+        <p>此文件夹尚未初始化 Git 仓库</p>
+      </div>
+      <div v-else-if="!total && !loading" class="sc-state">
+        <strong>工作区干净</strong>
+        <p>没有可显示的变更</p>
+      </div>
+      <div v-else class="sc-groups" :class="{ under: loading }">
+        <section class="sc-group">
+          <button class="sc-group-head" type="button" :aria-expanded="stagedExpanded" @click="stagedExpanded = !stagedExpanded">
+            <span class="sc-chevron" :class="{ open: stagedExpanded }">›</span>
+            <span class="sc-group-title">暂存的更改</span>
+            <span class="sc-group-count">{{ staged.length }}</span>
           </button>
-        </div>
-        <p v-else-if="!staged.length" class="sc-group-empty">没有暂存的更改</p>
-      </section>
+          <div v-if="stagedExpanded && stagedRows.length" class="sc-tree">
+            <button
+              v-for="row in stagedRows"
+              :key="row.key"
+              class="sc-tree-row"
+              :class="{ folder: row.kind === 'folder', selected: row.file && selectedKey === fileKey(row.file) }"
+              :style="{ paddingLeft: `${7 + row.depth * 12}px` }"
+              type="button"
+              :title="row.file ? fileTitle(row.file) : row.path"
+              @click="row.kind === 'folder' ? toggleFolder(row.key) : row.file && emit('select', { ...row.file, staged: true })"
+            >
+              <template v-if="row.kind === 'folder'">
+                <span class="sc-chevron small" :class="{ open: !collapsedDirs.has(row.key) }">›</span>
+                <span class="sc-folder-icon">▱</span>
+                <span class="sc-name">{{ row.name }}</span>
+                <span class="sc-folder-count">{{ row.folder?.fileCount }}</span>
+              </template>
+              <template v-else-if="row.file">
+                <span class="sc-glyph" :class="row.file.status" :title="statusText(row.file)">{{ glyph(row.file) }}</span>
+                <span class="sc-name">{{ row.name }}</span>
+              </template>
+            </button>
+          </div>
+          <p v-else-if="!staged.length" class="sc-group-empty">没有暂存的更改</p>
+        </section>
 
-      <section class="sc-group">
-        <header class="sc-group-head">
-          <button class="sc-group-toggle" type="button" :aria-expanded="changesExpanded" :aria-label="`${changesExpanded ? '收起' : '展开'}更改`" @click="changesExpanded = !changesExpanded">{{ changesExpanded ? '⌄' : '›' }}</button>
-          <span class="sc-group-title">更改</span>
-          <span class="sc-group-count">{{ changes.length }}</span>
-        </header>
-        <div v-if="changesExpanded && changes.length" class="sc-list">
-          <button
-            v-for="file in changes"
-            :key="'c:' + file.path"
-            class="sc-file enter"
-            :class="{ selected: selectedKey === 'change:' + file.path }"
-            :title="fileTitle(file)"
-            @click="emit('select', { ...file, staged: false })"
-          >
-            <span class="sc-glyph" :class="file.status">{{ glyph(file) }}</span>
-            <span class="sc-copy">
-              <span class="sc-name" :title="file.path">{{ splitPath(file.path).name }}</span>
-              <span v-if="splitPath(file.path).dir" class="sc-dir" :title="file.path">{{ splitPath(file.path).dir }}</span>
-            </span>
-            <span class="sc-badge" :class="file.status">{{ statusText(file) }}</span>
+        <section class="sc-group">
+          <button class="sc-group-head" type="button" :aria-expanded="changesExpanded" @click="changesExpanded = !changesExpanded">
+            <span class="sc-chevron" :class="{ open: changesExpanded }">›</span>
+            <span class="sc-group-title">更改</span>
+            <span class="sc-group-count">{{ changes.length }}</span>
           </button>
-        </div>
-        <p v-else-if="!changes.length" class="sc-group-empty">没有工作区更改</p>
-      </section>
-    </div>
-
-    <div v-else-if="noRepo" class="empty-git compact-empty">
-      <strong>不是 Git 仓库</strong>
-      <p>此文件夹尚未初始化 Git 仓库</p>
-    </div>
-    <div v-else-if="!total && !loading" class="empty-git compact-empty" role="status">
-      <strong>工作区干净</strong>
-      <p>没有可显示的变更</p>
-    </div>
+          <div v-if="changesExpanded && changesRows.length" class="sc-tree">
+            <button
+              v-for="row in changesRows"
+              :key="row.key"
+              class="sc-tree-row"
+              :class="{ folder: row.kind === 'folder', selected: row.file && selectedKey === fileKey(row.file) }"
+              :style="{ paddingLeft: `${7 + row.depth * 12}px` }"
+              type="button"
+              :title="row.file ? fileTitle(row.file) : row.path"
+              @click="row.kind === 'folder' ? toggleFolder(row.key) : row.file && emit('select', { ...row.file, staged: false })"
+            >
+              <template v-if="row.kind === 'folder'">
+                <span class="sc-chevron small" :class="{ open: !collapsedDirs.has(row.key) }">›</span>
+                <span class="sc-folder-icon">▱</span>
+                <span class="sc-name">{{ row.name }}</span>
+                <span class="sc-folder-count">{{ row.folder?.fileCount }}</span>
+              </template>
+              <template v-else-if="row.file">
+                <span class="sc-glyph" :class="row.file.status" :title="statusText(row.file)">{{ glyph(row.file) }}</span>
+                <span class="sc-name">{{ row.name }}</span>
+              </template>
+            </button>
+          </div>
+          <p v-else-if="!changes.length" class="sc-group-empty">没有工作区更改</p>
+        </section>
+      </div>
+    </template>
   </div>
 </template>

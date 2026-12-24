@@ -1,6 +1,9 @@
 use std::{
+    io::Read,
     path::{Component, Path, PathBuf},
-    process::Command,
+    process::{Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -17,6 +20,8 @@ use crate::ws::AppState;
 const MAX_SIDE_BYTES: u64 = 512 * 1024;
 /// 二进制探测读取的字节数。
 const BINARY_PROBE_BYTES: usize = 8 * 1024;
+/// 后台 Git 查询的最长等待时间，避免网络盘或异常仓库永久占住请求。
+const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(serde::Deserialize)]
 pub struct RepoQuery {
@@ -36,6 +41,31 @@ pub struct DiffQuery {
 struct Repo {
     root: PathBuf,
     has_head: bool,
+}
+
+enum OpenRepoError {
+    MissingPath,
+    NotFound,
+    Forbidden(&'static str),
+    NotRepository,
+    Git(String),
+    Internal(String),
+}
+
+impl OpenRepoError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::MissingPath => api_error(StatusCode::BAD_REQUEST, "缺少仓库路径"),
+            Self::NotFound => api_error(StatusCode::NOT_FOUND, "目录不存在或无法访问"),
+            Self::Forbidden(message) => api_error(StatusCode::FORBIDDEN, message),
+            Self::NotRepository => api_error(StatusCode::BAD_REQUEST, "该目录不是 Git 仓库"),
+            Self::Git(message) => api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Git 仓库读取失败：{message}"),
+            ),
+            Self::Internal(message) => api_error(StatusCode::INTERNAL_SERVER_ERROR, message),
+        }
+    }
 }
 
 fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
@@ -70,8 +100,8 @@ fn require_auth(headers: &HeaderMap, state: &AppState) -> Result<(), Response> {
     }
 }
 
-fn run_git(root: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
-    Command::new("git")
+pub(crate) fn run_git(root: &Path, args: &[&str]) -> std::io::Result<Output> {
+    let mut child = Command::new("git")
         .arg("-C")
         .arg(root)
         // 后台查询不取得可选的锁（例如刷新索引），也不应等待终端输入或运行钩子/编辑器。
@@ -80,34 +110,101 @@ fn run_git(root: &Path, args: &[&str]) -> std::io::Result<std::process::Output> 
         .env("GIT_EDITOR", ":")
         .args(["-c", "log.showSignature=false"])
         .args(args)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("无法读取 git 标准输出"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| std::io::Error::other("无法读取 git 错误输出"))?;
+    let stdout_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        bytes
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() >= GIT_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("git 命令超过 {} 秒未完成", GIT_TIMEOUT.as_secs()),
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| std::io::Error::other("读取 git 标准输出失败"))?;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| std::io::Error::other("读取 git 错误输出失败"))?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
-fn open_repo(state: &AppState, raw_path: Option<&str>) -> Result<Repo, Response> {
+fn open_repo(state: &AppState, raw_path: Option<&str>) -> Result<Repo, OpenRepoError> {
     let requested = raw_path
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "缺少仓库路径"))?;
-    let canonical = PathBuf::from(requested)
-        .canonicalize()
-        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "目录不存在或无法访问"))?;
-    if !canonical.starts_with(&state.home) || !canonical.is_dir() {
-        return Err(api_error(StatusCode::FORBIDDEN, "只能访问主目录下的项目"));
+        .ok_or(OpenRepoError::MissingPath)?;
+    let canonical =
+        PathBuf::from(requested)
+            .canonicalize()
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => OpenRepoError::NotFound,
+                _ => OpenRepoError::Forbidden("目录无法访问"),
+            })?;
+    if !canonical.starts_with(&state.home) {
+        return Err(OpenRepoError::Forbidden("只能访问主目录下的项目"));
+    }
+    if !canonical.is_dir() {
+        return Err(OpenRepoError::NotFound);
     }
     let output = run_git(&canonical, &["rev-parse", "--show-toplevel"])
-        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("无法执行 git：{error}")))?;
+        .map_err(|error| OpenRepoError::Internal(format!("无法执行 git：{error}")))?;
     if !output.status.success() {
-        return Err(api_error(StatusCode::BAD_REQUEST, "该目录不是 Git 仓库"));
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.to_ascii_lowercase().contains("not a git repository") {
+            return Err(OpenRepoError::NotRepository);
+        }
+        return Err(OpenRepoError::Git(if stderr.is_empty() {
+            format!("git rev-parse 退出状态 {}", output.status)
+        } else {
+            stderr
+        }));
     }
     let root_text = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let root = PathBuf::from(root_text)
         .canonicalize()
-        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "无法解析仓库根目录"))?;
+        .map_err(|error| OpenRepoError::Internal(format!("无法解析仓库根目录：{error}")))?;
     if !root.starts_with(&state.home) {
-        return Err(api_error(StatusCode::FORBIDDEN, "仓库根目录不在允许范围内"));
+        return Err(OpenRepoError::Forbidden("仓库根目录不在允许范围内"));
     }
     let has_head = run_git(&root, &["rev-parse", "--verify", "HEAD"])
-        .ok()
-        .is_some_and(|output| output.status.success());
+        .map_err(|error| OpenRepoError::Internal(format!("无法检查 HEAD：{error}")))?
+        .status
+        .success();
     Ok(Repo { root, has_head })
 }
 
@@ -118,7 +215,10 @@ fn resolve_file(repo: &Repo, raw: &str) -> Result<(String, PathBuf), Response> {
     }
     let path = Path::new(raw);
     if path.is_absolute() {
-        return Err(api_error(StatusCode::BAD_REQUEST, "文件路径必须是仓库相对路径"));
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "文件路径必须是仓库相对路径",
+        ));
     }
     let mut normalized = PathBuf::new();
     for component in path.components() {
@@ -148,7 +248,10 @@ fn resolve_file(repo: &Repo, raw: &str) -> Result<(String, PathBuf), Response> {
         cursor.push(part);
         match std::fs::symlink_metadata(&cursor) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(api_error(StatusCode::FORBIDDEN, "不支持通过符号链接读取仓库外文件"));
+                return Err(api_error(
+                    StatusCode::FORBIDDEN,
+                    "不支持通过符号链接读取仓库外文件",
+                ));
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
@@ -181,10 +284,16 @@ fn read_worktree_file(absolute: &Path) -> Result<Vec<u8>, Response> {
         return Err(api_error(StatusCode::FORBIDDEN, "不支持读取符号链接内容"));
     }
     if metadata.is_dir() {
-        return Err(api_error(StatusCode::BAD_REQUEST, "目标是目录，无法作为文本比较"));
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "目标是目录，无法作为文本比较",
+        ));
     }
     if metadata.len() > MAX_SIDE_BYTES {
-        return Err(api_error(StatusCode::PAYLOAD_TOO_LARGE, "文件超过 512 KiB，无法在浏览器中比较"));
+        return Err(api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "文件超过 512 KiB，无法在浏览器中比较",
+        ));
     }
     std::fs::read(absolute).map_err(|_| api_error(StatusCode::BAD_REQUEST, "无法读取工作区文件"))
 }
@@ -197,7 +306,10 @@ fn read_git_object(repo: &Repo, spec: &str) -> Result<Option<Vec<u8>>, Response>
         return Ok(None);
     }
     if output.stdout.len() as u64 > MAX_SIDE_BYTES {
-        return Err(api_error(StatusCode::PAYLOAD_TOO_LARGE, "文件超过 512 KiB，无法在浏览器中比较"));
+        return Err(api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "文件超过 512 KiB，无法在浏览器中比较",
+        ));
     }
     Ok(Some(output.stdout))
 }
@@ -265,21 +377,19 @@ pub async fn git_status(
     }
     let repo = match open_repo(&state, query.path.as_deref()) {
         Ok(repo) => repo,
-        Err(response) => {
-            // 非 Git 目录不是接口错误：前端需要区分“不是仓库”和“无法访问”。
-            if response.status() == StatusCode::BAD_REQUEST {
-                return json_value(json!({
-                    "root": null,
-                    "branch": null,
-                    "hasHead": false,
-                    "isRepo": false,
-                    "changes": [],
-                    "staged": [],
-                    "files": [],
-                }));
-            }
-            return response;
+        // 只有明确的“不是 Git 仓库”才返回空状态；路径、权限和 Git 本身的问题必须让前端看到。
+        Err(OpenRepoError::NotRepository) => {
+            return json_value(json!({
+                "root": null,
+                "branch": null,
+                "hasHead": false,
+                "isRepo": false,
+                "changes": [],
+                "staged": [],
+                "files": [],
+            }));
         }
+        Err(error) => return error.into_response(),
     };
     let root_text = repo.root.to_string_lossy().to_string();
     let output = match run_git(
@@ -290,7 +400,15 @@ pub async fn git_status(
         Err(_) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "无法执行 git status"),
     };
     if !output.status.success() {
-        return api_error(StatusCode::BAD_REQUEST, "无法读取 Git 状态");
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            if stderr.is_empty() {
+                "无法读取 Git 状态".to_string()
+            } else {
+                format!("无法读取 Git 状态：{stderr}")
+            },
+        );
     }
 
     let mut changes = Vec::new();
@@ -329,7 +447,10 @@ pub async fn git_status(
             // u XY sub m1 m2 m3 mW h1 h2 h3 path
             let fields: Vec<&str> = text.splitn(11, ' ').collect();
             if fields.len() < 11 {
-                continue;
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Git 状态记录不完整（unmerged）",
+                );
             }
             let file = fields[10].to_string();
             let xy = fields[1];
@@ -354,12 +475,15 @@ pub async fn git_status(
         } else if let Some(rest) = text.strip_prefix("2 ") {
             (2, rest)
         } else {
-            continue;
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("无法识别 Git 状态记录：{text}"),
+            );
         };
         let field_count = if kind == 2 { 9 } else { 8 };
         let parts: Vec<&str> = rest.splitn(field_count, ' ').collect();
         if parts.len() < field_count {
-            continue;
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, "Git 状态记录字段不足");
         }
         let xy = parts[0];
         let mut chars = xy.chars();
@@ -367,7 +491,13 @@ pub async fn git_status(
         let new_status = chars.next().unwrap_or('.');
         let file = parts[field_count - 1].to_string();
         let orig_path = if kind == 2 {
-            records.next().map(|value| String::from_utf8_lossy(value).to_string())
+            let Some(orig) = records.next() else {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Git 重命名记录缺少旧路径",
+                );
+            };
+            Some(String::from_utf8_lossy(orig).to_string())
         } else {
             None
         };
@@ -416,7 +546,11 @@ pub async fn git_status(
 }
 
 /// 组合差异响应的公共部分；旧内容与新内容都为空时仍会返回，由前端显示“没有差异”。
-fn diff_payload(old_content: Option<Vec<u8>>, new_content: Option<Vec<u8>>, mut meta: Value) -> Response {
+fn diff_payload(
+    old_content: Option<Vec<u8>>,
+    new_content: Option<Vec<u8>>,
+    mut meta: Value,
+) -> Response {
     let old_binary = old_content.as_deref().is_some_and(is_binary);
     let new_binary = new_content.as_deref().is_some_and(is_binary);
     let binary = old_binary || new_binary;
@@ -441,8 +575,12 @@ fn diff_payload(old_content: Option<Vec<u8>>, new_content: Option<Vec<u8>>, mut 
             object.insert("oldText".into(), json!(old_text));
             object.insert("newText".into(), json!(new_text));
             // 不是二进制但无法按 UTF-8 解码时，两侧文字会退化为空，标记出来让前端提示。
-            let lossy = old_content.as_deref().is_some_and(|bytes| decode_text(bytes).is_none())
-                || new_content.as_deref().is_some_and(|bytes| decode_text(bytes).is_none());
+            let lossy = old_content
+                .as_deref()
+                .is_some_and(|bytes| decode_text(bytes).is_none())
+                || new_content
+                    .as_deref()
+                    .is_some_and(|bytes| decode_text(bytes).is_none());
             object.insert("unreadableEncoding".into(), json!(lossy));
         }
     }
@@ -465,7 +603,7 @@ pub async fn git_diff(
     }
     let repo = match open_repo(&state, query.path.as_deref()) {
         Ok(repo) => repo,
-        Err(response) => return response,
+        Err(error) => return error.into_response(),
     };
     let raw_file = match query.file.as_deref() {
         Some(value) if !value.is_empty() => value,
@@ -548,7 +686,7 @@ pub async fn git_commit_file(
     }
     let repo = match open_repo(&state, query.path.as_deref()) {
         Ok(repo) => repo,
-        Err(response) => return response,
+        Err(error) => return error.into_response(),
     };
     let raw_file = match query.file.as_deref() {
         Some(value) if !value.is_empty() => value,
@@ -569,13 +707,20 @@ pub async fn git_commit_file(
         return api_error(StatusCode::BAD_REQUEST, "提交哈希无效");
     }
     let meta = match run_git(&repo.root, &["show", "-s", "--format=%H%x1f%P", hash]) {
-        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout).to_string(),
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).to_string()
+        }
         Ok(_) => return api_error(StatusCode::NOT_FOUND, "提交不存在"),
         Err(_) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "无法读取提交信息"),
     };
     let mut fields = meta.split('\x1f');
     let full_hash = fields.next().unwrap_or("").trim().to_string();
-    let parent = fields.next().unwrap_or("").split_whitespace().next().map(str::to_string);
+    let parent = fields
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .next()
+        .map(str::to_string);
 
     // 提交中的文件名以提交里的名字为准；对于重命名，旧内容在父提交中的 `oldPath` 里。
     let old_relative = query
@@ -631,9 +776,24 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        Command::new("git").arg("-C").arg(&dir).args(["init", "-q"]).status().unwrap();
-        Command::new("git").arg("-C").arg(&dir).args(["config", "user.email", "test@example.com"]).status().unwrap();
-        Command::new("git").arg("-C").arg(&dir).args(["config", "user.name", "Test"]).status().unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["config", "user.email", "test@example.com"])
+            .status()
+            .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["config", "user.name", "Test"])
+            .status()
+            .unwrap();
         dir
     }
 

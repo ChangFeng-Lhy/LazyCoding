@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc -b && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:graph": "node --experimental-strip-types --test tests/gitGraph.test.mjs"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",

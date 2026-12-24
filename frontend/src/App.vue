@@ -2,261 +2,985 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { FitAddon } from '@xterm/addon-fit'
 import { Terminal } from '@xterm/xterm'
-import GitChanges, { type GitFile } from './components/GitChanges.vue'
+import GitChanges from './components/GitChanges.vue'
+import GitHistory from './components/GitHistory.vue'
 import DiffPanel, { type DiffPayload } from './components/DiffPanel.vue'
+import type {
+  CommitDetail,
+  CommitDetailState,
+  CommitFile,
+  GitFile,
+  HistoryScope,
+  TimelineCommit,
+} from './gitTypes'
 
 type Folder = { name: string; path: string }
-type Ref = { kind: string; name: string }
-type Commit = { hash:string; short:string; subject:string; author:string; date:string; parents:string[]; refs:Ref[] }
-type CommitFile = { path:string; oldPath?:string|null; status:string; label?:string; added:string; deleted:string }
-type CommitDetail = { hash:string; short:string; subject:string; body:string; author:string; email:string; date:string; parents:string[]; files:CommitFile[] }
-type Project = { path: string; name: string; files: GitFile[]; staged: GitFile[]; root: string|null; branch: string|null; hasHead: boolean; gitLoaded: boolean; gitError: string; gitNoRepo: boolean }
-type Term = { key: string; label: string; id?: number; terminal?: Terminal; fit?: FitAddon; socket?: WebSocket; status: 'idle'|'connecting'|'connected'|'ended'; host?: HTMLDivElement; observer?: ResizeObserver }
-type GraphCommit = { commit: Commit; lane: number; lanes: Array<{from: number; to: number; color: number; merge: boolean}>; color: number; passThrough: number[] }
-type Selection = { key: string; file: GitFile; commitHash?: string; commitTitle?: string; commitSubtitle?: string }
-const TOKEN_KEY='myserver.pairing-code', PROJECTS_KEY='myserver.projects', DEFAULT_PATH_KEY='myserver.default-folder', REQUIRE_PAIRING=false
-const code=ref(sessionStorage.getItem(TOKEN_KEY) ?? '')
-const defaultFolder=ref(localStorage.getItem(DEFAULT_PATH_KEY) ?? '')
-const savedProjects=JSON.parse(localStorage.getItem(PROJECTS_KEY) ?? '[]') as Array<{path:string;name:string;terms?:Array<{key:string;label:string;id?:number}>}>
-const projects=ref<Project[]>(savedProjects.map(({path,name})=>({path,name,files:[],staged:[],root:null,branch:null,hasHead:false,gitLoaded:false,gitError:'',gitNoRepo:false})))
-const activePath=ref(projects.value[0]?.path ?? '')
-const terms=ref<Record<string,Term[]>>(Object.fromEntries(savedProjects.map(p=>[p.path,(p.terms??[]).map(t=>({...t,status:'idle' as const}))])))
-const activeTerm=ref('')
-const lastTerms=ref<Record<string,string>>({})
-const picker=ref(false), folderPath=ref(''), folders=ref<Folder[]>([]), folderParent=ref<string|null>(null), folderError=ref('')
-const settings=ref(false), settingsPath=ref(''), settingsFolders=ref<Folder[]>([]), settingsParent=ref<string|null>(null), settingsError=ref('')
-const gitView=ref<'changes'|'timeline'>('changes')
-const mainView=ref<'terminal'|'diff'>('terminal')
-const timeline=ref<Commit[]>([])
-const graph=computed<GraphCommit[]>(()=>buildGraph(timeline.value))
-const expandedCommit=ref(''), commitDetail=ref<CommitDetail|null>(null), commitLoading=ref(false), commitError=ref('')
-const selection=ref<Selection|null>(null)
-const diffData=ref<DiffPayload|null>(null)
-const diffLoading=ref(false), diffError=ref('')
-let diffRequest=0
-const gitFiles=computed(()=>projects.value.find(p=>p.path===activePath.value)?.files ?? [])
-const stagedFiles=computed(()=>projects.value.find(p=>p.path===activePath.value)?.staged ?? [])
-const activeGitProject=computed(()=>projects.value.find(p=>p.path===activePath.value))
-const gitLoading=ref(false)
-const currentTerms=computed(()=>terms.value[activePath.value] ?? [])
-const activeProject=computed(()=>projects.value.find(p=>p.path===activePath.value))
-const selectedTerm=computed(()=>currentTerms.value.find(t=>t.key===activeTerm.value))
-const connected=computed(()=>selectedTerm.value?.status==='connected')
-let refreshTimer: number|undefined
-function api(path:string){return fetch(path,{headers:{'x-pairing-code':code.value}})}
-function save(){localStorage.setItem(PROJECTS_KEY,JSON.stringify(projects.value.map(({path,name})=>({path,name,terms:(terms.value[path]??[]).map(t=>({key:t.key,label:t.label,id:t.id}))}))))}
-async function refreshGit(project:Project, showLoading=false){
-  if(showLoading || !project.gitLoaded)gitLoading.value=true
-  try{
-    const r=await api(`/api/git?path=${encodeURIComponent(project.path)}`)
-    if(!r.ok){
-      const body=await r.json().catch(()=>null)
-      throw new Error(body?.error ?? `HTTP ${r.status}`)
+type SavedProject = { path: string; name: string; terms?: Array<{ key: string; label: string; id?: number }> }
+type Project = {
+  path: string
+  name: string
+  files: GitFile[]
+  staged: GitFile[]
+  root: string | null
+  branch: string | null
+  hasHead: boolean
+  gitLoaded: boolean
+  gitLoading: boolean
+  gitError: string
+  gitNoRepo: boolean
+  gitFetchedAt: number
+  timeline: TimelineCommit[]
+  timelineLoaded: boolean
+  timelineLoading: boolean
+  timelineLoadingMore: boolean
+  timelineError: string
+  timelineHasMore: boolean
+}
+type Term = {
+  key: string
+  label: string
+  id?: number
+  terminal?: Terminal
+  fit?: FitAddon
+  socket?: WebSocket
+  status: 'idle' | 'connecting' | 'connected' | 'ended'
+  host?: HTMLDivElement
+  observer?: ResizeObserver
+}
+type Selection = {
+  key: string
+  file: GitFile
+  commitHash?: string
+  commitTitle?: string
+  commitSubtitle?: string
+}
+type RequestRecord = { seq: number; controller: AbortController }
+
+const TOKEN_KEY = 'myserver.pairing-code'
+const PROJECTS_KEY = 'myserver.projects'
+const ACTIVE_PATH_KEY = 'myserver.active-path'
+const DEFAULT_PATH_KEY = 'myserver.default-folder'
+const GIT_PANE_WIDTH_KEY = 'myserver.git-pane-width'
+const CHANGES_RATIO_KEY = 'myserver.changes-ratio'
+const HISTORY_SCOPE_KEY = 'myserver.history-scope'
+const REQUIRE_PAIRING = false
+
+function clamp(value: number, minimum: number, maximum: number) {
+  return Math.min(maximum, Math.max(minimum, value))
+}
+
+function readSavedProjects(): SavedProject[] {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(PROJECTS_KEY) ?? '[]') as unknown
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter((item): item is SavedProject =>
+      !!item && typeof item === 'object'
+      && typeof (item as SavedProject).path === 'string'
+      && typeof (item as SavedProject).name === 'string')
+  } catch {
+    return []
+  }
+}
+
+function createProject(path: string, name: string): Project {
+  return {
+    path,
+    name,
+    files: [],
+    staged: [],
+    root: null,
+    branch: null,
+    hasHead: false,
+    gitLoaded: false,
+    gitLoading: false,
+    gitError: '',
+    gitNoRepo: false,
+    gitFetchedAt: 0,
+    timeline: [],
+    timelineLoaded: false,
+    timelineLoading: false,
+    timelineLoadingMore: false,
+    timelineError: '',
+    timelineHasMore: false,
+  }
+}
+
+const savedProjects = readSavedProjects()
+const code = ref(sessionStorage.getItem(TOKEN_KEY) ?? '')
+const defaultFolder = ref(localStorage.getItem(DEFAULT_PATH_KEY) ?? '')
+const projects = ref<Project[]>(savedProjects.map(project => createProject(project.path, project.name)))
+const savedActivePath = localStorage.getItem(ACTIVE_PATH_KEY) ?? ''
+const activePath = ref(
+  projects.value.some(project => project.path === savedActivePath)
+    ? savedActivePath
+    : projects.value[0]?.path ?? '',
+)
+const terms = ref<Record<string, Term[]>>(Object.fromEntries(savedProjects.map(project => [
+  project.path,
+  (project.terms ?? []).map(term => ({ ...term, status: 'idle' as const })),
+])))
+const activeTerm = ref('')
+const lastTerms = ref<Record<string, string>>({})
+const picker = ref(false)
+const folderPath = ref('')
+const folders = ref<Folder[]>([])
+const folderParent = ref<string | null>(null)
+const folderError = ref('')
+const settings = ref(false)
+const settingsPath = ref('')
+const settingsFolders = ref<Folder[]>([])
+const settingsParent = ref<string | null>(null)
+const settingsError = ref('')
+
+const mainView = ref<'terminal' | 'diff'>('terminal')
+const selection = ref<Selection | null>(null)
+const diffData = ref<DiffPayload | null>(null)
+const diffLoading = ref(false)
+const diffError = ref('')
+const expandedCommits = ref<Record<string, boolean>>({})
+const commitDetails = ref<Record<string, CommitDetailState>>({})
+
+const savedWidth = Number(localStorage.getItem(GIT_PANE_WIDTH_KEY) ?? 280)
+const gitPaneWidth = ref(clamp(Number.isFinite(savedWidth) ? savedWidth : 280, 220, 420))
+const savedRatio = Number(localStorage.getItem(CHANGES_RATIO_KEY) ?? 45)
+const changesRatio = ref(clamp(Number.isFinite(savedRatio) ? savedRatio : 45, 18, 72))
+const changesCollapsed = ref(false)
+const historyCollapsed = ref(false)
+const draggingResizer = ref<'' | 'git' | 'stack'>('')
+const historyScope = ref<HistoryScope>(localStorage.getItem(HISTORY_SCOPE_KEY) === 'all' ? 'all' : 'current')
+
+let refreshTimer: number | undefined
+let diffRequest = 0
+let requestCounter = 0
+const gitRequests = new Map<string, RequestRecord>()
+const timelineRequests = new Map<string, RequestRecord>()
+const commitRequests = new Map<string, RequestRecord>()
+
+const activeProject = computed(() => projects.value.find(project => project.path === activePath.value))
+const activeGitProject = computed(() => activeProject.value)
+const currentTerms = computed(() => terms.value[activePath.value] ?? [])
+const selectedTerm = computed(() => currentTerms.value.find(term => term.key === activeTerm.value))
+const connected = computed(() => selectedTerm.value?.status === 'connected')
+const gitFiles = computed(() => activeGitProject.value?.files ?? [])
+const stagedFiles = computed(() => activeGitProject.value?.staged ?? [])
+const gitLoading = computed(() => activeGitProject.value?.gitLoading ?? false)
+const totalChanges = computed(() => gitFiles.value.length + stagedFiles.value.length)
+const timeline = computed(() => activeGitProject.value?.timeline ?? [])
+const historyError = computed(() => {
+  const project = activeGitProject.value
+  if (!project) return ''
+  if (project.timelineError) return project.timelineError
+  if (project.gitNoRepo) return '当前文件夹不是 Git 仓库'
+  if (project.gitError) return 'Git 仓库读取失败，暂时无法加载提交历史'
+  return ''
+})
+const workspaceStyle = computed(() => ({ '--git-pane-width': `${gitPaneWidth.value}px` }))
+const stackStyle = computed(() => ({ '--changes-ratio': `${changesRatio.value}%` }))
+
+function api(path: string, signal?: AbortSignal) {
+  return fetch(path, { headers: { 'x-pairing-code': code.value }, signal })
+}
+
+function isAbortError(error: unknown) {
+  return error instanceof DOMException && error.name === 'AbortError'
+}
+
+async function apiErrorText(response: Response) {
+  const body = await response.json().catch(() => null) as { error?: string } | null
+  const message = body?.error ?? `HTTP ${response.status}`
+  return message.includes('HTTP ') ? message : `${message}（HTTP ${response.status}）`
+}
+
+function save() {
+  localStorage.setItem(PROJECTS_KEY, JSON.stringify(projects.value.map(project => ({
+    path: project.path,
+    name: project.name,
+    terms: (terms.value[project.path] ?? []).map(term => ({ key: term.key, label: term.label, id: term.id })),
+  }))))
+  if (activePath.value) localStorage.setItem(ACTIVE_PATH_KEY, activePath.value)
+  else localStorage.removeItem(ACTIVE_PATH_KEY)
+}
+
+async function refreshGit(project: Project, showLoading = false) {
+  gitRequests.get(project.path)?.controller.abort()
+  const controller = new AbortController()
+  const seq = ++requestCounter
+  gitRequests.set(project.path, { seq, controller })
+  if (showLoading || !project.gitLoaded) project.gitLoading = true
+
+  try {
+    const response = await api(`/api/git?path=${encodeURIComponent(project.path)}`, controller.signal)
+    if (seq !== gitRequests.get(project.path)?.seq) return
+    if (!response.ok) throw new Error(await apiErrorText(response))
+    const data = await response.json() as Record<string, unknown>
+    if (seq !== gitRequests.get(project.path)?.seq) return
+
+    const previousBranch = project.branch
+    project.files = Array.isArray(data.changes) ? data.changes as GitFile[] : []
+    project.staged = Array.isArray(data.staged) ? data.staged as GitFile[] : []
+    project.root = typeof data.root === 'string' ? data.root : null
+    project.branch = typeof data.branch === 'string' ? data.branch : null
+    project.hasHead = !!data.hasHead
+    project.gitNoRepo = data.isRepo === false
+    project.gitError = ''
+    project.gitFetchedAt = Date.now()
+    project.gitLoaded = true
+
+    if (previousBranch && previousBranch !== project.branch) {
+      project.timeline = []
+      project.timelineLoaded = false
+      expandedCommits.value = {}
+      commitDetails.value = {}
+      abortCommitRequests()
     }
-    const d=await r.json()
-    project.files=d.changes ?? []
-    project.staged=d.staged ?? []
-    project.root=d.root ?? null
-    project.branch=d.branch ?? null
-    project.hasHead=!!d.hasHead
-    project.gitNoRepo=d.isRepo===false
-    project.gitError=''
-    project.gitLoaded=true
-    if(activePath.value===project.path){
-      await refreshTimeline(project)
+
+    if (activePath.value === project.path) {
+      void refreshTimeline(project, false, project.timelineLoaded)
       await reconcileSelection()
     }
-  }catch(e){
-    project.gitError=(e as Error).message||'无法读取 Git 状态'
-    project.gitLoaded=true
-  }finally{
-    if(activePath.value===project.path)gitLoading.value=false
-  }
-}
-async function reconcileSelection(){
-  const project=activeGitProject.value
-  if(!project)return
-  const current=selection.value
-  if(mainView.value==='diff'&&current&&!current.commitHash){
-    const exists=[...project.staged,...project.files].find(f=>selectionKey(f)===current.key)
-    if(!exists){
-      // 保留 diff 标签但提示文件已从变更列表消失，不用空白冒充内容。
-      diffData.value=null
-      diffLoading.value=false
-      diffError.value='该文件已不在当前变更列表中（可能已提交、还原或移出仓库）'
-    }else{
-      await loadWorktreeDiff(exists)
+  } catch (error) {
+    if (isAbortError(error) || seq !== gitRequests.get(project.path)?.seq) return
+    project.gitError = (error as Error).message || '无法读取 Git 状态'
+    project.gitNoRepo = false
+    project.gitLoaded = true
+  } finally {
+    if (seq === gitRequests.get(project.path)?.seq) {
+      project.gitLoading = false
+      gitRequests.delete(project.path)
     }
   }
 }
-async function browse(path=''){if(REQUIRE_PAIRING&&!code.value){folderError.value='请先输入服务配对码';return}try{const url=path?`/api/folders?path=${encodeURIComponent(path)}`:'/api/folders';const r=await api(url);if(!r.ok)throw new Error('无法读取此目录');const d=await r.json();folderPath.value=d.path;folderParent.value=d.parent;folders.value=d.entries;folderError.value=''}catch(e){folderError.value=(e as Error).message}}
-async function browseSettings(path=''){try{const url=path?`/api/folders?path=${encodeURIComponent(path)}`:'/api/folders';const r=await api(url);if(!r.ok)throw new Error('无法读取此目录');const d=await r.json();settingsPath.value=d.path;settingsParent.value=d.parent;settingsFolders.value=d.entries;settingsError.value=''}catch(e){settingsError.value=(e as Error).message}}
-async function openPicker(){picker.value=true;await browse(defaultFolder.value)}
-async function openSettings(){settings.value=true;settingsPath.value=defaultFolder.value||'';await browseSettings(defaultFolder.value)}
-function saveDefaultFolder(path:string){defaultFolder.value=path;if(path)localStorage.setItem(DEFAULT_PATH_KEY,path);else localStorage.removeItem(DEFAULT_PATH_KEY);settings.value=false}
-function pickDefaultHere(){if(settingsPath.value)saveDefaultFolder(settingsPath.value)}
-async function refreshTimeline(project:Project){try{const r=await api(`/api/timeline?path=${encodeURIComponent(project.path)}`);if(r.ok)timeline.value=(await r.json()).commits??[]}catch{timeline.value=[]}}
-async function toggleCommit(commit:Commit){if(expandedCommit.value===commit.hash){expandedCommit.value='';commitDetail.value=null;return}expandedCommit.value=commit.hash;commitDetail.value=null;commitError.value='';if(!activeProject.value)return;commitLoading.value=true;try{const r=await api(`/api/commit?path=${encodeURIComponent(activeProject.value.path)}&hash=${commit.hash}`);if(!r.ok)throw new Error('无法读取提交详情');commitDetail.value=await r.json()}catch(e){commitError.value=(e as Error).message}finally{commitLoading.value=false}}
-function selectionKey(file:GitFile){return `${file.staged?'staged':'change'}:${file.path}`}
-function findSelectionByDirection(direction:'prev'|'next'){
-  const project=activeGitProject.value
-  if(!project)return null
-  const all=[...project.staged.map(f=>({...f,staged:true})),...project.files.map(f=>({...f,staged:false}))]
-  if(!all.length)return null
-  const current=all.findIndex(f=>selectionKey(f)===selection.value?.key)
-  if(current<0)return all[direction==='next'?0:all.length-1]!
-  const next=(current+(direction==='next'?1:-1)+all.length)%all.length
+
+async function refreshTimeline(project: Project, loadMore = false, silent = false) {
+  if (activePath.value !== project.path || !project.gitLoaded) return
+  if (project.gitNoRepo || !project.hasHead) {
+    project.timeline = []
+    project.timelineHasMore = false
+    project.timelineLoaded = true
+    project.timelineError = ''
+    return
+  }
+
+  const previous = timelineRequests.get(project.path)
+  if (loadMore) {
+    if (project.timelineLoading || project.timelineLoadingMore) return
+  } else {
+    previous?.controller.abort()
+  }
+
+  const controller = new AbortController()
+  const seq = ++requestCounter
+  timelineRequests.set(project.path, { seq, controller })
+  if (loadMore) project.timelineLoadingMore = true
+  else project.timelineLoading = !silent
+
+  try {
+    const skip = loadMore ? project.timeline.length : 0
+    const params = new URLSearchParams({
+      path: project.path,
+      skip: String(skip),
+      limit: '50',
+      scope: historyScope.value,
+    })
+    if (historyScope.value === 'current' && project.branch) params.set('branch', project.branch)
+
+    const response = await api(`/api/timeline?${params.toString()}`, controller.signal)
+    if (seq !== timelineRequests.get(project.path)?.seq) return
+    if (!response.ok) throw new Error(await apiErrorText(response))
+    const data = await response.json() as { commits?: TimelineCommit[]; hasMore?: boolean }
+    if (seq !== timelineRequests.get(project.path)?.seq) return
+
+    const commits = Array.isArray(data.commits) ? data.commits : []
+    if (loadMore) {
+      const known = new Set(project.timeline.map(commit => commit.hash))
+      project.timeline = [...project.timeline, ...commits.filter(commit => !known.has(commit.hash))]
+    } else {
+      project.timeline = commits
+    }
+    project.timelineHasMore = !!data.hasMore
+    project.timelineLoaded = true
+    project.timelineError = ''
+  } catch (error) {
+    if (isAbortError(error) || seq !== timelineRequests.get(project.path)?.seq) return
+    project.timelineError = (error as Error).message || '无法读取提交历史'
+    project.timelineLoaded = true
+  } finally {
+    if (seq === timelineRequests.get(project.path)?.seq) {
+      project.timelineLoading = false
+      project.timelineLoadingMore = false
+      timelineRequests.delete(project.path)
+    }
+  }
+}
+
+async function reconcileSelection() {
+  const project = activeGitProject.value
+  const current = selection.value
+  if (!project || !current || current.commitHash || mainView.value !== 'diff') return
+  const all = [
+    ...project.staged.map(file => ({ ...file, staged: true })),
+    ...project.files.map(file => ({ ...file, staged: false })),
+  ]
+  const exists = all.find(file => selectionKey(file) === current.key)
+    ?? all.find(file => file.path === current.file.path)
+  if (!exists) {
+    diffData.value = null
+    diffLoading.value = false
+    diffError.value = '该文件已不在当前变更列表中（可能已提交、还原或移出仓库）'
+    return
+  }
+  selection.value = { ...current, key: selectionKey(exists), file: exists }
+  await loadWorktreeDiff(exists)
+}
+
+function loadCommitDetail(project: Project, commit: TimelineCommit) {
+  commitRequests.get(commit.hash)?.controller.abort()
+  const previous = commitDetails.value[commit.hash]
+  const controller = new AbortController()
+  const seq = ++requestCounter
+  commitRequests.set(commit.hash, { seq, controller })
+  commitDetails.value = {
+    ...commitDetails.value,
+    [commit.hash]: { loading: true, error: '', data: previous?.data ?? null },
+  }
+
+  void (async () => {
+    try {
+      const params = new URLSearchParams({ path: project.path, hash: commit.hash })
+      const response = await api(`/api/commit?${params.toString()}`, controller.signal)
+      if (seq !== commitRequests.get(commit.hash)?.seq) return
+      if (!response.ok) throw new Error(await apiErrorText(response))
+      const detail = await response.json() as CommitDetail
+      if (seq !== commitRequests.get(commit.hash)?.seq || activePath.value !== project.path) return
+      commitDetails.value = {
+        ...commitDetails.value,
+        [commit.hash]: { loading: false, error: '', data: detail },
+      }
+    } catch (error) {
+      if (isAbortError(error) || seq !== commitRequests.get(commit.hash)?.seq) return
+      commitDetails.value = {
+        ...commitDetails.value,
+        [commit.hash]: {
+          loading: false,
+          error: (error as Error).message || '无法读取提交详情',
+          data: previous?.data ?? null,
+        },
+      }
+    } finally {
+      if (seq === commitRequests.get(commit.hash)?.seq) commitRequests.delete(commit.hash)
+    }
+  })()
+}
+
+function toggleCommit(commit: TimelineCommit) {
+  const project = activeGitProject.value
+  if (!project) return
+  if (expandedCommits.value[commit.hash]) {
+    const next = { ...expandedCommits.value }
+    delete next[commit.hash]
+    expandedCommits.value = next
+    return
+  }
+  expandedCommits.value = { ...expandedCommits.value, [commit.hash]: true }
+  if (!commitDetails.value[commit.hash]?.data) loadCommitDetail(project, commit)
+}
+
+function onScopeChange(event: Event) {
+  const value = (event.target as HTMLSelectElement).value === 'all' ? 'all' : 'current'
+  historyScope.value = value
+  localStorage.setItem(HISTORY_SCOPE_KEY, value)
+  expandedCommits.value = {}
+  commitDetails.value = {}
+  abortCommitRequests()
+  const project = activeGitProject.value
+  if (project) void refreshTimeline(project, false, false)
+}
+
+function refreshActive(showLoading = true) {
+  const project = activeGitProject.value
+  if (!project) return
+  void refreshGit(project, showLoading)
+}
+
+function refreshHistory() {
+  const project = activeGitProject.value
+  if (!project) return
+  if (project.gitError || project.gitNoRepo) {
+    void refreshGit(project, true)
+    return
+  }
+  void refreshTimeline(project, false, false)
+}
+
+function loadMoreHistory() {
+  const project = activeGitProject.value
+  if (project) void refreshTimeline(project, true, false)
+}
+
+function selectionKey(file: GitFile) {
+  return `${file.staged ? 'staged' : 'change'}:${file.path}`
+}
+
+function findSelectionByDirection(direction: 'prev' | 'next') {
+  const project = activeGitProject.value
+  if (!project) return null
+  const all = [
+    ...project.staged.map(file => ({ ...file, staged: true })),
+    ...project.files.map(file => ({ ...file, staged: false })),
+  ]
+  if (!all.length) return null
+  const current = all.findIndex(file => selectionKey(file) === selection.value?.key)
+  if (current < 0) return all[direction === 'next' ? 0 : all.length - 1]!
+  const next = (current + (direction === 'next' ? 1 : -1) + all.length) % all.length
   return all[next]!
 }
-function navigateChange(direction:'prev'|'next'){
-  if(gitView.value!=='changes'&&mainView.value!=='diff'){gitView.value='changes'}
-  const next=findSelectionByDirection(direction)
-  if(next)selectWorktreeFile(next)
+
+function navigateChange(direction: 'prev' | 'next') {
+  const next = findSelectionByDirection(direction)
+  if (next) void selectWorktreeFile(next)
 }
-async function loadWorktreeDiff(file:GitFile){
-  const project=activeGitProject.value
-  if(!project)return
-  const request=++diffRequest
-  diffLoading.value=true
-  diffError.value=''
-  diffData.value=null
-  mainView.value='diff'
-  try{
-    const scope=file.staged?'staged':'unstaged'
-    const params=new URLSearchParams({path:project.path,file:file.path,scope})
-    if(file.origPath)params.set('oldPath',file.origPath)
-    const r=await api(`/api/git/diff?${params.toString()}`)
-    const body=await r.json().catch(()=>null)
-    if(request!==diffRequest)return
-    if(!r.ok)throw new Error(body?.error ?? `HTTP ${r.status}`)
-    diffData.value=body as DiffPayload
-  }catch(e){
-    if(request!==diffRequest)return
-    diffError.value=(e as Error).message||'无法加载差异'
-  }finally{
-    if(request===diffRequest)diffLoading.value=false
+
+async function loadWorktreeDiff(file: GitFile) {
+  const project = activeGitProject.value
+  if (!project) return
+  const request = ++diffRequest
+  diffLoading.value = true
+  diffError.value = ''
+  diffData.value = null
+  mainView.value = 'diff'
+  try {
+    const scope = file.staged ? 'staged' : 'unstaged'
+    const params = new URLSearchParams({ path: project.path, file: file.path, scope })
+    if (file.origPath) params.set('oldPath', file.origPath)
+    const response = await api(`/api/git/diff?${params.toString()}`)
+    const body = await response.json().catch(() => null)
+    if (request !== diffRequest) return
+    if (!response.ok) throw new Error(body?.error ?? `HTTP ${response.status}`)
+    diffData.value = body as DiffPayload
+  } catch (error) {
+    if (request !== diffRequest) return
+    diffError.value = (error as Error).message || '无法加载差异'
+  } finally {
+    if (request === diffRequest) diffLoading.value = false
   }
 }
-async function selectWorktreeFile(file:GitFile){
-  const normalized={...file,staged:!!file.staged}
-  selection.value={key:selectionKey(normalized),file:normalized}
+
+async function selectWorktreeFile(file: GitFile) {
+  const normalized = { ...file, staged: !!file.staged }
+  selection.value = { key: selectionKey(normalized), file: normalized }
   await loadWorktreeDiff(normalized)
 }
-async function selectCommitFile(commit:Commit,file:CommitFile){
-  const project=activeGitProject.value
-  if(!project)return
-  const normalized:GitFile={path:file.path,status:commitStatusToStatus(file.status),label:file.label,code:file.status,staged:false,origPath:file.oldPath??null}
-  selection.value={key:`commit:${commit.hash}:${file.path}`,file:normalized,commitHash:commit.hash,commitTitle:`${commit.short} · ${commit.subject}`,commitSubtitle:`${commit.author} · ${commit.date}`}
-  const request=++diffRequest
-  diffLoading.value=true
-  diffError.value=''
-  diffData.value=null
-  mainView.value='diff'
-  try{
-    const params=new URLSearchParams({path:project.path,file:file.path,hash:commit.hash})
-    if(file.oldPath)params.set('oldPath',file.oldPath)
-    const r=await api(`/api/commit/file?${params.toString()}`)
-    const body=await r.json().catch(()=>null)
-    if(request!==diffRequest)return
-    if(!r.ok)throw new Error(body?.error ?? `HTTP ${r.status}`)
-    diffData.value=body as DiffPayload
-  }catch(e){
-    if(request!==diffRequest)return
-    diffError.value=(e as Error).message||'无法加载提交文件差异'
-  }finally{
-    if(request===diffRequest)diffLoading.value=false
-  }
-}
-function commitStatusToStatus(status:string){
-  switch(status.charAt(0)){
+
+function commitStatusToStatus(status: string) {
+  switch (status.charAt(0)) {
     case 'A': return 'added'
     case 'D': return 'deleted'
     case 'R': case 'C': return 'renamed'
     default: return 'modified'
   }
 }
-function retryDiff(){
-  if(!selection.value)return
-  if(selection.value.commitHash){
-    const commit=timeline.value.find(c=>c.hash===selection.value!.commitHash)
-    const detail=commitDetail.value
-    const file=detail?.files.find(f=>f.path===selection.value!.file.path)
-    if(commit&&file)selectCommitFile(commit,file)
-  }else selectWorktreeFile(selection.value.file)
-}
-function closeDiff(){mainView.value='terminal'}
-function buildGraph(commits:Commit[]):GraphCommit[]{
-  const lanes:Array<{hash:string;color:number}|null>=[]
-  const result:GraphCommit[]=[]
-  let color=0
-  const nextColor=()=>color++%5
-  for(const commit of commits){
-    let lane=lanes.findIndex(item=>item?.hash===commit.hash)
-    if(lane===-1){lane=lanes.length;lanes.push({hash:commit.hash,color:nextColor()})}
-    const own=lanes[lane]!
-    const passThrough:number[]=[]
-    lanes.forEach((item,index)=>{if(item&&index!==lane)passThrough.push(index)})
-    const parents=commit.parents
-    const edges:Array<{from:number;to:number;color:number;merge:boolean}>=[]
-    if(!parents.length){
-      lanes[lane]=null
-    } else {
-      for(let i=0;i<parents.length;i++){
-        const parent=parents[i]!
-        const existing=lanes.findIndex((item,index)=>item?.hash===parent)
-        if(existing!==-1&&existing!==lane){
-          edges.push({from:lane,to:existing,color:own.color,merge:true})
-        } else if(existing===-1){
-          if(i===0){lanes[lane]={hash:parent,color:own.color};edges.push({from:lane,to:lane,color:own.color,merge:false})}
-          else{const target=lanes.length;lanes.push({hash:parent,color:nextColor()});edges.push({from:lane,to:target,color:lanes[target]!.color,merge:true})}
-        }
-      }
-    }
-    for(let i=0;i<lanes.length;i++){if(lanes[i]&&lanes[i]!.hash===commit.hash&&i!==lane)lanes[i]=null}
-    while(lanes.length&&!lanes[lanes.length-1])lanes.pop()
-    result.push({commit,lane,lanes:edges,color:own.color,passThrough})
+
+async function selectCommitFile(commit: TimelineCommit, file: CommitFile) {
+  const project = activeGitProject.value
+  if (!project) return
+  const normalized: GitFile = {
+    path: file.path,
+    status: commitStatusToStatus(file.status),
+    label: file.label,
+    code: file.status,
+    staged: false,
+    origPath: file.oldPath ?? null,
   }
-  return result
+  selection.value = {
+    key: `commit:${commit.hash}:${file.path}`,
+    file: normalized,
+    commitHash: commit.hash,
+    commitTitle: `${commit.short} · ${commit.subject}`,
+    commitSubtitle: `${commit.author} · ${commit.date}`,
+  }
+  const request = ++diffRequest
+  diffLoading.value = true
+  diffError.value = ''
+  diffData.value = null
+  mainView.value = 'diff'
+  try {
+    const params = new URLSearchParams({ path: project.path, file: file.path, hash: commit.hash })
+    if (file.oldPath) params.set('oldPath', file.oldPath)
+    const response = await api(`/api/commit/file?${params.toString()}`)
+    const body = await response.json().catch(() => null)
+    if (request !== diffRequest) return
+    if (!response.ok) throw new Error(body?.error ?? `HTTP ${response.status}`)
+    diffData.value = body as DiffPayload
+  } catch (error) {
+    if (request !== diffRequest) return
+    diffError.value = (error as Error).message || '无法加载提交文件差异'
+  } finally {
+    if (request === diffRequest) diffLoading.value = false
+  }
 }
-function addProject(){if(projects.value.some(p=>p.path===folderPath.value)){activePath.value=folderPath.value;picker.value=false;return}const p={path:folderPath.value,name:folderPath.value.split('/').filter(Boolean).slice(-1)[0]??'项目',files:[],staged:[],root:null,branch:null,hasHead:false,gitLoaded:false,gitError:'',gitNoRepo:false};projects.value.push(p);terms.value[p.path]=[];activePath.value=p.path;lastTerms.value[p.path]='';picker.value=false;save();refreshGit(p);newTerm()}
-function closeProject(path:string){for(const t of terms.value[path]??[])dispose(t,true);projects.value=projects.value.filter(p=>p.path!==path);delete terms.value[path];if(activePath.value===path){activePath.value=projects.value[0]?.path??'';selection.value=null;diffData.value=null;mainView.value='terminal'}save()}
-function termKey(){return `${Date.now()}-${Math.random().toString(16).slice(2,7)}`}
-async function newTerm(){if(!activeProject.value)return;const t:Term={key:termKey(),label:`终端 ${(terms.value[activePath.value]?.length??0)+1}`,status:'idle'};terms.value[activePath.value]??=[];terms.value[activePath.value].push(t);activeTerm.value=t.key;save();await nextTick();connect(t)}
-async function selectTerm(t:Term){activeTerm.value=t.key;await nextTick();if(t.terminal&&t.host){t.fit?.fit();t.terminal.focus()}else connect(t)}
-function connect(t:Term){const cwd=Object.keys(terms.value).find(path=>(terms.value[path]??[]).includes(t));if(t.status==='connecting'||t.status==='connected'||!cwd)return;t.terminal?.reset();t.status='connecting';const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws`);t.socket=ws;ws.binaryType='arraybuffer';ws.onopen=()=>ws.send(JSON.stringify({type:'auth',token:code.value,cwd,sessionId:t.id}));ws.onmessage=async e=>{if(typeof e.data==='string'){const m=JSON.parse(e.data);if(m.type==='ready'){t.id=m.sessionId;t.status='connected';save();try{sessionStorage.setItem(TOKEN_KEY,code.value)}catch{};await nextTick();mountTerminal(t)}else if(m.type==='ended'||m.type==='exited'){t.status='ended';dispose(t,false)}else if(m.type==='error'){if(t.id!==undefined){t.id=undefined;t.status='idle';ws.close();setTimeout(()=>connect(t),0)}else{t.status='ended';alert(m.message??'连接失败')}}else if(m.type==='auth_failed'){t.status='ended';alert('配对码不正确，请检查服务启动时显示的配对码。')}}else if(t.terminal)t.terminal.write(new Uint8Array(e.data))};ws.onclose=()=>{if(t.status==='connected')t.status='idle'}}
-function mountTerminal(t:Term){if(!t.host||t.terminal)return;const term=new Terminal({cursorBlink:true,fontSize:14,lineHeight:1.35,scrollback:5000,fontFamily:'"JetBrainsMono Nerd Font Mono", "JetBrainsMono Nerd Font", "JetBrains Mono", "Cascadia Code", monospace',theme:{background:'#101519',foreground:'#e7ebe7',cursor:'#e2ad4f',selectionBackground:'#40505a'}});const fit=new FitAddon();term.loadAddon(fit);term.open(t.host);term.onData(data=>send(t,{type:'input',data}));term.onResize(({cols,rows})=>send(t,{type:'resize',cols,rows}));t.terminal=term;t.fit=fit;t.observer=new ResizeObserver(()=>fit.fit());t.observer.observe(t.host);fit.fit();send(t,{type:'resize',cols:term.cols,rows:term.rows});term.focus()}
-function send(t:Term,data:object){if(t.socket?.readyState===WebSocket.OPEN)t.socket.send(JSON.stringify(data))}
-function dispose(t:Term,end:boolean){if(end)send(t,{type:'end'});t.observer?.disconnect();t.terminal?.dispose();t.terminal=undefined;t.fit=undefined;t.socket?.close();t.socket=undefined}
-function endTerm(t:Term){dispose(t,true);t.status='ended';const arr=terms.value[activePath.value]??[];terms.value[activePath.value]=arr.filter(x=>x!==t);if(activeTerm.value===t.key)activeTerm.value=arr.find(x=>x!==t)?.key??''}
-function pauseTerm(t:Term|undefined){if(t?.socket){t.socket.onclose=null;t.socket.close();t.socket=undefined;if(t.status==='connected')t.status='idle'}}
-watch(activePath,async(path,previous)=>{
-  pauseTerm((terms.value[previous]??[]).find(t=>t.key===lastTerms.value[previous]));
-  activeTerm.value=lastTerms.value[path]??(terms.value[path]??[])[0]?.key??'';
-  selection.value=null;diffData.value=null;diffError.value='';mainView.value='terminal';timeline.value=[];expandedCommit.value='';commitDetail.value=null
-  if(activeGitProject.value&&!activeGitProject.value.gitLoaded)refreshGit(activeGitProject.value)
-  await nextTick();const t=selectedTerm.value;if(t){if(t.status==='idle')connect(t);else t.fit?.fit()}
+
+function retryDiff() {
+  if (!selection.value) return
+  if (selection.value.commitHash) {
+    const hash = selection.value.commitHash
+    const commit = timeline.value.find(item => item.hash === hash)
+    const file = commitDetails.value[hash]?.data?.files.find(item => item.path === selection.value!.file.path)
+    if (commit && file) void selectCommitFile(commit, file)
+  } else {
+    void selectWorktreeFile(selection.value.file)
+  }
+}
+
+function closeDiff() {
+  mainView.value = 'terminal'
+}
+
+function abortCommitRequests() {
+  for (const record of commitRequests.values()) record.controller.abort()
+  commitRequests.clear()
+}
+
+function abortProjectRequests(path: string) {
+  gitRequests.get(path)?.controller.abort()
+  timelineRequests.get(path)?.controller.abort()
+  gitRequests.delete(path)
+  timelineRequests.delete(path)
+}
+
+function addProject() {
+  const existing = projects.value.find(project => project.path === folderPath.value)
+  if (existing) {
+    activePath.value = existing.path
+    picker.value = false
+    void refreshGit(existing, false)
+    return
+  }
+  const path = folderPath.value
+  const name = path.split('/').filter(Boolean).slice(-1)[0] ?? '项目'
+  const project = createProject(path, name)
+  projects.value.push(project)
+  terms.value[path] = []
+  activePath.value = path
+  lastTerms.value[path] = ''
+  picker.value = false
+  save()
+  void refreshGit(project, false)
+  void newTerm()
+}
+
+function closeProject(path: string) {
+  abortProjectRequests(path)
+  for (const term of terms.value[path] ?? []) dispose(term, true)
+  projects.value = projects.value.filter(project => project.path !== path)
+  delete terms.value[path]
+  if (activePath.value === path) {
+    activePath.value = projects.value[0]?.path ?? ''
+    selection.value = null
+    diffData.value = null
+    mainView.value = 'terminal'
+  }
+  save()
+}
+
+async function browse(path = '') {
+  if (REQUIRE_PAIRING && !code.value) {
+    folderError.value = '请先输入服务配对码'
+    return
+  }
+  try {
+    const url = path ? `/api/folders?path=${encodeURIComponent(path)}` : '/api/folders'
+    const response = await api(url)
+    if (!response.ok) throw new Error(await apiErrorText(response))
+    const data = await response.json()
+    folderPath.value = data.path
+    folderParent.value = data.parent
+    folders.value = data.entries
+    folderError.value = ''
+  } catch (error) {
+    folderError.value = (error as Error).message || '无法读取此目录'
+  }
+}
+
+async function browseSettings(path = '') {
+  try {
+    const url = path ? `/api/folders?path=${encodeURIComponent(path)}` : '/api/folders'
+    const response = await api(url)
+    if (!response.ok) throw new Error(await apiErrorText(response))
+    const data = await response.json()
+    settingsPath.value = data.path
+    settingsParent.value = data.parent
+    settingsFolders.value = data.entries
+    settingsError.value = ''
+  } catch (error) {
+    settingsError.value = (error as Error).message || '无法读取此目录'
+  }
+}
+
+async function openPicker() {
+  picker.value = true
+  await browse(defaultFolder.value)
+}
+
+async function openSettings() {
+  settings.value = true
+  settingsPath.value = defaultFolder.value || ''
+  await browseSettings(defaultFolder.value)
+}
+
+function saveDefaultFolder(path: string) {
+  defaultFolder.value = path
+  if (path) localStorage.setItem(DEFAULT_PATH_KEY, path)
+  else localStorage.removeItem(DEFAULT_PATH_KEY)
+  settings.value = false
+}
+
+function pickDefaultHere() {
+  if (settingsPath.value) saveDefaultFolder(settingsPath.value)
+}
+
+function termKey() {
+  return `${Date.now()}-${Math.random().toString(16).slice(2, 7)}`
+}
+
+async function newTerm() {
+  if (!activeProject.value) return
+  const term: Term = {
+    key: termKey(),
+    label: `终端 ${(terms.value[activePath.value]?.length ?? 0) + 1}`,
+    status: 'idle',
+  }
+  terms.value[activePath.value] ??= []
+  terms.value[activePath.value]!.push(term)
+  activeTerm.value = term.key
+  save()
+  await nextTick()
+  connect(term)
+}
+
+async function selectTerm(term: Term) {
+  activeTerm.value = term.key
+  await nextTick()
+  if (term.terminal && term.host) {
+    term.fit?.fit()
+    term.terminal.focus()
+  } else {
+    connect(term)
+  }
+}
+
+function connect(term: Term) {
+  const cwd = Object.keys(terms.value).find(path => (terms.value[path] ?? []).includes(term))
+  if (term.status === 'connecting' || term.status === 'connected' || !cwd) return
+  term.terminal?.reset()
+  term.status = 'connecting'
+  const socket = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`)
+  term.socket = socket
+  socket.binaryType = 'arraybuffer'
+  socket.onopen = () => socket.send(JSON.stringify({ type: 'auth', token: code.value, cwd, sessionId: term.id }))
+  socket.onmessage = async event => {
+    if (typeof event.data === 'string') {
+      const message = JSON.parse(event.data)
+      if (message.type === 'ready') {
+        term.id = message.sessionId
+        term.status = 'connected'
+        save()
+        try { sessionStorage.setItem(TOKEN_KEY, code.value) } catch {}
+        await nextTick()
+        mountTerminal(term)
+      } else if (message.type === 'ended' || message.type === 'exited') {
+        term.status = 'ended'
+        dispose(term, false)
+      } else if (message.type === 'error') {
+        if (term.id !== undefined) {
+          term.id = undefined
+          term.status = 'idle'
+          socket.close()
+          window.setTimeout(() => connect(term), 0)
+        } else {
+          term.status = 'ended'
+          alert(message.message ?? '连接失败')
+        }
+      } else if (message.type === 'auth_failed') {
+        term.status = 'ended'
+        alert('配对码不正确，请检查服务启动时显示的配对码。')
+      }
+    } else if (term.terminal) {
+      term.terminal.write(new Uint8Array(event.data))
+    }
+  }
+  socket.onclose = () => {
+    if (term.status === 'connected') term.status = 'idle'
+  }
+}
+
+function mountTerminal(term: Term) {
+  if (!term.host || term.terminal) return
+  const terminal = new Terminal({
+    cursorBlink: true,
+    fontSize: 14,
+    lineHeight: 1.35,
+    scrollback: 5000,
+    fontFamily: '"JetBrainsMono Nerd Font Mono", "JetBrainsMono Nerd Font", "JetBrains Mono", "Cascadia Code", monospace',
+    theme: {
+      background: '#101519',
+      foreground: '#e7ebe7',
+      cursor: '#e2ad4f',
+      selectionBackground: '#40505a',
+    },
+  })
+  const fit = new FitAddon()
+  terminal.loadAddon(fit)
+  terminal.open(term.host)
+  terminal.onData(data => send(term, { type: 'input', data }))
+  terminal.onResize(({ cols, rows }) => send(term, { type: 'resize', cols, rows }))
+  term.terminal = terminal
+  term.fit = fit
+  term.observer = new ResizeObserver(() => fit.fit())
+  term.observer.observe(term.host)
+  fit.fit()
+  send(term, { type: 'resize', cols: terminal.cols, rows: terminal.rows })
+  terminal.focus()
+}
+
+function send(term: Term, data: object) {
+  if (term.socket?.readyState === WebSocket.OPEN) term.socket.send(JSON.stringify(data))
+}
+
+function dispose(term: Term, end: boolean) {
+  if (end) send(term, { type: 'end' })
+  term.observer?.disconnect()
+  term.terminal?.dispose()
+  term.terminal = undefined
+  term.fit = undefined
+  term.socket?.close()
+  term.socket = undefined
+}
+
+function endTerm(term: Term) {
+  dispose(term, true)
+  term.status = 'ended'
+  const list = terms.value[activePath.value] ?? []
+  terms.value[activePath.value] = list.filter(item => item !== term)
+  if (activeTerm.value === term.key) activeTerm.value = list.find(item => item !== term)?.key ?? ''
+}
+
+function pauseTerm(term: Term | undefined) {
+  if (!term?.socket) return
+  term.socket.onclose = null
+  term.socket.close()
+  term.socket = undefined
+  if (term.status === 'connected') term.status = 'idle'
+}
+
+function startGitResize(event: PointerEvent) {
+  if (event.button !== 0) return
+  event.preventDefault()
+  draggingResizer.value = 'git'
+  const startX = event.clientX
+  const startWidth = gitPaneWidth.value
+  const move = (moveEvent: PointerEvent) => {
+    const maximum = Math.max(240, Math.min(460, window.innerWidth * 0.46))
+    gitPaneWidth.value = Math.round(clamp(startWidth + moveEvent.clientX - startX, 220, maximum))
+  }
+  const finish = () => {
+    draggingResizer.value = ''
+    localStorage.setItem(GIT_PANE_WIDTH_KEY, String(gitPaneWidth.value))
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', finish)
+    window.removeEventListener('pointercancel', finish)
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', finish)
+  window.addEventListener('pointercancel', finish)
+}
+
+function startStackResize(event: PointerEvent) {
+  if (event.button !== 0 || changesCollapsed.value || historyCollapsed.value) return
+  event.preventDefault()
+  const stack = (event.currentTarget as HTMLElement).closest('.sc-stack') as HTMLElement | null
+  if (!stack) return
+  const height = stack.getBoundingClientRect().height
+  if (!height) return
+  draggingResizer.value = 'stack'
+  const startY = event.clientY
+  const startRatio = changesRatio.value
+  const move = (moveEvent: PointerEvent) => {
+    changesRatio.value = Math.round(clamp(startRatio + ((moveEvent.clientY - startY) / height) * 100, 18, 72))
+  }
+  const finish = () => {
+    draggingResizer.value = ''
+    localStorage.setItem(CHANGES_RATIO_KEY, String(changesRatio.value))
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', finish)
+    window.removeEventListener('pointercancel', finish)
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', finish)
+  window.addEventListener('pointercancel', finish)
+}
+
+function resetStackRatio() {
+  changesCollapsed.value = false
+  historyCollapsed.value = false
+  changesRatio.value = 45
+  localStorage.setItem(CHANGES_RATIO_KEY, '45')
+}
+
+function refreshWhenVisible() {
+  if (!document.hidden) refreshActive(false)
+}
+
+watch(activePath, async (path, previous) => {
+  pauseTerm((terms.value[previous] ?? []).find(term => term.key === lastTerms.value[previous]))
+  activeTerm.value = lastTerms.value[path] ?? (terms.value[path] ?? [])[0]?.key ?? ''
+  selection.value = null
+  diffData.value = null
+  diffError.value = ''
+  mainView.value = 'terminal'
+  expandedCommits.value = {}
+  commitDetails.value = {}
+  abortCommitRequests()
+  if (path) localStorage.setItem(ACTIVE_PATH_KEY, path)
+  else localStorage.removeItem(ACTIVE_PATH_KEY)
+  const project = activeGitProject.value
+  if (project) void refreshGit(project, false)
+  await nextTick()
+  const term = selectedTerm.value
+  if (term) {
+    if (term.status === 'idle') connect(term)
+    else term.fit?.fit()
+  }
 })
-watch(activeTerm,async(key,previous)=>{if(activePath.value&&key)lastTerms.value[activePath.value]=key;pauseTerm((terms.value[activePath.value]??[]).find(t=>t.key===previous));await nextTick();const t=selectedTerm.value;if(t){if(t.status==='idle')connect(t);t.fit?.fit()}})
-function onKeydown(event:KeyboardEvent){
-  if(!event.altKey||event.ctrlKey||event.metaKey)return
-  if(event.key==='ArrowUp'){event.preventDefault();navigateChange('prev')}
-  else if(event.key==='ArrowDown'){event.preventDefault();navigateChange('next')}
-  else if(event.key==='ArrowLeft'&&mainView.value==='diff'){event.preventDefault();closeDiff()}
+
+watch(activeTerm, async (key, previous) => {
+  if (activePath.value && key) lastTerms.value[activePath.value] = key
+  pauseTerm((terms.value[activePath.value] ?? []).find(term => term.key === previous))
+  await nextTick()
+  const term = selectedTerm.value
+  if (term) {
+    if (term.status === 'idle') connect(term)
+    term.fit?.fit()
+  }
+})
+
+function onKeydown(event: KeyboardEvent) {
+  if (!event.altKey || event.ctrlKey || event.metaKey) return
+  if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    navigateChange('prev')
+  } else if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    navigateChange('next')
+  } else if (event.key === 'ArrowLeft' && mainView.value === 'diff') {
+    event.preventDefault()
+    closeDiff()
+  }
 }
-onBeforeUnmount(()=>{clearInterval(refreshTimer);window.removeEventListener('keydown',onKeydown);save();for(const list of Object.values(terms.value))for(const t of list)dispose(t,false)})
-for(const project of projects.value)refreshGit(project)
-if(activePath.value){const restored=terms.value[activePath.value]??[];if(restored.length)activeTerm.value=restored[0].key;else terms.value[activePath.value]=[]}
-onMounted(()=>{window.addEventListener('keydown',onKeydown);if(selectedTerm.value)connect(selectedTerm.value)})
-refreshTimer=window.setInterval(()=>{if(activeProject.value)refreshGit(activeProject.value)},8000)
-function relativeDate(value:string){const time=Date.parse(value);if(!Number.isFinite(time))return value;const seconds=Math.max(0,Math.floor((Date.now()-time)/1000));if(seconds<60)return '刚刚';if(seconds<3600)return `${Math.floor(seconds/60)} 分钟前`;if(seconds<86400)return `${Math.floor(seconds/3600)} 小时前`;if(seconds<604800)return `${Math.floor(seconds/86400)} 天前`;return new Date(time).toLocaleDateString('zh-CN',{month:'short',day:'numeric'})}
-function glyph(status:string){return status==='added'||status==='untracked'?'A':status==='deleted'?'D':status==='renamed'?'R':status==='conflicted'?'!':'M'}
-function commitFileGlyph(status:string){return status.charAt(0)==='A'?'A':status.charAt(0)==='D'?'D':status.charAt(0)==='R'?'R':status.charAt(0)==='C'?'C':'M'}
+
+function cleanup() {
+  clearInterval(refreshTimer)
+  window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('focus', refreshWhenVisible)
+  document.removeEventListener('visibilitychange', refreshWhenVisible)
+  for (const record of gitRequests.values()) record.controller.abort()
+  for (const record of timelineRequests.values()) record.controller.abort()
+  abortCommitRequests()
+  save()
+  for (const list of Object.values(terms.value)) for (const term of list) dispose(term, false)
+}
+
+onBeforeUnmount(cleanup)
+
+for (const project of projects.value) void refreshGit(project, false)
+if (activePath.value) {
+  const restored = terms.value[activePath.value] ?? []
+  if (restored.length) activeTerm.value = restored[0]!.key
+  else terms.value[activePath.value] = []
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onKeydown)
+  window.addEventListener('focus', refreshWhenVisible)
+  document.addEventListener('visibilitychange', refreshWhenVisible)
+  if (selectedTerm.value) connect(selectedTerm.value)
+})
+
+refreshTimer = window.setInterval(() => {
+  const project = activeGitProject.value
+  if (project && !document.hidden) void refreshGit(project, false)
+}, 30_000)
 </script>
 
 <template>
   <main class="app-shell">
     <header class="topbar"><div class="brand"><span class="brand-mark">⌘</span><span>本机工作台</span></div><div class="project-tabs"><button v-for="p in projects" :key="p.path" class="project-tab" :class="{active:activePath===p.path}" @click="activePath=p.path"><span class="folder-icon">▰</span>{{p.name}}<span class="tab-close" @click.stop="closeProject(p.path)">×</span></button><button class="open-button" @click="openPicker"><b>＋</b> 打开文件夹</button></div><div class="local-state"><i></i>仅本机</div><button class="settings-button" title="设置" @click="openSettings">⚙</button></header>
-    <section v-if="activeProject" class="workspace" :class="{hasDiff:mainView==='diff'}"><aside class="git-pane"><div class="pane-heading"><span>源代码管理</span><span class="count">{{gitFiles.length+stagedFiles.length}}</span><button class="timeline-toggle" :class="{chosen:gitView==='timeline'}" title="Git 时间线" @click="gitView=gitView==='timeline'?'changes':'timeline';refreshTimeline(activeProject!)">◷</button><button title="刷新 Git 状态" @click="refreshGit(activeProject!, true)">↻</button></div><div class="repo-name"><span class="branch-icon">⑂</span><span>{{activeGitProject?.branch || activeProject.name}}</span><small v-if="gitLoading" class="sync-dot"></small></div><GitChanges v-if="gitView==='changes'" :changes="gitFiles" :staged="stagedFiles" :selected-key="selection?.key ?? ''" :loading="gitLoading" :error="activeGitProject?.gitError ?? ''" :no-repo="!!activeGitProject?.gitNoRepo" @select="selectWorktreeFile" @navigate="navigateChange" @refresh="refreshGit(activeProject!, true)" /><div v-else class="timeline-list"><div v-if="!timeline.length" class="timeline-empty">暂无提交记录</div><template v-for="row in graph" :key="row.commit.hash"><article class="commit-row" :class="{expanded:expandedCommit===row.commit.hash}" @click="toggleCommit(row.commit)"><span class="commit-graph" :style="{width:`${Math.max(row.lane+1,row.passThrough.length?Math.max(...row.passThrough)+1:1)*14}px`}"><i v-for="p in row.passThrough" :key="'p'+p" class="graph-line" :class="'c'+p" :style="{left:`${p*14+6}px`}"></i><i v-for="(edge,ei) in row.lanes" :key="'e'+ei" class="graph-line" :class="['c'+edge.color,edge.merge?'merge':'']" :style="{left:`${edge.from*14+6}px`,width:`${Math.abs(edge.to-edge.from)*14}px`,transform:edge.to<edge.from?'translateX(-100%)':undefined}"></i><i class="graph-node" :class="'c'+row.color" :style="{left:`${row.lane*14+1}px`}"></i></span><div class="commit-body"><strong :title="row.commit.subject">{{row.commit.subject}}</strong><div class="commit-meta"><code>{{row.commit.short}}</code><span>{{row.commit.author}}</span><span v-for="ref in row.commit.refs" :key="ref.kind+ref.name" class="commit-ref" :class="ref.kind">{{ref.kind==='tag'?'⚑':'⎇'}} {{ref.name}}</span></div><time>{{relativeDate(row.commit.date)}}</time></div></article><div v-if="expandedCommit===row.commit.hash" class="commit-detail"><div v-if="commitLoading" class="commit-detail-note">正在加载提交详情…</div><div v-else-if="commitError" class="commit-detail-note error">{{commitError}}</div><template v-else-if="commitDetail"><div class="commit-detail-meta"><span>{{commitDetail.author}} &lt;{{commitDetail.email}}&gt;</span><span>{{commitDetail.date}}</span></div><p v-if="commitDetail.body" class="commit-detail-body">{{commitDetail.body}}</p><div class="commit-detail-summary">{{commitDetail.files.length}} 个文件变更</div><div class="commit-files"><button v-for="file in commitDetail.files" :key="file.path" class="commit-file-row" :class="{selected:selection?.commitHash===commitDetail.hash&&selection?.file.path===file.path}" :title="file.oldPath?`${file.oldPath} → ${file.path}`:file.path" @click.stop="selectCommitFile(row.commit,file)"><span class="file-glyph" :class="commitStatusToStatus(file.status)">{{commitFileGlyph(file.status)}}</span><span class="commit-file-name" :title="file.path">{{file.path}}</span><small class="added">+{{file.added}}</small><small class="deleted">-{{file.deleted}}</small></button></div></template></div></template></div><div class="git-foot">{{gitView==='timeline'?`${timeline.length} 条最近提交`:'每 8 秒同步一次'}}</div></aside>
+    <section v-if="activeProject" class="workspace" :class="{hasDiff:mainView==='diff'}" :style="workspaceStyle"><aside class="git-pane">
+      <div class="pane-heading">
+        <span>源代码管理</span>
+        <span class="count">{{ totalChanges }}</span>
+        <button title="刷新 Git 状态" @click="refreshActive(true)">↻</button>
+      </div>
+      <div class="repo-name">
+        <span class="branch-icon">⎇</span>
+        <span>{{ activeGitProject?.branch || activeProject.name }}</span>
+        <small v-if="gitLoading" class="sync-dot"></small>
+      </div>
+      <div class="sc-stack" :class="{ 'history-collapsed': historyCollapsed }" :style="stackStyle">
+        <section class="sc-zone sc-changes-zone" :class="{ collapsed: changesCollapsed }">
+          <header class="sc-zone-head">
+            <button class="zone-toggle" type="button" :aria-expanded="!changesCollapsed" aria-label="展开或收起更改" @click="changesCollapsed = !changesCollapsed">
+              <span class="zone-chevron" :class="{ collapsed: changesCollapsed }">›</span>
+            </button>
+            <span class="zone-title">更改</span>
+            <span class="zone-count">{{ totalChanges }}</span>
+            <span class="zone-spacer"></span>
+          </header>
+          <GitChanges
+            :changes="gitFiles"
+            :staged="stagedFiles"
+            :selected-key="selection?.key ?? ''"
+            :loading="gitLoading"
+            :error="activeGitProject?.gitError ?? ''"
+            :no-repo="!!activeGitProject?.gitNoRepo"
+            :project-path="activeProject.path"
+            @select="selectWorktreeFile"
+            @navigate="navigateChange"
+            @refresh="refreshActive(true)"
+          />
+        </section>
+        <div class="sc-splitter" :class="{ dragging: draggingResizer === 'stack' }" title="拖动调整更改与提交图高度，双击恢复默认" @pointerdown="startStackResize" @dblclick="resetStackRatio"></div>
+        <section class="sc-zone sc-history-zone" :class="{ collapsed: historyCollapsed }">
+          <header class="sc-zone-head">
+            <button class="zone-toggle" type="button" :aria-expanded="!historyCollapsed" aria-label="展开或收起提交图" @click="historyCollapsed = !historyCollapsed">
+              <span class="zone-chevron" :class="{ collapsed: historyCollapsed }">›</span>
+            </button>
+            <span class="zone-title">提交图</span>
+            <span class="zone-count">{{ timeline.length }}</span>
+            <span class="zone-spacer"></span>
+            <select class="history-scope-select" :value="historyScope" title="提交图范围" aria-label="提交图范围" @change="onScopeChange">
+              <option value="current">当前分支</option>
+              <option value="all">所有分支</option>
+            </select>
+            <button class="zone-action" type="button" title="刷新提交历史" @click="refreshHistory">↻</button>
+          </header>
+          <GitHistory
+            :commits="timeline"
+            :loading="activeGitProject?.timelineLoading ?? false"
+            :loading-more="activeGitProject?.timelineLoadingMore ?? false"
+            :error="historyError"
+            :has-more="!!activeGitProject?.timelineHasMore"
+            :expanded="expandedCommits"
+            :details="commitDetails"
+            :selected-key="selection?.key ?? ''"
+            @toggle="toggleCommit"
+            @select-file="selectCommitFile"
+            @load-more="loadMoreHistory"
+            @refresh="refreshHistory"
+          />
+        </section>
+      </div>
+      <div class="git-resizer" :class="{ dragging: draggingResizer === 'git' }" title="拖动调整源代码管理宽度" @pointerdown="startGitResize"></div>
+    </aside>
       <section class="main-pane"><div class="main-tabs"><button class="main-tab" :class="{active:mainView==='terminal'}" @click="mainView='terminal'"><span>›_</span> 终端</button><button v-if="selection" class="main-tab diff-tab" :class="{active:mainView==='diff'}" @click="mainView='diff'"><span>↔</span><span class="main-tab-name" :title="selection.file.path">{{selection.file.path}}</span><i class="tab-x" @click.stop="closeDiff()">×</i></button></div>
         <div class="terminal-pane" v-show="mainView==='terminal'"><div class="terminal-toolbar"><div class="crumb"><span>{{activeProject.name}}</span><span class="slash">/</span><span class="path-text">{{activeProject.path}}</span></div><div class="terminal-actions"><span class="connection" :class="{online:connected}"><i></i>{{connected?'已连接':'未连接'}}</span><button v-if="selectedTerm" class="end-action" @click="endTerm(selectedTerm!)">结束终端</button></div></div><div class="terminal-hosts"><div v-for="t in Object.values(terms).flat()" :key="t.key" :ref="el=>t.host=el as HTMLDivElement" class="terminal-host" :class="{visible:activePath===Object.keys(terms).find(path=>(terms[path]??[]).includes(t)) && activeTerm===t.key}"></div><div v-if="!currentTerms.length" class="terminal-empty"><span class="prompt">›_</span><h2>从终端开始</h2><p>在 <code>{{activeProject.path}}</code> 中运行 Codex、Git 或其他本机命令。</p><button @click="newTerm">＋ 新建终端</button></div></div><div class="terminal-status"><span><i></i>{{selectedTerm?.status==='connected'?'PTY 已就绪':selectedTerm?.status==='connecting'?'正在连接…':'等待终端'}}</span><span>{{selectedTerm?.label??'无活动终端'}}</span></div></div>
         <DiffPanel v-show="mainView==='diff'" :diff="diffData" :loading="diffLoading" :error="diffError" :title="selection?.commitHash ? selection.file.path : selection?.file.path" :subtitle="selection?.commitHash ? `${selection.commitTitle} · ${selection.commitSubtitle}` : selection?.file.origPath ? `${selection.file.origPath} → ${selection.file.path}` : undefined" @back="closeDiff" @retry="retryDiff" />
