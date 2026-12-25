@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import FileIcon from './FileIcon.vue'
 import type { GitFile } from '../gitTypes'
 
 const props = defineProps<{
@@ -252,13 +253,15 @@ async function copyDiagnostics() {
             >
               <template v-if="row.kind === 'folder'">
                 <span class="sc-chevron small" :class="{ open: !collapsedDirs.has(row.key) }">›</span>
-                <span class="sc-folder-icon">▱</span>
+                <FileIcon :folder="row.name" :expanded="!collapsedDirs.has(row.key)" />
                 <span class="sc-name">{{ row.name }}</span>
                 <span class="sc-folder-count">{{ row.folder?.fileCount }}</span>
               </template>
               <template v-else-if="row.file">
-                <span class="sc-glyph" :class="row.file.status" :title="statusText(row.file)">{{ glyph(row.file) }}</span>
+                <span class="sc-chevron small" aria-hidden="true"></span>
+                <FileIcon :path="row.path" />
                 <span class="sc-name">{{ row.name }}</span>
+                <span class="sc-glyph" :class="row.file.status" :title="statusText(row.file)">{{ glyph(row.file) }}</span>
               </template>
             </button>
           </div>
@@ -284,13 +287,15 @@ async function copyDiagnostics() {
             >
               <template v-if="row.kind === 'folder'">
                 <span class="sc-chevron small" :class="{ open: !collapsedDirs.has(row.key) }">›</span>
-                <span class="sc-folder-icon">▱</span>
+                <FileIcon :folder="row.name" :expanded="!collapsedDirs.has(row.key)" />
                 <span class="sc-name">{{ row.name }}</span>
                 <span class="sc-folder-count">{{ row.folder?.fileCount }}</span>
               </template>
               <template v-else-if="row.file">
-                <span class="sc-glyph" :class="row.file.status" :title="statusText(row.file)">{{ glyph(row.file) }}</span>
+                <span class="sc-chevron small" aria-hidden="true"></span>
+                <FileIcon :path="row.path" />
                 <span class="sc-name">{{ row.name }}</span>
+                <span class="sc-glyph" :class="row.file.status" :title="statusText(row.file)">{{ glyph(row.file) }}</span>
               </template>
             </button>
           </div>

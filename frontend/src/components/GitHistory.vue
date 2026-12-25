@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import FileIcon from './FileIcon.vue'
 import type { CommitDetailState, CommitFile, TimelineCommit } from '../gitTypes'
 import {
   buildHistoryGraph,
@@ -96,6 +97,15 @@ function fileStatusClass(status: string) {
     case 'D': return 'deleted'
     case 'R': case 'C': return 'renamed'
     default: return 'modified'
+  }
+}
+
+function fileStatusLabel(status: string) {
+  switch (status.charAt(0).toUpperCase()) {
+    case 'A': return '新增'
+    case 'D': return '删除'
+    case 'R': case 'C': return '重命名'
+    default: return '修改'
   }
 }
 
@@ -228,12 +238,12 @@ function onCommitKeydown(event: KeyboardEvent, commit: TimelineCommit) {
                 />
               </svg>
             </span>
-            <span class="history-file-glyph" :class="fileStatusClass(file.status)">{{ fileGlyph(file.status) }}</span>
+            <FileIcon :path="file.path" :size="15" />
             <span class="history-file-copy">
               <span class="history-file-name">{{ splitPath(file.path).name }}</span>
               <span v-if="splitPath(file.path).dir" class="history-file-dir">{{ splitPath(file.path).dir }}</span>
             </span>
-            <span class="history-file-stats"><b>+{{ file.added || 0 }}</b><i>-{{ file.deleted || 0 }}</i></span>
+            <span class="history-file-glyph" :class="fileStatusClass(file.status)" :title="fileStatusLabel(file.status)">{{ fileGlyph(file.status) }}</span>
           </button>
         </template>
       </template>

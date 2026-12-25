@@ -420,11 +420,9 @@
   }
 }
 
-.sc-folder-icon {
-  width: 13px;
-  color: #bdad75;
-  font-size: 12px;
-  text-align: center;
+.sc-tree-row .file-type-icon {
+  width: 16px;
+  height: 16px;
 }
 
 .sc-glyph {
@@ -433,6 +431,7 @@
   height: 18px;
   display: grid;
   place-items: center;
+  margin-left: 2px;
   font: 11px var(--mono);
   font-weight: 700;
 }
@@ -775,6 +774,7 @@
 .history-file-glyph {
   width: 13px;
   flex: none;
+  margin-left: 2px;
   color: #e2c08d;
   font: 11px var(--mono);
   font-weight: 700;
@@ -819,23 +819,6 @@
   font-size: 9px;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.history-file-stats {
-  flex: none;
-  display: flex;
-  gap: 4px;
-  font: 9px var(--mono);
-}
-
-.history-file-stats b {
-  color: #73c991;
-  font-weight: 400;
-}
-
-.history-file-stats i {
-  color: #f14c4c;
-  font-style: normal;
 }
 
 .history-load-more {
