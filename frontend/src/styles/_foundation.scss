@@ -560,20 +560,13 @@ button:focus-visible {
 
 .term-copy {
   min-width: 0;
-  display: flex;
   flex: 1;
-  flex-direction: column;
-  gap: 4px;
 }
 
 .term-copy strong {
-  font-size: 10px;
+  font-size: var(--terminal-list-font-size, 12px);
+  line-height: 1.25;
   font-weight: 550;
-}
-
-.term-copy small {
-  color: #788689;
-  font-size: 9px;
 }
 
 .term-item>i {
@@ -593,7 +586,7 @@ button:focus-visible {
 
 .term-number {
   color: #647176;
-  font: 9px var(--mono);
+  font: 10px var(--mono);
 }
 
 .new-term-row {
@@ -607,7 +600,7 @@ button:focus-visible {
   background: none;
   color: #9ba8a5;
   text-align: left;
-  font-size: 10px;
+  font-size: 11px;
   cursor: pointer;
 }
 
@@ -621,7 +614,7 @@ button:focus-visible {
   padding-top: 11px;
   border-top: 1px solid var(--line-soft);
   color: #83908e;
-  font-size: 9px;
+  font-size: 10px;
   line-height: 1.8;
 }
 

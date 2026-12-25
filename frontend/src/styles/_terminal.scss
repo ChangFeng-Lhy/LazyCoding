@@ -1,3 +1,100 @@
+/* ===== Right terminal stack: list above, new-terminal zone below ===== */
+
+.term-stack {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.term-list {
+  flex: 0 0 var(--term-list-ratio, 55%);
+  min-height: 0;
+  /* Keep the lower edge of the splitter inside the upper two thirds: shell gaps + heading (116px) + splitter (5px). */
+  max-height: max(0px, calc(66.667svh - 121px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: 7px;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: #455158 transparent;
+}
+
+.term-list:hover {
+  scrollbar-color: #59676d transparent;
+}
+
+.term-list::-webkit-scrollbar,
+.term-create-zone::-webkit-scrollbar {
+  width: 5px;
+}
+
+.term-list::-webkit-scrollbar-track,
+.term-create-zone::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.term-list::-webkit-scrollbar-thumb,
+.term-create-zone::-webkit-scrollbar-thumb {
+  border-radius: 4px;
+  background: #455158;
+}
+
+.term-list::-webkit-scrollbar-thumb:hover,
+.term-create-zone::-webkit-scrollbar-thumb:hover {
+  background: #59676d;
+}
+
+.term-splitter {
+  height: 5px;
+  flex: none;
+  position: relative;
+  z-index: 5;
+  background: #171d21;
+  cursor: row-resize;
+  touch-action: none;
+}
+
+.term-splitter::after {
+  position: absolute;
+  top: 2px;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: #303a3f;
+  content: "";
+  transition: background .12s ease;
+}
+
+.term-splitter:hover::after,
+.term-splitter.dragging::after {
+  background: #4b9bd8;
+}
+
+.term-create-zone {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: #455158 transparent;
+}
+
+.term-create-zone > .new-term-row,
+.term-create-zone > .term-note {
+  flex: none;
+}
+
+.app-shell.wallpaper-mode .term-splitter {
+  background: rgb(10 15 19 / var(--glass-chrome-alpha, 0.28));
+}
+
+.app-shell.wallpaper-mode .term-splitter::after {
+  background: rgb(221 235 232 / 16%);
+}
+
 /* ===== Terminal split view and context menu ===== */
 
 .terminal-hosts.split {

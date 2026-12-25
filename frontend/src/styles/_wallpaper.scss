@@ -148,6 +148,191 @@
 
 /* Settings: wallpaper picker, glass controls, and preview */
 
+/* Settings dialog uses the same surface language at a more comfortable reading size. */
+.settings-modal {
+  width: min(720px, 100%);
+  max-height: min(760px, calc(100svh - 40px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: #455158 transparent;
+}
+
+.settings-modal > header {
+  align-items: center;
+  padding: 20px 24px 18px;
+}
+
+.settings-modal h2 {
+  font-size: 18px;
+}
+
+.settings-modal .modal-close {
+  width: 34px;
+  height: 34px;
+  font-size: 26px;
+}
+
+.settings-modal .setting-row {
+  min-height: 64px;
+  padding: 15px 24px;
+  gap: 24px;
+}
+
+.settings-modal .setting-copy label,
+.settings-modal .setting-copy .setting-label {
+  font-size: 13px;
+}
+
+.settings-modal .setting-number {
+  gap: 9px;
+  font-size: 11px;
+}
+
+.settings-modal .setting-number input {
+  width: 72px;
+  height: 38px;
+  font-size: 13px;
+}
+
+.settings-modal .setting-switch {
+  position: relative;
+  width: 44px;
+  height: 24px;
+  flex: none;
+  padding: 0;
+  border: 1px solid #48545a;
+  border-radius: 999px;
+  background: #151c20;
+  cursor: pointer;
+  transition: border-color .15s ease, background-color .15s ease;
+}
+
+.settings-modal .setting-switch span {
+  position: absolute;
+  top: 50%;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #869493;
+  transform: translateY(-50%);
+  transition: transform .15s ease, background-color .15s ease;
+}
+
+.settings-modal .setting-switch:hover {
+  border-color: #6b6250;
+}
+
+.settings-modal .setting-switch.on {
+  border-color: #8a6d32;
+  background: #4a3b21;
+}
+
+.settings-modal .setting-switch.on span {
+  background: var(--amber);
+  transform: translate(20px, -50%);
+}
+
+.settings-modal .setting-switch:focus-visible {
+  outline: 2px solid var(--amber);
+  outline-offset: 2px;
+}
+
+.settings-modal .wallpaper-row {
+  align-items: center;
+}
+
+.settings-modal .wallpaper-actions {
+  margin-top: 12px;
+  gap: 12px;
+}
+
+.settings-modal .wallpaper-pick {
+  padding: 7px 12px;
+  font-size: 12px;
+}
+
+.settings-modal .wallpaper-remove {
+  font-size: 11px;
+}
+
+.settings-modal .wallpaper-preview {
+  width: 156px;
+  height: 92px;
+  font-size: 11px;
+}
+
+.settings-modal .glass-slider {
+  gap: 12px;
+  font: 12px var(--mono);
+}
+
+.settings-modal .glass-slider input[type="range"] {
+  width: 190px;
+}
+
+.settings-modal .glass-slider output {
+  min-width: 50px;
+  font: 12px var(--mono);
+}
+
+.settings-modal .default-folder-row {
+  --default-folder-label-width: 80px;
+  --default-folder-path-width: 52px;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 24px;
+}
+
+.settings-modal .default-folder-copy {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.settings-modal .default-folder-copy .setting-label {
+  width: var(--default-folder-label-width);
+  flex: none;
+  white-space: nowrap;
+}
+
+.settings-modal .default-folder-actions {
+  align-items: center;
+}
+
+.settings-modal .default-folder-path {
+  width: var(--default-folder-path-width);
+  max-width: var(--default-folder-path-width);
+  margin-top: 0;
+  overflow: hidden;
+  color: #7e8c8e;
+  font: 11px var(--mono);
+  text-overflow: clip;
+  white-space: nowrap;
+}
+
+.settings-modal .default-folder-path.is-overflowing {
+  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 10px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 10px), transparent 100%);
+}
+
+.settings-modal .default-folder-pick {
+  padding: 7px 12px;
+  font-size: 13px;
+}
+
+.settings-modal .link-button {
+  font-size: 11px;
+}
+
+.settings-modal .wallpaper-error {
+  font-size: 11px;
+}
+
 .setting-copy .setting-label {
   display: block;
   color: #d4dcd9;
@@ -266,6 +451,17 @@
 }
 
 @media (max-width: design.$breakpoint-mobile) {
+  .settings-modal > header {
+    padding: 18px 18px 15px;
+  }
+  .settings-modal .setting-row {
+    padding: 14px 18px;
+    gap: 16px;
+  }
+  .settings-modal .wallpaper-preview {
+    width: 96px;
+    height: 64px;
+  }
   .wallpaper-preview {
     width: 96px;
     height: 64px;

@@ -37,6 +37,20 @@ import {
   type PersistedTermTitle,
 } from './terminalTitle'
 import { insertionIndexAtY, moveItemToInsertion } from './termOrder'
+import {
+  DEFAULT_TERM_LIST_RATIO,
+  MIN_TERM_LIST_RATIO,
+  dragEdgeScrollVelocity,
+  normalizeTermListRatio,
+  termListRatioLimit,
+} from './termPaneLayout'
+import {
+  DEFAULT_TERMINAL_FONT_SIZE,
+  MAX_TERMINAL_FONT_SIZE,
+  MIN_TERMINAL_FONT_SIZE,
+  normalizeTerminalFontSize,
+  terminalListFontSize,
+} from './terminalFont'
 import type {
   CommitDetail,
   CommitDetailState,
@@ -111,15 +125,20 @@ const PROJECTS_KEY = 'myserver.projects'
 const ACTIVE_PATH_KEY = 'myserver.active-path'
 const DEFAULT_PATH_KEY = 'myserver.default-folder'
 const GIT_PANE_WIDTH_KEY = 'myserver.git-pane-width'
+const TERM_PANE_WIDTH_KEY = 'myserver.term-pane-width'
+const TERM_LIST_RATIO_KEY = 'myserver.term-list-ratio'
 const CHANGES_RATIO_KEY = 'myserver.changes-ratio'
 const HISTORY_FILTER_KEY = 'myserver.history-filters'
 const LEGACY_HISTORY_SCOPE_KEY = 'myserver.history-scope'
 const TERMINAL_TITLE_DISPLAY_LENGTH_KEY = 'myserver.terminal-title-display-length'
+const TERMINAL_FONT_SIZE_KEY = 'myserver.terminal-font-size'
+const FLAT_CHANGES_KEY = 'myserver.flat-changes'
 const WALLPAPER_TRANSPARENCY_KEY = 'myserver.wallpaper-transparency'
 const WALLPAPER_BLUR_KEY = 'myserver.wallpaper-blur'
 const REQUIRE_PAIRING = false
 const TERMINAL_FIT_DELAY_MS = 80
 const TERMINAL_TITLE_SAVE_DELAY_MS = 200
+const TIMELINE_PAGE_SIZE = 50
 const saveScheduler = createBurstScheduler(TERMINAL_TITLE_SAVE_DELAY_MS)
 
 function clamp(value: number, minimum: number, maximum: number) {
@@ -131,6 +150,20 @@ function readTerminalTitleDisplayLength() {
   return saved === null
     ? DEFAULT_TERMINAL_TITLE_DISPLAY_LENGTH
     : normalizeTerminalTitleDisplayLength(saved)
+}
+
+function readTerminalFontSize() {
+  const saved = localStorage.getItem(TERMINAL_FONT_SIZE_KEY)
+  return saved === null ? DEFAULT_TERMINAL_FONT_SIZE : normalizeTerminalFontSize(saved)
+}
+
+function readTermListRatio() {
+  const saved = localStorage.getItem(TERM_LIST_RATIO_KEY)
+  return saved === null ? DEFAULT_TERM_LIST_RATIO : normalizeTermListRatio(saved)
+}
+
+function readFlatChanges() {
+  return localStorage.getItem(FLAT_CHANGES_KEY) === 'true'
 }
 
 function readGlassTransparency() {
@@ -238,6 +271,7 @@ const renameInput = ref<HTMLInputElement | null>(null)
 const folderBusy = ref(false)
 const folderError = ref('')
 const settings = ref(false)
+const flatChanges = ref(readFlatChanges())
 const wallpaperUrl = ref('')
 const wallpaperName = ref('')
 const wallpaperError = ref('')
@@ -247,6 +281,8 @@ const wallpaperTransparency = ref(readGlassTransparency())
 const wallpaperBlur = ref(readGlassBlur())
 const termTitleDisplayLength = ref(readTerminalTitleDisplayLength())
 const termTitleDisplayLengthDraft = ref(String(termTitleDisplayLength.value))
+const terminalFontSize = ref(readTerminalFontSize())
+const terminalFontSizeDraft = ref(String(terminalFontSize.value))
 
 const mainView = ref<'terminal' | 'diff'>('terminal')
 const selection = ref<Selection | null>(null)
@@ -258,11 +294,15 @@ const commitDetails = ref<Record<string, CommitDetailState>>({})
 
 const savedWidth = Number(localStorage.getItem(GIT_PANE_WIDTH_KEY) ?? 280)
 const gitPaneWidth = ref(clamp(Number.isFinite(savedWidth) ? savedWidth : 280, 220, 420))
+const savedTermPaneWidth = Number(localStorage.getItem(TERM_PANE_WIDTH_KEY) ?? 220)
+const termPaneWidth = ref(clamp(Number.isFinite(savedTermPaneWidth) ? savedTermPaneWidth : 220, 160, 420))
 const savedRatio = Number(localStorage.getItem(CHANGES_RATIO_KEY) ?? 45)
 const changesRatio = ref(clamp(Number.isFinite(savedRatio) ? savedRatio : 45, 18, 72))
 const changesCollapsed = ref(false)
 const historyCollapsed = ref(false)
-const draggingResizer = ref<'' | 'git' | 'stack'>('')
+const draggingResizer = ref<'' | 'git' | 'term' | 'term-stack' | 'stack'>('')
+const termListElement = ref<HTMLDivElement | null>(null)
+const termListRatio = ref(readTermListRatio())
 
 let refreshTimer: number | undefined
 let headProbeTimer: number | undefined
@@ -270,12 +310,17 @@ let headProbeInFlight = false
 let wallpaperRevision = 0
 let diffRequest = 0
 let requestCounter = 0
+let termDragScrollFrame: number | undefined
+let termDragPointerY = 0
 const gitRequests = new Map<string, RequestRecord>()
 const timelineRequests = new Map<string, RequestRecord>()
 const commitRequests = new Map<string, RequestRecord>()
 
 const hasWallpaper = computed(() => !!wallpaperUrl.value)
 const glassStyle = computed(() => glassVariables(wallpaperTransparency.value, wallpaperBlur.value))
+const terminalFontStyle = computed(() => ({
+  '--terminal-list-font-size': `${terminalListFontSize(terminalFontSize.value)}px`,
+}))
 const activeProject = computed(() => projects.value.find(project => project.path === activePath.value))
 const activeGitProject = computed(() => activeProject.value)
 const currentTerms = computed(() => terms.value[activePath.value] ?? [])
@@ -304,8 +349,12 @@ const historyError = computed(() => {
   if (project.gitError) return 'Git 仓库读取失败，暂时无法加载提交历史'
   return ''
 })
-const workspaceStyle = computed(() => ({ '--git-pane-width': `${gitPaneWidth.value}px` }))
+const workspaceStyle = computed(() => ({
+  '--git-pane-width': `${gitPaneWidth.value}px`,
+  '--term-pane-width': `${termPaneWidth.value}px`,
+}))
 const stackStyle = computed(() => ({ '--changes-ratio': `${changesRatio.value}%` }))
+const termStackStyle = computed(() => ({ '--term-list-ratio': `${termListRatio.value}%` }))
 
 function api(path: string, signal?: AbortSignal) {
   return fetch(path, { headers: { 'x-pairing-code': code.value }, signal })
@@ -500,7 +549,7 @@ async function refreshTimeline(project: Project, loadMore = false, silent = fals
   try {
     const skip = loadMore ? project.timeline.length : 0
     const filter = filterFor(project)
-    const params = historyQueryParams(filter, skip, 50)
+    const params = historyQueryParams(filter, skip, TIMELINE_PAGE_SIZE)
     params.set('path', project.path)
 
     const response = await api(`/api/timeline?${params.toString()}`, controller.signal)
@@ -854,7 +903,43 @@ async function openPicker() {
 
 function openSettings() {
   settings.value = true
+  terminalFontSizeDraft.value = String(terminalFontSize.value)
   termTitleDisplayLengthDraft.value = String(termTitleDisplayLength.value)
+}
+
+function toggleFlatChanges() {
+  flatChanges.value = !flatChanges.value
+  localStorage.setItem(FLAT_CHANGES_KEY, String(flatChanges.value))
+}
+
+function setTerminalFontSize(value: number) {
+  const size = normalizeTerminalFontSize(value)
+  terminalFontSize.value = size
+  localStorage.setItem(TERMINAL_FONT_SIZE_KEY, String(size))
+  for (const list of Object.values(terms.value)) {
+    for (const term of list) {
+      if (term.terminal) term.terminal.options.fontSize = size
+    }
+  }
+  fitVisibleTerminals()
+}
+
+function onTerminalFontSizeInput(event: Event) {
+  const raw = (event.target as HTMLInputElement).value
+  terminalFontSizeDraft.value = raw
+  if (!raw.trim()) return
+  const parsed = Number(raw)
+  if (Number.isFinite(parsed)) setTerminalFontSize(parsed)
+}
+
+function commitTerminalFontSize() {
+  const raw = terminalFontSizeDraft.value.trim()
+  const parsed = Number(raw)
+  const size = raw && Number.isFinite(parsed)
+    ? normalizeTerminalFontSize(parsed)
+    : terminalFontSize.value
+  terminalFontSizeDraft.value = String(size)
+  setTerminalFontSize(size)
 }
 
 function setTermTitleDisplayLength(value: number) {
@@ -1007,6 +1092,65 @@ function termDropClass(index: number) {
   return ''
 }
 
+function revealTermItem(key: string) {
+  if (!key) return
+  const list = termListElement.value
+  if (!list || list.clientHeight === 0) return
+  const item = Array.from(list.querySelectorAll<HTMLElement>('.term-item'))
+    .find(element => element.dataset.termKey === key)
+  if (!item) return
+  const listRect = list.getBoundingClientRect()
+  const itemRect = item.getBoundingClientRect()
+  const listStyle = window.getComputedStyle(list)
+  const insetTop = Number.parseFloat(listStyle.paddingTop) || 0
+  const insetBottom = Number.parseFloat(listStyle.paddingBottom) || 0
+  let next = list.scrollTop
+  if (itemRect.top < listRect.top + insetTop) {
+    next += itemRect.top - listRect.top - insetTop
+  } else if (itemRect.bottom > listRect.bottom - insetBottom) {
+    next += itemRect.bottom - listRect.bottom + insetBottom
+  }
+  if (next !== list.scrollTop) list.scrollTop = Math.max(0, next)
+}
+
+function updateTermDropInsertion(list: HTMLElement, clientY: number) {
+  const drag = termDrag.value
+  if (!drag || drag.path !== activePath.value) return
+  const rects = Array.from(list.querySelectorAll<HTMLElement>('.term-item'), item => {
+    const rect = item.getBoundingClientRect()
+    return { top: rect.top, height: rect.height }
+  })
+  drag.insertion = insertionIndexAtY(rects, clientY)
+}
+
+function stopTermDragAutoScroll() {
+  if (termDragScrollFrame === undefined) return
+  window.cancelAnimationFrame(termDragScrollFrame)
+  termDragScrollFrame = undefined
+}
+
+function runTermDragAutoScroll() {
+  termDragScrollFrame = undefined
+  const drag = termDrag.value
+  const list = termListElement.value
+  if (!drag || drag.path !== activePath.value || !list) return
+  const rect = list.getBoundingClientRect()
+  const velocity = dragEdgeScrollVelocity(termDragPointerY, rect.top, rect.bottom)
+  if (!velocity) return
+  const maxScroll = Math.max(0, list.scrollHeight - list.clientHeight)
+  const previous = list.scrollTop
+  const next = clamp(previous + velocity, 0, maxScroll)
+  if (next === previous) return
+  list.scrollTop = next
+  updateTermDropInsertion(list, termDragPointerY)
+  termDragScrollFrame = window.requestAnimationFrame(runTermDragAutoScroll)
+}
+
+function scheduleTermDragAutoScroll() {
+  if (termDragScrollFrame !== undefined) return
+  termDragScrollFrame = window.requestAnimationFrame(runTermDragAutoScroll)
+}
+
 function startTermDrag(event: DragEvent, term: Term) {
   if (renamingTerm.value?.path === term.path && renamingTerm.value?.key === term.key) {
     event.preventDefault()
@@ -1018,6 +1162,8 @@ function startTermDrag(event: DragEvent, term: Term) {
     event.preventDefault()
     return
   }
+  stopTermDragAutoScroll()
+  termDragPointerY = event.clientY
   termDrag.value = { path: term.path, key: term.key, from, insertion: from }
   closeTermMenu()
   if (event.dataTransfer) {
@@ -1032,11 +1178,18 @@ function onTermListDragOver(event: DragEvent) {
   event.preventDefault()
   if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
   const list = event.currentTarget as HTMLElement
-  const rects = Array.from(list.querySelectorAll<HTMLElement>('.term-item'), item => {
-    const rect = item.getBoundingClientRect()
-    return { top: rect.top, height: rect.height }
-  })
-  drag.insertion = insertionIndexAtY(rects, event.clientY)
+  updateTermDropInsertion(list, event.clientY)
+  termDragPointerY = event.clientY
+  const rect = list.getBoundingClientRect()
+  if (dragEdgeScrollVelocity(event.clientY, rect.top, rect.bottom) !== 0) scheduleTermDragAutoScroll()
+  else stopTermDragAutoScroll()
+}
+
+function onTermListDragLeave(event: DragEvent) {
+  const list = event.currentTarget as HTMLElement
+  const related = event.relatedTarget
+  if (related instanceof Node && list.contains(related)) return
+  stopTermDragAutoScroll()
 }
 
 function reorderTerm(path: string, key: string, insertion: number) {
@@ -1065,17 +1218,23 @@ async function moveTermByKeyboard(term: Term, delta: -1 | 1) {
   const item = Array.from(document.querySelectorAll<HTMLElement>('.term-item'))
     .find(element => element.dataset.termKey === term.key)
   item?.focus()
+  revealTermItem(term.key)
 }
 
-function onTermListDrop(event: DragEvent) {
+async function onTermListDrop(event: DragEvent) {
   const drag = termDrag.value
   if (!drag) return
   event.preventDefault()
-  if (drag.path === activePath.value) reorderTerm(drag.path, drag.key, drag.insertion)
+  stopTermDragAutoScroll()
   termDrag.value = null
+  if (drag.path !== activePath.value) return
+  reorderTerm(drag.path, drag.key, drag.insertion)
+  await nextTick()
+  revealTermItem(drag.key)
 }
 
 function endTermDrag() {
+  stopTermDragAutoScroll()
   termDrag.value = null
 }
 
@@ -1102,6 +1261,7 @@ async function newTerm() {
   if (!term) return
   activeTerm.value = term.key
   await nextTick()
+  revealTermItem(term.key)
   connect(term)
 }
 
@@ -1228,7 +1388,7 @@ function mountTerminal(term: Term) {
   if (!term.host || term.terminal) return
   const terminal = new Terminal({
     cursorBlink: true,
-    fontSize: 14,
+    fontSize: terminalFontSize.value,
     lineHeight: 1.35,
     scrollback: 5000,
     allowTransparency: true,
@@ -1299,7 +1459,7 @@ function send(term: Term, data: object) {
 
 function fitTerminal(term: Term | undefined) {
   // 只调整当前可见终端；拖动分隔条时延迟到松手后一次完成，避免连续触发 SIGWINCH。
-  if (!term?.terminal || !isTermVisible(term) || draggingResizer.value === 'git') return
+  if (!term?.terminal || !isTermVisible(term) || draggingResizer.value === 'git' || draggingResizer.value === 'term') return
   if (!term.host?.clientWidth || !term.host.clientHeight) return
   term.fit?.fit()
 }
@@ -1475,6 +1635,41 @@ function startGitResize(event: PointerEvent) {
   window.addEventListener('pointercancel', finish)
 }
 
+function startTermResize(event: PointerEvent) {
+  if (event.button !== 0) return
+  event.preventDefault()
+  draggingResizer.value = 'term'
+  const startX = event.clientX
+  const pane = (event.currentTarget as HTMLElement).closest('.term-pane')
+  const startWidth = pane?.getBoundingClientRect().width || termPaneWidth.value
+  const maximum = Math.max(240, Math.min(460, window.innerWidth * 0.46))
+  let frame: number | undefined
+  let clientX = startX
+  const commit = () => {
+    frame = undefined
+    termPaneWidth.value = Math.round(clamp(startWidth + startX - clientX, 160, maximum))
+  }
+  const move = (moveEvent: PointerEvent) => {
+    clientX = moveEvent.clientX
+    if (frame === undefined) frame = window.requestAnimationFrame(commit)
+  }
+  const finish = () => {
+    if (frame !== undefined) {
+      window.cancelAnimationFrame(frame)
+      commit()
+    }
+    draggingResizer.value = ''
+    localStorage.setItem(TERM_PANE_WIDTH_KEY, String(termPaneWidth.value))
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', finish)
+    window.removeEventListener('pointercancel', finish)
+    void nextTick().then(fitVisibleTerminals)
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', finish)
+  window.addEventListener('pointercancel', finish)
+}
+
 function startStackResize(event: PointerEvent) {
   if (event.button !== 0 || changesCollapsed.value || historyCollapsed.value) return
   event.preventDefault()
@@ -1505,6 +1700,41 @@ function resetStackRatio() {
   historyCollapsed.value = false
   changesRatio.value = 45
   localStorage.setItem(CHANGES_RATIO_KEY, '45')
+}
+
+function startTermStackResize(event: PointerEvent) {
+  if (event.button !== 0) return
+  event.preventDefault()
+  const splitter = event.currentTarget as HTMLElement
+  const stack = splitter.closest('.term-stack') as HTMLElement | null
+  if (!stack) return
+  const stackRect = stack.getBoundingClientRect()
+  if (!stackRect.height) return
+  const splitterHeight = splitter.getBoundingClientRect().height || 5
+  const viewportHeight = window.visualViewport?.height || window.innerHeight
+  const maximum = termListRatioLimit(stackRect.top, stackRect.height, splitterHeight, viewportHeight)
+  draggingResizer.value = 'term-stack'
+  const startY = event.clientY
+  const startRatio = termListRatio.value
+  const move = (moveEvent: PointerEvent) => {
+    const desired = startRatio + ((moveEvent.clientY - startY) / stackRect.height) * 100
+    termListRatio.value = Math.round(clamp(desired, MIN_TERM_LIST_RATIO, maximum))
+  }
+  const finish = () => {
+    draggingResizer.value = ''
+    localStorage.setItem(TERM_LIST_RATIO_KEY, String(termListRatio.value))
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', finish)
+    window.removeEventListener('pointercancel', finish)
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', finish)
+  window.addEventListener('pointercancel', finish)
+}
+
+function resetTermStackRatio() {
+  termListRatio.value = DEFAULT_TERM_LIST_RATIO
+  localStorage.setItem(TERM_LIST_RATIO_KEY, String(DEFAULT_TERM_LIST_RATIO))
 }
 
 async function probeActiveHead() {
@@ -1559,6 +1789,7 @@ watch(activePath, async path => {
   const project = activeGitProject.value
   if (project) void refreshGit(project, false)
   await nextTick()
+  if (activeTerm.value) revealTermItem(activeTerm.value)
   const term = selectedTerm.value
   if (term) {
     if (term.status === 'idle') connect(term)
@@ -1570,6 +1801,7 @@ watch(activePath, async path => {
 watch(activeTerm, async key => {
   if (activePath.value && key) lastTerms.value[activePath.value] = key
   await nextTick()
+  if (key) revealTermItem(key)
   const term = selectedTerm.value
   if (term) {
     if (term.status === 'idle') connect(term)
@@ -1614,6 +1846,7 @@ function onKeydown(event: KeyboardEvent) {
 function cleanup() {
   clearInterval(refreshTimer)
   clearInterval(headProbeTimer)
+  stopTermDragAutoScroll()
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('focus', refreshWhenVisible)
   window.removeEventListener('pagehide', saveBeforeLeave)
@@ -1656,7 +1889,7 @@ refreshTimer = window.setInterval(() => {
   <div v-if="hasWallpaper" class="app-wallpaper" aria-hidden="true">
     <img :src="wallpaperUrl" alt="" draggable="false" />
   </div>
-  <main class="app-shell" :class="{ 'wallpaper-mode': hasWallpaper }" :style="glassStyle">
+  <main class="app-shell" :class="{ 'wallpaper-mode': hasWallpaper }" :style="[glassStyle, terminalFontStyle]">
     <header class="topbar"><div class="brand"><span class="brand-mark" aria-hidden="true"><svg :viewBox="BRAND_MARK_VIEWBOX" focusable="false"><g fill="none" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" :r="BRAND_MARK.outerRadius" :stroke="BRAND_MARK_COLORS.amber" stroke-width="1.25" /><polygon :points="BRAND_MARK.starUp" :stroke="BRAND_MARK_COLORS.crimson" stroke-width="1.35" /><polygon :points="BRAND_MARK.starDown" :stroke="BRAND_MARK_COLORS.crimson" stroke-width="1.35" /><circle cx="12" cy="12" :r="BRAND_MARK.coreRadius" :stroke="BRAND_MARK_COLORS.amber" stroke-width="1" /></g></svg></span><span>本机工作台</span></div><div class="project-tabs"><button v-for="p in projects" :key="p.path" class="project-tab" :class="{active:activePath===p.path}" @click="activePath=p.path"><span class="folder-icon">▰</span>{{p.name}}<span class="tab-close" @click.stop="closeProject(p.path)">×</span></button><button class="open-button" :disabled="folderBusy" @click="openPicker"><b>＋</b> {{ folderBusy ? '选择中…' : '打开文件夹' }}</button></div><div class="local-state"><i></i>仅本机</div><button class="settings-button" title="设置" @click="openSettings">⚙</button></header>
     <section v-if="activeProject" class="workspace" :class="{hasDiff:mainView==='diff'}" :style="workspaceStyle"><aside class="git-pane">
       <div class="pane-heading">
@@ -1682,6 +1915,7 @@ refreshTimer = window.setInterval(() => {
           <GitChanges
             :changes="gitFiles"
             :staged="stagedFiles"
+            :flat="flatChanges"
             :selected-key="selection?.key ?? ''"
             :loading="gitLoading"
             :error="activeGitProject?.gitError ?? ''"
@@ -1738,60 +1972,63 @@ refreshTimer = window.setInterval(() => {
           <button class="add-term" title="新建终端" @click="newTerm">＋</button>
         </div>
         <p class="visually-hidden" aria-live="polite" aria-atomic="true">{{ termOrderAnnouncement }}</p>
-        <div class="term-list" @dragenter="onTermListDragOver" @dragover="onTermListDragOver" @drop="onTermListDrop">
-          <div
-            v-for="(t,index) in currentTerms"
-            :key="t.key"
-            class="term-item"
-            :class="[{selected:activeTerm===t.key, 'split-pane':activeSplitTermKey===t.key, dragging:termDrag?.key===t.key}, termDropClass(index)]"
-            role="button"
-            tabindex="0"
-            :draggable="!(renamingTerm?.path===t.path && renamingTerm?.key===t.key)"
-            :aria-label="`${t.label}，${terminalStatusText(t.status)}，第 ${index+1} 个终端`"
-            :data-term-key="t.key"
-            aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
-            @click="selectTerm(t)"
-            @keydown.enter.prevent="selectTerm(t)"
-            @keydown.space.prevent="selectTerm(t)"
-            @keydown.alt.up.prevent.stop="moveTermByKeyboard(t, -1)"
-            @keydown.alt.down.prevent.stop="moveTermByKeyboard(t, 1)"
-            @contextmenu.prevent.stop="openTermMenu($event,t)"
-            @dragstart="startTermDrag($event, t)"
-            @dragend="endTermDrag"
-          >
-            <span class="terminal-icon">›_</span>
-            <span class="term-copy">
-              <input
-                v-if="renamingTerm?.path===t.path && renamingTerm?.key===t.key"
-                :ref="setRenameInput"
-                v-model="renameValue"
-                class="term-rename-input"
-                aria-label="终端名称"
-                @click.stop
-                @contextmenu.stop
-                @keydown.enter.stop.prevent="commitRename"
-                @keydown.esc.stop.prevent="cancelRename"
-                @blur="commitRename"
-              />
-              <template v-else>
-                <TermTitle :label="t.label" :max-graphemes="termTitleDisplayLength" />
-                <small>{{terminalStatusText(t.status)}}</small>
-              </template>
-            </span>
-            <span class="term-grip" title="拖动调整顺序" aria-hidden="true">⠿</span>
-            <i :class="t.status"></i>
-            <span class="term-number">{{String(index+1).padStart(2,'0')}}</span>
+        <div class="term-stack" :style="termStackStyle">
+          <div ref="termListElement" class="term-list" @dragenter="onTermListDragOver" @dragover="onTermListDragOver" @dragleave="onTermListDragLeave" @drop="onTermListDrop">
+            <div
+              v-for="(t,index) in currentTerms"
+              :key="t.key"
+              class="term-item"
+              :class="[{selected:activeTerm===t.key, 'split-pane':activeSplitTermKey===t.key, dragging:termDrag?.key===t.key}, termDropClass(index)]"
+              role="button"
+              tabindex="0"
+              :draggable="!(renamingTerm?.path===t.path && renamingTerm?.key===t.key)"
+              :aria-label="`${t.label}，${terminalStatusText(t.status)}，第 ${index+1} 个终端`"
+              :data-term-key="t.key"
+              aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
+              @click="selectTerm(t)"
+              @keydown.enter.prevent="selectTerm(t)"
+              @keydown.space.prevent="selectTerm(t)"
+              @keydown.alt.up.prevent.stop="moveTermByKeyboard(t, -1)"
+              @keydown.alt.down.prevent.stop="moveTermByKeyboard(t, 1)"
+              @contextmenu.prevent.stop="openTermMenu($event,t)"
+              @dragstart="startTermDrag($event, t)"
+              @dragend="endTermDrag"
+            >
+              <span class="terminal-icon">›_</span>
+              <span class="term-copy">
+                <input
+                  v-if="renamingTerm?.path===t.path && renamingTerm?.key===t.key"
+                  :ref="setRenameInput"
+                  v-model="renameValue"
+                  class="term-rename-input"
+                  aria-label="终端名称"
+                  @click.stop
+                  @contextmenu.stop
+                  @keydown.enter.stop.prevent="commitRename"
+                  @keydown.esc.stop.prevent="cancelRename"
+                  @blur="commitRename"
+                />
+                <TermTitle v-else :key="terminalFontSize" :label="t.label" :max-graphemes="termTitleDisplayLength" />
+              </span>
+              <span class="term-grip" title="拖动调整顺序" aria-hidden="true">⠿</span>
+              <i :class="t.status"></i>
+              <span class="term-number">{{String(index+1).padStart(2,'0')}}</span>
+            </div>
           </div>
+          <div class="term-splitter" :class="{ dragging: draggingResizer === 'term-stack' }" title="拖动调整终端列表与新建终端区域高度，双击恢复默认" @pointerdown="startTermStackResize" @dblclick="resetTermStackRatio"></div>
+          <section class="term-create-zone" aria-label="新建终端">
+            <button class="new-term-row" @click="newTerm"><span>＋</span> 新建终端</button>
+            <div class="term-note">
+              <span class="note-dot"></span>每个终端独立运行<br>
+              <span class="note-indent">切换项目不会结束进程</span>
+            </div>
+          </section>
         </div>
-        <button class="new-term-row" @click="newTerm"><span>＋</span> 新建终端</button>
-        <div class="term-note">
-          <span class="note-dot"></span>每个终端独立运行<br>
-          <span class="note-indent">切换项目不会结束进程</span>
-        </div>
+        <div class="term-resizer" :class="{ dragging: draggingResizer === 'term' }" title="拖动调整终端列表宽度" @pointerdown="startTermResize"></div>
       </aside>
     </section>
     <section v-else class="no-project"><div class="welcome-mark">⌘</div><h1>先打开一个文件夹</h1><p>选择本机项目目录。终端将在该目录中启动，Git 变更也会显示在工作区。</p><button class="primary" :disabled="folderBusy" @click="openPicker">{{ folderBusy ? '正在等待系统选择…' : '打开文件夹' }}</button><div class="home-hint">仅限 <code>$HOME</code> 内的目录</div><template v-if="REQUIRE_PAIRING"><label class="home-code-label" for="home-code">服务配对码</label><input id="home-code" v-model="code" class="home-code" type="password" placeholder="粘贴服务启动时显示的配对码"></template></section>
-    <div v-if="settings" class="modal-backdrop" @click.self="settings=false"><section class="folder-modal"><header><div><h2>设置</h2><p>终端显示、毛玻璃与默认文件夹</p></div><button class="modal-close" @click="settings=false">×</button></header><div class="setting-row"><div class="setting-copy"><label for="terminal-title-display-length">终端标题最多显示</label><p id="terminal-title-display-hint">终端列表左侧名称的最大字符数，超出部分隐藏</p></div><div class="setting-number"><input id="terminal-title-display-length" :value="termTitleDisplayLengthDraft" type="number" :min="MIN_TERMINAL_TITLE_DISPLAY_LENGTH" :max="MAX_TERMINAL_TITLE_DISPLAY_LENGTH" step="1" inputmode="numeric" aria-describedby="terminal-title-display-hint" @input="onTermTitleDisplayLengthInput" @blur="commitTermTitleDisplayLength" @keydown.enter.stop.prevent="commitTermTitleDisplayLength" /><span>个字符</span></div></div><div class="setting-row wallpaper-row"><div class="setting-copy"><span class="setting-label">终端壁纸</span><p>选择本机图片后，终端与各侧边栏会变成半透明毛玻璃；图片仅保存在当前浏览器。</p><div class="wallpaper-actions"><button type="button" class="wallpaper-pick" :disabled="wallpaperBusy" @click="openWallpaperPicker">{{ wallpaperBusy ? '处理中…' : hasWallpaper ? '更换壁纸' : '选择壁纸' }}</button><button v-if="hasWallpaper" type="button" class="wallpaper-remove" :disabled="wallpaperBusy" @click="clearWallpaper">移除</button></div><p v-if="wallpaperError" class="wallpaper-error" role="alert">{{ wallpaperError }}</p></div><div class="wallpaper-preview" :class="{ 'has-image': hasWallpaper }" :title="wallpaperName || '未选择壁纸'"><img v-if="hasWallpaper" :src="wallpaperUrl" alt="当前壁纸预览" /><span v-else>未选择</span></div><input ref="wallpaperInput" type="file" :accept="WALLPAPER_ACCEPT" hidden @change="onWallpaperFileChange" /></div><div class="setting-row glass-row"><div class="setting-copy"><label for="wallpaper-transparency">遮罩透明度</label><p id="wallpaper-transparency-hint">越高壁纸越明显，过高可能影响文字可读性</p></div><div class="glass-slider"><input id="wallpaper-transparency" type="range" :min="MIN_GLASS_TRANSPARENCY" :max="MAX_GLASS_TRANSPARENCY" step="1" :value="wallpaperTransparency" aria-describedby="wallpaper-transparency-hint" @input="onGlassTransparencyInput" /><output for="wallpaper-transparency">{{ wallpaperTransparency }}%</output></div></div><div class="setting-row glass-row"><div class="setting-copy"><label for="wallpaper-blur">高斯模糊</label><p id="wallpaper-blur-hint">面板背景的高斯模糊半径，数值越大越朦胧</p></div><div class="glass-slider"><input id="wallpaper-blur" type="range" :min="MIN_GLASS_BLUR" :max="MAX_GLASS_BLUR" step="1" :value="wallpaperBlur" aria-describedby="wallpaper-blur-hint" @input="onGlassBlurInput" /><output for="wallpaper-blur">{{ wallpaperBlur }} px</output></div></div><div class="setting-row default-folder-row"><div class="setting-copy"><span class="setting-label">默认文件夹</span><p>顶部和欢迎页的“打开文件夹”会从这里开始；仅限 $HOME 内的目录。</p><code class="default-folder-path" :title="defaultFolder || '$HOME'">{{ defaultFolder || '$HOME' }}</code></div><div class="default-folder-actions"><button type="button" class="default-folder-pick" :disabled="folderBusy" @click="pickDefaultFolder">{{ folderBusy ? '等待选择…' : '选择文件夹…' }}</button><button v-if="defaultFolder" type="button" class="link-button" @click="saveDefaultFolder('')">恢复为 $HOME</button></div></div></section></div>
+    <div v-if="settings" class="modal-backdrop" @click.self="settings=false"><section class="folder-modal settings-modal"><header><h2>设置</h2><button class="modal-close" @click="settings=false">×</button></header><div class="setting-row"><div class="setting-copy"><span id="flat-changes-label" class="setting-label">平铺显示更改</span></div><button type="button" class="setting-switch" :class="{ on: flatChanges }" role="switch" :aria-checked="flatChanges" aria-labelledby="flat-changes-label" @click="toggleFlatChanges"><span aria-hidden="true"></span></button></div><div class="setting-row"><div class="setting-copy"><label for="terminal-font-size">终端字体大小</label></div><div class="setting-number"><input id="terminal-font-size" :value="terminalFontSizeDraft" type="number" :min="MIN_TERMINAL_FONT_SIZE" :max="MAX_TERMINAL_FONT_SIZE" step="1" inputmode="numeric" @input="onTerminalFontSizeInput" @blur="commitTerminalFontSize" @keydown.enter.stop.prevent="commitTerminalFontSize" /><span>px</span></div></div><div class="setting-row"><div class="setting-copy"><label for="terminal-title-display-length">终端标题最多显示</label></div><div class="setting-number"><input id="terminal-title-display-length" :value="termTitleDisplayLengthDraft" type="number" :min="MIN_TERMINAL_TITLE_DISPLAY_LENGTH" :max="MAX_TERMINAL_TITLE_DISPLAY_LENGTH" step="1" inputmode="numeric" @input="onTermTitleDisplayLengthInput" @blur="commitTermTitleDisplayLength" @keydown.enter.stop.prevent="commitTermTitleDisplayLength" /><span>个字符</span></div></div><div class="setting-row wallpaper-row"><div class="setting-copy"><span class="setting-label">终端壁纸</span><div class="wallpaper-actions"><button type="button" class="wallpaper-pick" :disabled="wallpaperBusy" @click="openWallpaperPicker">{{ wallpaperBusy ? '处理中…' : hasWallpaper ? '更换壁纸' : '选择壁纸' }}</button><button v-if="hasWallpaper" type="button" class="wallpaper-remove" :disabled="wallpaperBusy" @click="clearWallpaper">移除</button></div><p v-if="wallpaperError" class="wallpaper-error" role="alert">{{ wallpaperError }}</p></div><div class="wallpaper-preview" :class="{ 'has-image': hasWallpaper }" :title="wallpaperName || '未选择壁纸'"><img v-if="hasWallpaper" :src="wallpaperUrl" alt="当前壁纸预览" /><span v-else>未选择</span></div><input ref="wallpaperInput" type="file" :accept="WALLPAPER_ACCEPT" hidden @change="onWallpaperFileChange" /></div><div class="setting-row glass-row"><div class="setting-copy"><label for="wallpaper-transparency">遮罩透明度</label></div><div class="glass-slider"><input id="wallpaper-transparency" type="range" :min="MIN_GLASS_TRANSPARENCY" :max="MAX_GLASS_TRANSPARENCY" step="1" :value="wallpaperTransparency" @input="onGlassTransparencyInput" /><output for="wallpaper-transparency">{{ wallpaperTransparency }}%</output></div></div><div class="setting-row glass-row"><div class="setting-copy"><label for="wallpaper-blur">高斯模糊</label></div><div class="glass-slider"><input id="wallpaper-blur" type="range" :min="MIN_GLASS_BLUR" :max="MAX_GLASS_BLUR" step="1" :value="wallpaperBlur" @input="onGlassBlurInput" /><output for="wallpaper-blur">{{ wallpaperBlur }} px</output></div></div><div class="setting-row default-folder-row"><div class="default-folder-copy"><span class="setting-label">默认文件夹</span><code class="default-folder-path" :class="{ 'is-overflowing': (defaultFolder || '$HOME').length > 7 }" :title="defaultFolder || '$HOME'">{{ defaultFolder || '$HOME' }}</code></div><div class="default-folder-actions"><button type="button" class="default-folder-pick" :disabled="folderBusy" @click="pickDefaultFolder">{{ folderBusy ? '等待选择…' : '选择文件夹…' }}</button></div></div></section></div>
     <p v-if="folderError" class="folder-pick-error" role="alert">{{ folderError }}</p>
     <footer class="app-foot"><span><i></i>本地 PTY · WebSocket</span><span>命令在你的机器上运行</span></footer>
   </main>

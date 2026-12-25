@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import FileIcon from './FileIcon.vue'
+import { createBurstScheduler } from '../burstScheduler'
 import type { CommitDetailState, CommitFile, TimelineCommit } from '../gitTypes'
 import {
   buildHistoryGraph,
@@ -11,6 +12,9 @@ import {
   type HistoryGraphModel,
   type RenderedGraph,
 } from '../gitGraph'
+
+const HISTORY_SCROLL_LOAD_DELAY_MS = 120
+const HISTORY_SCROLL_BOTTOM_THRESHOLD_PX = 24
 
 const props = defineProps<{
   commits: TimelineCommit[]
@@ -31,6 +35,22 @@ const emit = defineEmits<{
   (e: 'load-more'): void
   (e: 'refresh'): void
 }>()
+
+const listRef = ref<HTMLDivElement | null>(null)
+const loadMoreScheduler = createBurstScheduler(HISTORY_SCROLL_LOAD_DELAY_MS)
+
+function maybeLoadMore() {
+  const list = listRef.value
+  if (!list || !props.hasMore || props.loading || props.loadingMore) return
+  const distanceToBottom = list.scrollHeight - list.scrollTop - list.clientHeight
+  if (distanceToBottom <= HISTORY_SCROLL_BOTTOM_THRESHOLD_PX) emit('load-more')
+}
+
+function onHistoryScroll() {
+  loadMoreScheduler.schedule(maybeLoadMore)
+}
+
+onBeforeUnmount(() => loadMoreScheduler.cancel())
 
 type HistoryRow = {
   model: HistoryGraphModel
@@ -145,7 +165,7 @@ function onCommitKeydown(event: KeyboardEvent, commit: TimelineCommit) {
       <p>{{ emptyHint || '当前分支还没有可显示的历史' }}</p>
     </div>
 
-    <div v-else class="history-list" :class="{ under: loading }">
+    <div v-else ref="listRef" class="history-list" :class="{ under: loading }" @scroll.passive="onHistoryScroll">
       <template v-for="row in rows" :key="row.model.commit.hash">
         <div
           class="history-row"
@@ -253,16 +273,10 @@ function onCommitKeydown(event: KeyboardEvent, commit: TimelineCommit) {
         </template>
       </template>
 
-      <button
-        v-if="hasMore"
-        class="history-load-more"
-        type="button"
-        :disabled="loadingMore"
-        @click="emit('load-more')"
-      >
+      <div v-if="hasMore" class="history-load-more" role="status" aria-live="polite">
         <span v-if="loadingMore" class="sc-spinner compact"></span>
-        {{ loadingMore ? '正在加载…' : '加载更多' }}
-      </button>
+        {{ loadingMore ? '正在加载…' : '继续向下滚动加载' }}
+      </div>
     </div>
   </div>
 </template>

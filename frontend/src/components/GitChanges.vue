@@ -10,6 +10,7 @@ const props = defineProps<{
   loading: boolean
   error: string
   noRepo: boolean
+  flat: boolean
   projectPath?: string
 }>()
 
@@ -129,6 +130,20 @@ function buildTree(files: GitFile[], group: 'staged' | 'change'): TreeEntry[] {
 const stagedTree = computed(() => buildTree(props.staged, 'staged'))
 const changesTree = computed(() => buildTree(props.changes, 'change'))
 
+function flatRows(files: GitFile[], group: 'staged' | 'change'): VisibleRow[] {
+  return files
+    .map(file => ({ ...file, staged: group === 'staged' }))
+    .sort((left, right) => left.path.localeCompare(right.path, 'zh-CN'))
+    .map(file => ({
+      kind: 'file' as const,
+      key: `${group}:f:${file.path}`,
+      depth: 0,
+      name: file.path.slice(file.path.lastIndexOf('/') + 1),
+      path: file.path,
+      file,
+    }))
+}
+
 function flattenTree(entries: TreeEntry[], depth = 0, rows: VisibleRow[] = []): VisibleRow[] {
   for (const entry of entries) {
     if (entry.kind === 'file') {
@@ -141,8 +156,8 @@ function flattenTree(entries: TreeEntry[], depth = 0, rows: VisibleRow[] = []): 
   return rows
 }
 
-const stagedRows = computed(() => flattenTree(stagedTree.value))
-const changesRows = computed(() => flattenTree(changesTree.value))
+const stagedRows = computed(() => props.flat ? flatRows(props.staged, 'staged') : flattenTree(stagedTree.value))
+const changesRows = computed(() => props.flat ? flatRows(props.changes, 'change') : flattenTree(changesTree.value))
 
 function fileKey(file: GitFile) {
   return `${file.staged ? 'staged' : 'change'}:${file.path}`
@@ -180,6 +195,11 @@ function statusText(file: GitFile) {
 
 function fileTitle(file: GitFile) {
   return file.origPath && file.origPath !== file.path ? `${file.origPath} → ${file.path}` : file.path
+}
+
+function fileDir(path: string) {
+  const slash = path.lastIndexOf('/')
+  return slash > 0 ? path.slice(0, slash) : ''
 }
 
 async function copyDiagnostics() {
@@ -245,7 +265,7 @@ async function copyDiagnostics() {
               v-for="row in stagedRows"
               :key="row.key"
               class="sc-tree-row"
-              :class="{ folder: row.kind === 'folder', selected: row.file && selectedKey === fileKey(row.file) }"
+              :class="{ folder: row.kind === 'folder', flat, selected: row.file && selectedKey === fileKey(row.file) }"
               :style="{ paddingLeft: `${7 + row.depth * 12}px` }"
               type="button"
               :title="row.file ? fileTitle(row.file) : row.path"
@@ -258,9 +278,13 @@ async function copyDiagnostics() {
                 <span class="sc-folder-count">{{ row.folder?.fileCount }}</span>
               </template>
               <template v-else-if="row.file">
-                <span class="sc-chevron small" aria-hidden="true"></span>
+                <span v-if="!flat" class="sc-chevron small" aria-hidden="true"></span>
                 <FileIcon :path="row.path" />
-                <span class="sc-name">{{ row.name }}</span>
+                <span v-if="flat" class="sc-file-copy">
+                  <span class="sc-file-name">{{ row.name }}</span>
+                  <span v-if="fileDir(row.path)" class="sc-file-dir">{{ fileDir(row.path) }}</span>
+                </span>
+                <span v-else class="sc-name">{{ row.name }}</span>
                 <span class="sc-glyph" :class="row.file.status" :title="statusText(row.file)">{{ glyph(row.file) }}</span>
               </template>
             </button>
@@ -279,7 +303,7 @@ async function copyDiagnostics() {
               v-for="row in changesRows"
               :key="row.key"
               class="sc-tree-row"
-              :class="{ folder: row.kind === 'folder', selected: row.file && selectedKey === fileKey(row.file) }"
+              :class="{ folder: row.kind === 'folder', flat, selected: row.file && selectedKey === fileKey(row.file) }"
               :style="{ paddingLeft: `${7 + row.depth * 12}px` }"
               type="button"
               :title="row.file ? fileTitle(row.file) : row.path"
@@ -292,9 +316,13 @@ async function copyDiagnostics() {
                 <span class="sc-folder-count">{{ row.folder?.fileCount }}</span>
               </template>
               <template v-else-if="row.file">
-                <span class="sc-chevron small" aria-hidden="true"></span>
+                <span v-if="!flat" class="sc-chevron small" aria-hidden="true"></span>
                 <FileIcon :path="row.path" />
-                <span class="sc-name">{{ row.name }}</span>
+                <span v-if="flat" class="sc-file-copy">
+                  <span class="sc-file-name">{{ row.name }}</span>
+                  <span v-if="fileDir(row.path)" class="sc-file-dir">{{ fileDir(row.path) }}</span>
+                </span>
+                <span v-else class="sc-name">{{ row.name }}</span>
                 <span class="sc-glyph" :class="row.file.status" :title="statusText(row.file)">{{ glyph(row.file) }}</span>
               </template>
             </button>

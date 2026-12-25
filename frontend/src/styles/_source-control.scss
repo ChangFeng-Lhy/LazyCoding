@@ -4,12 +4,16 @@
 
 .workspace,
 .workspace.hasDiff {
-  grid-template-columns: var(--git-pane-width, 280px) minmax(300px, 1fr) 220px;
+  grid-template-columns: var(--git-pane-width, 280px) minmax(300px, 1fr) var(--term-pane-width, 220px);
+}
+
+.git-pane,
+.term-pane {
+  position: relative;
+  min-width: 0;
 }
 
 .git-pane {
-  position: relative;
-  min-width: 0;
   background: #1a2125;
 }
 
@@ -55,18 +59,27 @@
   font-size: 14px;
 }
 
-.git-resizer {
+.git-resizer,
+.term-resizer {
   position: absolute;
   z-index: 20;
   top: 0;
-  right: -3px;
   bottom: 0;
   width: 6px;
   cursor: col-resize;
   touch-action: none;
 }
 
-.git-resizer:after {
+.git-resizer {
+  right: -3px;
+}
+
+.term-resizer {
+  left: 0;
+}
+
+.git-resizer:after,
+.term-resizer:after {
   position: absolute;
   top: 0;
   bottom: 0;
@@ -78,7 +91,9 @@
 }
 
 .git-resizer:hover:after,
-.git-resizer.dragging:after {
+.git-resizer.dragging:after,
+.term-resizer:hover:after,
+.term-resizer.dragging:after {
   background: #4b9bd8;
 }
 
@@ -705,6 +720,35 @@
   height: 16px;
 }
 
+.sc-file-copy {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  overflow: hidden;
+}
+
+.sc-file-name {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  color: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 12px system-ui, sans-serif;
+}
+
+.sc-file-dir {
+  min-width: 0;
+  flex: 1 1 0;
+  overflow: hidden;
+  color: #687679;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 9px var(--mono);
+}
+
 .sc-glyph {
   flex: none;
   width: 13px;
@@ -1112,21 +1156,9 @@
   align-items: center;
   justify-content: center;
   gap: 4px;
-  border: 0;
-  background: transparent;
-  color: #6cb6ff;
+  color: #6f7d7f;
   font-size: 10px;
-  cursor: pointer;
-}
-
-.history-load-more:hover:not(:disabled) {
-  background: #242d31;
-  color: #91caff;
-}
-
-.history-load-more:disabled {
-  cursor: default;
-  opacity: .7;
+  user-select: none;
 }
 
 .history-state {
@@ -1169,7 +1201,7 @@
 @media (max-width: design.$breakpoint-tablet) {
   .workspace,
   .workspace.hasDiff {
-    grid-template-columns: min(var(--git-pane-width, 240px), 240px) minmax(250px, 1fr) 185px;
+    grid-template-columns: min(var(--git-pane-width, 240px), 240px) minmax(250px, 1fr) min(var(--term-pane-width, 185px), 185px);
   }
   .history-author {
     display: none;
