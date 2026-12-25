@@ -741,6 +741,62 @@ button:focus-visible {
   cursor: pointer;
 }
 
+.setting-row {
+  flex: none;
+  padding: 12px 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.setting-copy {
+  min-width: 0;
+}
+
+.setting-copy label {
+  display: block;
+  color: #d4dcd9;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.setting-copy p {
+  margin: 4px 0 0;
+  color: #82908f;
+  font-size: 9px;
+  line-height: 1.5;
+}
+
+.setting-number {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: #899697;
+  font-size: 9px;
+  white-space: nowrap;
+}
+
+.setting-number input {
+  width: 58px;
+  height: 29px;
+  padding: 0 7px;
+  border: 1px solid #48545a;
+  border-radius: var(--radius-control);
+  background: #171e22;
+  color: #e2e9e5;
+  text-align: center;
+  font: 10px var(--mono);
+}
+
+.setting-number input:focus {
+  outline: 1px solid var(--amber);
+  outline-offset: -1px;
+  border-color: var(--amber);
+}
+
 .folder-path {
   height: 39px;
   flex: none;

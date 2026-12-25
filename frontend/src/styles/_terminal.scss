@@ -23,6 +23,31 @@
   order: 1;
 }
 
+.term-title {
+  position: relative;
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: clip;
+}
+
+.term-title-measure,
+.term-title-value {
+  display: block;
+  white-space: pre;
+}
+
+.term-title-measure {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: max-content;
+  visibility: hidden;
+  pointer-events: none;
+}
+
 .term-item {
   user-select: none;
 

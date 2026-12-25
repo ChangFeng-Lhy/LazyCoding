@@ -5,9 +5,14 @@ import { Terminal } from '@xterm/xterm'
 import GitChanges from './components/GitChanges.vue'
 import GitHistory from './components/GitHistory.vue'
 import DiffPanel, { type DiffPayload } from './components/DiffPanel.vue'
+import TermTitle from './components/TermTitle.vue'
 import { terminalClipboardAction } from './terminalClipboard'
 import { createBurstScheduler, type BurstScheduler } from './burstScheduler'
 import {
+  DEFAULT_TERMINAL_TITLE_DISPLAY_LENGTH,
+  MAX_TERMINAL_TITLE_DISPLAY_LENGTH,
+  MIN_TERMINAL_TITLE_DISPLAY_LENGTH,
+  normalizeTerminalTitleDisplayLength,
   restoreSavedTermTitle,
   sanitizeTerminalTitle,
   type PersistedTermTitle,
@@ -78,6 +83,7 @@ const DEFAULT_PATH_KEY = 'myserver.default-folder'
 const GIT_PANE_WIDTH_KEY = 'myserver.git-pane-width'
 const CHANGES_RATIO_KEY = 'myserver.changes-ratio'
 const HISTORY_SCOPE_KEY = 'myserver.history-scope'
+const TERMINAL_TITLE_DISPLAY_LENGTH_KEY = 'myserver.terminal-title-display-length'
 const REQUIRE_PAIRING = false
 const TERMINAL_FIT_DELAY_MS = 80
 const TERMINAL_TITLE_SAVE_DELAY_MS = 200
@@ -85,6 +91,13 @@ const saveScheduler = createBurstScheduler(TERMINAL_TITLE_SAVE_DELAY_MS)
 
 function clamp(value: number, minimum: number, maximum: number) {
   return Math.min(maximum, Math.max(minimum, value))
+}
+
+function readTerminalTitleDisplayLength() {
+  const saved = localStorage.getItem(TERMINAL_TITLE_DISPLAY_LENGTH_KEY)
+  return saved === null
+    ? DEFAULT_TERMINAL_TITLE_DISPLAY_LENGTH
+    : normalizeTerminalTitleDisplayLength(saved)
 }
 
 function readSavedProjects(): SavedProject[] {
@@ -166,6 +179,8 @@ const settingsPath = ref('')
 const settingsFolders = ref<Folder[]>([])
 const settingsParent = ref<string | null>(null)
 const settingsError = ref('')
+const termTitleDisplayLength = ref(readTerminalTitleDisplayLength())
+const termTitleDisplayLengthDraft = ref(String(termTitleDisplayLength.value))
 
 const mainView = ref<'terminal' | 'diff'>('terminal')
 const selection = ref<Selection | null>(null)
@@ -685,7 +700,32 @@ async function openPicker() {
 async function openSettings() {
   settings.value = true
   settingsPath.value = defaultFolder.value || ''
+  termTitleDisplayLengthDraft.value = String(termTitleDisplayLength.value)
   await browseSettings(defaultFolder.value)
+}
+
+function setTermTitleDisplayLength(value: number) {
+  const limit = normalizeTerminalTitleDisplayLength(value)
+  termTitleDisplayLength.value = limit
+  localStorage.setItem(TERMINAL_TITLE_DISPLAY_LENGTH_KEY, String(limit))
+}
+
+function onTermTitleDisplayLengthInput(event: Event) {
+  const raw = (event.target as HTMLInputElement).value
+  termTitleDisplayLengthDraft.value = raw
+  if (!raw.trim()) return
+  const parsed = Number(raw)
+  if (Number.isFinite(parsed)) setTermTitleDisplayLength(parsed)
+}
+
+function commitTermTitleDisplayLength() {
+  const raw = termTitleDisplayLengthDraft.value.trim()
+  const parsed = Number(raw)
+  const limit = raw && Number.isFinite(parsed)
+    ? normalizeTerminalTitleDisplayLength(parsed)
+    : termTitleDisplayLength.value
+  termTitleDisplayLengthDraft.value = String(limit)
+  setTermTitleDisplayLength(limit)
 }
 
 function saveDefaultFolder(path: string) {
@@ -697,6 +737,10 @@ function saveDefaultFolder(path: string) {
 
 function pickDefaultHere() {
   if (settingsPath.value) saveDefaultFolder(settingsPath.value)
+}
+
+function terminalStatusText(status: Term['status']) {
+  return status === 'connected' ? '运行中' : status === 'connecting' ? '正在连接' : '已结束'
 }
 
 function termKey() {
@@ -822,8 +866,7 @@ function connect(term: Term) {
         await nextTick()
         mountTerminal(term)
       } else if (message.type === 'ended' || message.type === 'exited') {
-        term.status = 'ended'
-        dispose(term, false)
+        removeTerm(term, false)
       } else if (message.type === 'error') {
         if (term.id !== undefined) {
           term.id = undefined
@@ -951,12 +994,14 @@ function dispose(term: Term, end: boolean) {
   term.socket = undefined
 }
 
-function endTerm(term: Term) {
+function removeTerm(term: Term, end: boolean) {
   const path = term.path
+  const list = terms.value[path] ?? []
+  if (!list.some(item => item.key === term.key)) return
   const splitKey = splitTermKeys.value[path]
-  dispose(term, true)
+  dispose(term, end)
   term.status = 'ended'
-  const remaining = (terms.value[path] ?? []).filter(item => item !== term)
+  const remaining = list.filter(item => item.key !== term.key)
   terms.value[path] = remaining
   if (splitKey === term.key) clearSplitTerm(path)
   if (path === activePath.value && activeTerm.value === term.key) {
@@ -968,6 +1013,10 @@ function endTerm(term: Term) {
     }
   }
   save()
+}
+
+function endTerm(term: Term) {
+  removeTerm(term, true)
 }
 
 function openTermMenu(event: MouseEvent, term: Term) {
@@ -1320,11 +1369,11 @@ refreshTimer = window.setInterval(() => {
         <div class="terminal-pane" v-show="mainView==='terminal'"><div class="terminal-toolbar"><div class="crumb"><span>{{activeProject.name}}</span><span class="slash">/</span><span class="path-text">{{activeProject.path}}</span></div><div class="terminal-actions"><span class="connection" :class="{online:connected}"><i></i>{{connected?'已连接':'未连接'}}</span><button v-if="selectedTerm" class="end-action" @click="endTerm(selectedTerm!)">结束终端</button></div></div><div class="terminal-hosts" :class="{ split: !!activeSplitTermKey }"><div v-for="t in Object.values(terms).flat()" :key="t.key" :ref="el=>t.host=el as HTMLDivElement" class="terminal-host" :class="{ visible: isTermVisible(t), 'primary-pane': activeTerm===t.key }" :style="{ order: activeTerm===t.key ? 0 : 1 }" @focusin="onTerminalFocus(t)" @contextmenu.prevent.stop="openTermMenu($event,t)"></div><div v-if="!currentTerms.length" class="terminal-empty"><span class="prompt">›_</span><h2>从终端开始</h2><p>在 <code>{{activeProject.path}}</code> 中运行 Codex、Git 或其他本机命令。</p><button @click="newTerm">＋ 新建终端</button></div></div><div class="terminal-status"><span><i></i>{{selectedTerm?.status==='connected'?'PTY 已就绪':selectedTerm?.status==='connecting'?'正在连接…':'等待终端'}}</span><span>{{selectedTerm?.label??'无活动终端'}}</span></div></div>
         <DiffPanel v-show="mainView==='diff'" :diff="diffData" :loading="diffLoading" :error="diffError" :title="selection?.commitHash ? selection.file.path : selection?.file.path" :subtitle="selection?.commitHash ? `${selection.commitTitle} · ${selection.commitSubtitle}` : selection?.file.origPath ? `${selection.file.origPath} → ${selection.file.path}` : undefined" @back="closeDiff" @retry="retryDiff" />
       </section>
-      <aside class="term-pane"><div class="pane-heading"><span>终端</span><button class="add-term" title="新建终端" @click="newTerm">＋</button></div><div class="term-list"><div v-for="(t,index) in currentTerms" :key="t.key" class="term-item" :class="{selected:activeTerm===t.key, 'split-pane':activeSplitTermKey===t.key}" role="button" tabindex="0" @click="selectTerm(t)" @keydown.enter.prevent="selectTerm(t)" @keydown.space.prevent="selectTerm(t)" @contextmenu.prevent.stop="openTermMenu($event,t)"><span class="terminal-icon">›_</span><span class="term-copy"><input v-if="renamingTerm?.path===t.path && renamingTerm?.key===t.key" :ref="setRenameInput" v-model="renameValue" class="term-rename-input" aria-label="终端名称" @click.stop @contextmenu.stop @keydown.enter.stop.prevent="commitRename" @keydown.esc.stop.prevent="cancelRename" @blur="commitRename" /><template v-else><strong :title="t.label">{{t.label}}</strong><small>{{t.status==='connected'?'运行中':t.status==='connecting'?'正在连接':'已结束'}}</small></template></span><i :class="t.status"></i><span class="term-number">{{String(index+1).padStart(2,'0')}}</span></div></div><button class="new-term-row" @click="newTerm"><span>＋</span> 新建终端</button><div class="term-note"><span class="note-dot"></span>每个终端独立运行<br><span class="note-indent">切换项目不会结束进程</span></div></aside>
+      <aside class="term-pane"><div class="pane-heading"><span>终端</span><button class="add-term" title="新建终端" @click="newTerm">＋</button></div><div class="term-list"><div v-for="(t,index) in currentTerms" :key="t.key" class="term-item" :class="{selected:activeTerm===t.key, 'split-pane':activeSplitTermKey===t.key}" role="button" tabindex="0" :aria-label="`${t.label}，${terminalStatusText(t.status)}，第 ${index+1} 个终端`" @click="selectTerm(t)" @keydown.enter.prevent="selectTerm(t)" @keydown.space.prevent="selectTerm(t)" @contextmenu.prevent.stop="openTermMenu($event,t)"><span class="terminal-icon">›_</span><span class="term-copy"><input v-if="renamingTerm?.path===t.path && renamingTerm?.key===t.key" :ref="setRenameInput" v-model="renameValue" class="term-rename-input" aria-label="终端名称" @click.stop @contextmenu.stop @keydown.enter.stop.prevent="commitRename" @keydown.esc.stop.prevent="cancelRename" @blur="commitRename" /><template v-else><TermTitle :label="t.label" :max-graphemes="termTitleDisplayLength" /><small>{{terminalStatusText(t.status)}}</small></template></span><i :class="t.status"></i><span class="term-number">{{String(index+1).padStart(2,'0')}}</span></div></div><button class="new-term-row" @click="newTerm"><span>＋</span> 新建终端</button><div class="term-note"><span class="note-dot"></span>每个终端独立运行<br><span class="note-indent">切换项目不会结束进程</span></div></aside>
     </section>
     <section v-else class="no-project"><div class="welcome-mark">⌘</div><h1>先打开一个文件夹</h1><p>选择本机项目目录。终端将在该目录中启动，Git 变更也会显示在工作区。</p><button class="primary" @click="openPicker">打开文件夹</button><div class="home-hint">可浏览 <code>$HOME</code> 及其子目录</div><template v-if="REQUIRE_PAIRING"><label class="home-code-label" for="home-code">服务配对码</label><input id="home-code" v-model="code" class="home-code" type="password" placeholder="粘贴服务启动时显示的配对码"></template></section>
     <div v-if="picker" class="modal-backdrop" @click.self="picker=false"><section class="folder-modal"><header><div><h2>打开文件夹</h2><p>选择一个本机项目目录</p></div><button class="modal-close" @click="picker=false">×</button></header><div v-if="REQUIRE_PAIRING&&!code" class="pairing-row"><label for="pairing-code">服务配对码</label><input id="pairing-code" v-model="code" type="password" placeholder="粘贴 Rust 服务启动时显示的配对码" @change="browse()"></div><div class="folder-path"><span>⌂</span><code>{{folderPath||'$HOME'}}</code><button v-if="folderParent" @click="browse(folderParent)">↑ 上级</button></div><div class="folder-list"><button v-for="f in folders" :key="f.path" class="folder-entry" :class="{selected:folderPath===f.path}" @dblclick="browse(f.path)" @click="folderPath=f.path"><span>▰</span>{{f.name}}<b>›</b></button><div v-if="!folders.length" class="folder-empty">此目录没有可浏览的子文件夹</div></div><p v-if="folderError" class="folder-error">{{folderError}}</p><footer><span>仅限 $HOME 内的目录</span><button class="primary" :disabled="!folderPath" @click="addProject">打开此文件夹</button></footer></section></div>
-    <div v-if="settings" class="modal-backdrop" @click.self="settings=false"><section class="folder-modal"><header><div><h2>设置</h2><p>默认打开的文件夹</p></div><button class="modal-close" @click="settings=false">×</button></header><div class="folder-path"><span>⌂</span><code>{{settingsPath||'$HOME'}}</code><button v-if="settingsParent" @click="browseSettings(settingsParent)">↑ 上级</button></div><div class="folder-list"><button v-for="f in settingsFolders" :key="f.path" class="folder-entry" :class="{selected:settingsPath===f.path}" @dblclick="browseSettings(f.path)" @click="settingsPath=f.path"><span>▰</span>{{f.name}}<b>›</b></button><div v-if="!settingsFolders.length" class="folder-empty">此目录没有可浏览的子文件夹</div></div><p v-if="settingsError" class="folder-error">{{settingsError}}</p><footer><button class="link-button" @click="saveDefaultFolder('')">恢复为 $HOME</button><span class="settings-hint">{{defaultFolder?'当前默认：'+defaultFolder:'未设置，使用 $HOME'}}</span><button class="primary" :disabled="!settingsPath" @click="pickDefaultHere">设为默认文件夹</button></footer></section></div>
+    <div v-if="settings" class="modal-backdrop" @click.self="settings=false"><section class="folder-modal"><header><div><h2>设置</h2><p>终端显示与默认文件夹</p></div><button class="modal-close" @click="settings=false">×</button></header><div class="setting-row"><div class="setting-copy"><label for="terminal-title-display-length">终端标题最多显示</label><p id="terminal-title-display-hint">终端列表左侧名称的最大字符数，超出部分隐藏</p></div><div class="setting-number"><input id="terminal-title-display-length" :value="termTitleDisplayLengthDraft" type="number" :min="MIN_TERMINAL_TITLE_DISPLAY_LENGTH" :max="MAX_TERMINAL_TITLE_DISPLAY_LENGTH" step="1" inputmode="numeric" aria-describedby="terminal-title-display-hint" @input="onTermTitleDisplayLengthInput" @blur="commitTermTitleDisplayLength" @keydown.enter.stop.prevent="commitTermTitleDisplayLength" /><span>个字符</span></div></div><div class="folder-path"><span>⌂</span><code>{{settingsPath||'$HOME'}}</code><button v-if="settingsParent" @click="browseSettings(settingsParent)">↑ 上级</button></div><div class="folder-list"><button v-for="f in settingsFolders" :key="f.path" class="folder-entry" :class="{selected:settingsPath===f.path}" @dblclick="browseSettings(f.path)" @click="settingsPath=f.path"><span>▰</span>{{f.name}}<b>›</b></button><div v-if="!settingsFolders.length" class="folder-empty">此目录没有可浏览的子文件夹</div></div><p v-if="settingsError" class="folder-error">{{settingsError}}</p><footer><button class="link-button" @click="saveDefaultFolder('')">恢复为 $HOME</button><span class="settings-hint">{{defaultFolder?'当前默认：'+defaultFolder:'未设置，使用 $HOME'}}</span><button class="primary" :disabled="!settingsPath" @click="pickDefaultHere">设为默认文件夹</button></footer></section></div>
     <footer class="app-foot"><span><i></i>本地 PTY · WebSocket</span><span>命令在你的机器上运行</span></footer>
   </main>
   <Teleport to="body">
