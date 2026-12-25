@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "vue-tsc -b && vite build",
     "preview": "vite preview",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "test:graph": "node --experimental-strip-types --test tests/gitGraph.test.mjs"
   },
   "dependencies": {

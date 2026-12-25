@@ -102,6 +102,17 @@
     text-align: center;
   }
 
+  .menu-shortcut {
+    margin-left: auto;
+    color: #748187;
+    font: 9px var(--mono);
+    white-space: nowrap;
+  }
+
+  button:disabled .menu-shortcut {
+    color: #5f6c70;
+  }
+
   .menu-separator {
     height: 1px;
     margin: 4px 3px;

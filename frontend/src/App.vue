@@ -5,6 +5,13 @@ import { Terminal } from '@xterm/xterm'
 import GitChanges from './components/GitChanges.vue'
 import GitHistory from './components/GitHistory.vue'
 import DiffPanel, { type DiffPayload } from './components/DiffPanel.vue'
+import { terminalClipboardAction } from './terminalClipboard'
+import { createBurstScheduler, type BurstScheduler } from './burstScheduler'
+import {
+  restoreSavedTermTitle,
+  sanitizeTerminalTitle,
+  type PersistedTermTitle,
+} from './terminalTitle'
 import type {
   CommitDetail,
   CommitDetailState,
@@ -15,7 +22,7 @@ import type {
 } from './gitTypes'
 
 type Folder = { name: string; path: string }
-type SavedProject = { path: string; name: string; terms?: Array<{ key: string; label: string; id?: number }> }
+type SavedProject = { path: string; name: string; terms?: PersistedTermTitle[] }
 type Project = {
   path: string
   name: string
@@ -39,6 +46,9 @@ type Project = {
 type Term = {
   key: string
   label: string
+  fallbackLabel: string
+  autoLabel: string
+  pinned: boolean
   path: string
   id?: number
   terminal?: Terminal
@@ -47,6 +57,8 @@ type Term = {
   status: 'idle' | 'connecting' | 'connected' | 'ended'
   host?: HTMLDivElement
   observer?: ResizeObserver
+  fitScheduler?: BurstScheduler
+  pendingOutput?: Uint8Array[]
 }
 type Selection = {
   key: string
@@ -67,6 +79,9 @@ const GIT_PANE_WIDTH_KEY = 'myserver.git-pane-width'
 const CHANGES_RATIO_KEY = 'myserver.changes-ratio'
 const HISTORY_SCOPE_KEY = 'myserver.history-scope'
 const REQUIRE_PAIRING = false
+const TERMINAL_FIT_DELAY_MS = 80
+const TERMINAL_TITLE_SAVE_DELAY_MS = 200
+const saveScheduler = createBurstScheduler(TERMINAL_TITLE_SAVE_DELAY_MS)
 
 function clamp(value: number, minimum: number, maximum: number) {
   return Math.min(maximum, Math.max(minimum, value))
@@ -120,7 +135,19 @@ const activePath = ref(
 )
 const terms = ref<Record<string, Term[]>>(Object.fromEntries(savedProjects.map(project => [
   project.path,
-  (project.terms ?? []).map(term => ({ ...term, path: project.path, status: 'idle' as const })),
+  (project.terms ?? []).map((term, index) => {
+    const restored = restoreSavedTermTitle(term, index)
+    return {
+      key: term.key,
+      label: restored.label,
+      fallbackLabel: restored.fallbackLabel,
+      autoLabel: restored.autoLabel,
+      pinned: restored.pinned,
+      path: project.path,
+      id: term.id,
+      status: 'idle' as const,
+    }
+  }),
 ])))
 const activeTerm = ref('')
 const lastTerms = ref<Record<string, string>>({})
@@ -206,14 +233,30 @@ async function apiErrorText(response: Response) {
   return message.includes('HTTP ') ? message : `${message}（HTTP ${response.status}）`
 }
 
-function save() {
+function persist() {
   localStorage.setItem(PROJECTS_KEY, JSON.stringify(projects.value.map(project => ({
     path: project.path,
     name: project.name,
-    terms: (terms.value[project.path] ?? []).map(term => ({ key: term.key, label: term.label, id: term.id })),
+    terms: (terms.value[project.path] ?? []).map(term => ({
+      key: term.key,
+      label: term.label,
+      id: term.id,
+      fallbackLabel: term.fallbackLabel,
+      autoLabel: term.autoLabel,
+      pinned: term.pinned,
+    })),
   }))))
   if (activePath.value) localStorage.setItem(ACTIVE_PATH_KEY, activePath.value)
   else localStorage.removeItem(ACTIVE_PATH_KEY)
+}
+
+function save() {
+  saveScheduler.cancel()
+  persist()
+}
+
+function saveSoon() {
+  saveScheduler.schedule(persist)
 }
 
 async function refreshGit(project: Project, showLoading = false) {
@@ -663,9 +706,13 @@ function termKey() {
 function createTerm(path = activePath.value) {
   if (!path) return
   const list = terms.value[path] ??= []
+  const fallbackLabel = `终端 ${list.length + 1}`
   const term: Term = {
     key: termKey(),
-    label: `终端 ${list.length + 1}`,
+    label: fallbackLabel,
+    fallbackLabel,
+    autoLabel: '',
+    pinned: false,
     path,
     status: 'idle',
   }
@@ -746,6 +793,14 @@ function isTermVisible(term: Term) {
     && (activeTerm.value === term.key || activeSplitTermKey.value === term.key)
 }
 
+function applyTerminalTitle(term: Term, rawTitle: string) {
+  const autoLabel = sanitizeTerminalTitle(rawTitle)
+  if (!autoLabel || autoLabel === term.autoLabel) return
+  term.autoLabel = autoLabel
+  if (!term.pinned) term.label = autoLabel
+  saveSoon()
+}
+
 function connect(term: Term) {
   if (term.status === 'connecting' || term.status === 'connected') return
   if (!(terms.value[term.path] ?? []).some(item => item.key === term.key)) return
@@ -783,8 +838,10 @@ function connect(term: Term) {
         term.status = 'ended'
         alert('配对码不正确，请检查服务启动时显示的配对码。')
       }
-    } else if (term.terminal) {
-      term.terminal.write(new Uint8Array(event.data))
+    } else {
+      const chunk = new Uint8Array(event.data)
+      if (term.terminal) term.terminal.write(chunk)
+      else (term.pendingOutput ??= []).push(chunk)
     }
   }
   socket.onclose = () => {
@@ -810,15 +867,59 @@ function mountTerminal(term: Term) {
   const fit = new FitAddon()
   terminal.loadAddon(fit)
   terminal.open(term.host)
+  terminal.attachCustomKeyEventHandler(event => {
+    const action = terminalClipboardAction(event, terminal.hasSelection())
+    if (!action) return true
+    event.preventDefault()
+    event.stopPropagation()
+    if (action === 'copy') void copyTerminalSelection(term)
+    else void pasteTerminalClipboard(term)
+    return false
+  })
   terminal.onData(data => send(term, { type: 'input', data }))
   terminal.onResize(({ cols, rows }) => send(term, { type: 'resize', cols, rows }))
+  terminal.onTitleChange(title => applyTerminalTitle(term, title))
   term.terminal = terminal
   term.fit = fit
-  term.observer = new ResizeObserver(() => fitTerminal(term))
+  const pendingOutput = term.pendingOutput
+  term.pendingOutput = undefined
+  if (pendingOutput) for (const chunk of pendingOutput) terminal.write(chunk)
+  term.fitScheduler = createBurstScheduler(TERMINAL_FIT_DELAY_MS)
+  term.observer = new ResizeObserver(() => {
+    term.fitScheduler?.schedule(() => fitTerminal(term))
+  })
   term.observer.observe(term.host)
   fitTerminal(term)
   send(term, { type: 'resize', cols: terminal.cols, rows: terminal.rows })
   if (activeTerm.value === term.key) terminal.focus()
+}
+
+async function copyTerminalSelection(term: Term) {
+  const terminal = term.terminal
+  if (!terminal?.hasSelection() || !navigator.clipboard?.writeText) return false
+  const text = terminal.getSelection()
+  if (!text) return false
+  try {
+    await navigator.clipboard.writeText(text)
+    if (term.terminal === terminal) terminal.clearSelection()
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function pasteTerminalClipboard(term: Term) {
+  const terminal = term.terminal
+  if (!terminal || !navigator.clipboard?.readText) return false
+  try {
+    const text = await navigator.clipboard.readText()
+    if (term.terminal !== terminal) return false
+    terminal.paste(text)
+    terminal.focus()
+    return true
+  } catch {
+    return false
+  }
 }
 
 function send(term: Term, data: object) {
@@ -826,17 +927,26 @@ function send(term: Term, data: object) {
 }
 
 function fitTerminal(term: Term | undefined) {
-  // 隐藏面板中的 xterm 尺寸为 0，直接 fit 会把 PTY 压成 2×1。
-  if (!term?.terminal || !term.host || !term.host.clientWidth || !term.host.clientHeight) return
+  // 只调整当前可见终端；拖动分隔条时延迟到松手后一次完成，避免连续触发 SIGWINCH。
+  if (!term?.terminal || !isTermVisible(term) || draggingResizer.value === 'git') return
+  if (!term.host?.clientWidth || !term.host.clientHeight) return
   term.fit?.fit()
+}
+
+function fitVisibleTerminals() {
+  fitTerminal(selectedTerm.value)
+  fitTerminal(selectedSplitTerm.value)
 }
 
 function dispose(term: Term, end: boolean) {
   if (end) send(term, { type: 'end' })
   term.observer?.disconnect()
+  term.fitScheduler?.cancel()
+  term.fitScheduler = undefined
   term.terminal?.dispose()
   term.terminal = undefined
   term.fit = undefined
+  term.pendingOutput = undefined
   term.socket?.close()
   term.socket = undefined
 }
@@ -857,13 +967,14 @@ function endTerm(term: Term) {
       activeTerm.value = remaining[0]?.key ?? ''
     }
   }
+  save()
 }
 
 function openTermMenu(event: MouseEvent, term: Term) {
   event.preventDefault()
   event.stopPropagation()
   const menuWidth = 190
-  const menuHeight = 168
+  const menuHeight = term.pinned ? 254 : 222
   termMenu.value = {
     x: Math.max(8, Math.min(event.clientX, window.innerWidth - menuWidth - 8)),
     y: Math.max(8, Math.min(event.clientY, window.innerHeight - menuHeight - 8)),
@@ -874,6 +985,21 @@ function openTermMenu(event: MouseEvent, term: Term) {
 
 function closeTermMenu() {
   termMenu.value = null
+}
+
+async function copyMenuTerm() {
+  const term = contextTerm.value
+  closeTermMenu()
+  if (!term) return
+  await copyTerminalSelection(term)
+  term.terminal?.focus()
+}
+
+async function pasteMenuTerm() {
+  const term = contextTerm.value
+  closeTermMenu()
+  if (!term) return
+  await pasteTerminalClipboard(term)
 }
 
 function terminateMenuTerm() {
@@ -900,6 +1026,15 @@ async function renameMenuTerm() {
   if (term) await startRename(term)
 }
 
+function restoreAutomaticTitleMenuTerm() {
+  const term = contextTerm.value
+  closeTermMenu()
+  if (!term?.pinned) return
+  term.pinned = false
+  term.label = term.autoLabel || term.fallbackLabel
+  save()
+}
+
 async function startRename(term: Term) {
   renamingTerm.value = { path: term.path, key: term.key }
   renameValue.value = term.label
@@ -912,9 +1047,10 @@ function commitRename() {
   const target = renamingTerm.value
   if (!target) return
   const term = (terms.value[target.path] ?? []).find(item => item.key === target.key)
-  const label = renameValue.value.trim()
+  const label = sanitizeTerminalTitle(renameValue.value)
   if (term && label) {
     term.label = label
+    term.pinned = true
     save()
   }
   renamingTerm.value = null
@@ -934,16 +1070,28 @@ function startGitResize(event: PointerEvent) {
   draggingResizer.value = 'git'
   const startX = event.clientX
   const startWidth = gitPaneWidth.value
+  const maximum = Math.max(240, Math.min(460, window.innerWidth * 0.46))
+  let frame: number | undefined
+  let clientX = startX
+  const commit = () => {
+    frame = undefined
+    gitPaneWidth.value = Math.round(clamp(startWidth + clientX - startX, 220, maximum))
+  }
   const move = (moveEvent: PointerEvent) => {
-    const maximum = Math.max(240, Math.min(460, window.innerWidth * 0.46))
-    gitPaneWidth.value = Math.round(clamp(startWidth + moveEvent.clientX - startX, 220, maximum))
+    clientX = moveEvent.clientX
+    if (frame === undefined) frame = window.requestAnimationFrame(commit)
   }
   const finish = () => {
+    if (frame !== undefined) {
+      window.cancelAnimationFrame(frame)
+      commit()
+    }
     draggingResizer.value = ''
     localStorage.setItem(GIT_PANE_WIDTH_KEY, String(gitPaneWidth.value))
     window.removeEventListener('pointermove', move)
     window.removeEventListener('pointerup', finish)
     window.removeEventListener('pointercancel', finish)
+    void nextTick().then(fitVisibleTerminals)
   }
   window.addEventListener('pointermove', move)
   window.addEventListener('pointerup', finish)
@@ -983,7 +1131,15 @@ function resetStackRatio() {
 }
 
 function refreshWhenVisible() {
-  if (!document.hidden) refreshActive(false)
+  if (document.hidden) {
+    save()
+    return
+  }
+  refreshActive(false)
+}
+
+function saveBeforeLeave() {
+  save()
 }
 
 // 切换终端时保持后台 WebSocket 连接。Codex 等全屏 TUI 依赖持续输出增量，
@@ -1058,6 +1214,7 @@ function cleanup() {
   clearInterval(refreshTimer)
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('focus', refreshWhenVisible)
+  window.removeEventListener('pagehide', saveBeforeLeave)
   document.removeEventListener('visibilitychange', refreshWhenVisible)
   for (const record of gitRequests.values()) record.controller.abort()
   for (const record of timelineRequests.values()) record.controller.abort()
@@ -1078,6 +1235,7 @@ if (activePath.value) {
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('focus', refreshWhenVisible)
+  window.addEventListener('pagehide', saveBeforeLeave)
   document.addEventListener('visibilitychange', refreshWhenVisible)
   if (selectedTerm.value) connect(selectedTerm.value)
 })
@@ -1173,11 +1331,15 @@ refreshTimer = window.setInterval(() => {
     <template v-if="termMenu">
       <div class="terminal-context-backdrop" @pointerdown="closeTermMenu" @contextmenu.prevent="closeTermMenu"></div>
       <div class="terminal-context-menu" :style="{ left: `${termMenu.x}px`, top: `${termMenu.y}px` }" role="menu" @contextmenu.prevent>
+        <button type="button" role="menuitem" :disabled="!contextTerm?.terminal?.hasSelection()" @click="copyMenuTerm"><span class="menu-icon">⧉</span>复制<span class="menu-shortcut">Ctrl/Cmd+C</span></button>
+        <button type="button" role="menuitem" @click="pasteMenuTerm"><span class="menu-icon">⇩</span>粘贴<span class="menu-shortcut">Shift+Insert</span></button>
+        <div class="menu-separator"></div>
         <button type="button" role="menuitem" @click="terminateMenuTerm"><span class="menu-icon">×</span>终止终端</button>
         <button type="button" role="menuitem" :disabled="!!splitTermKeys[termMenu.path]" @click="splitMenuTerm"><span class="menu-icon">◫</span>拆分终端</button>
         <button type="button" role="menuitem" :disabled="!splitTermKeys[termMenu.path]" @click="unsplitMenuTerm"><span class="menu-icon">▣</span>取消拆分终端</button>
         <div class="menu-separator"></div>
         <button type="button" role="menuitem" @click="renameMenuTerm"><span class="menu-icon">✎</span>重命名</button>
+        <button v-if="contextTerm?.pinned" type="button" role="menuitem" @click="restoreAutomaticTitleMenuTerm"><span class="menu-icon">↺</span>恢复自动标题</button>
       </div>
     </template>
   </Teleport>
