@@ -270,7 +270,8 @@ button:focus-visible,
   }
 }
 
-@supports (corner-shape: superellipse(4)) {
+/* superellipse(2) is the continuous squircle; higher exponents flatten the corners until cards read as square. */
+@supports (corner-shape: superellipse(2)) {
   :is(
     .app-shell,
     .topbar,
@@ -316,12 +317,12 @@ button:focus-visible,
     .end-action,
     .open-button
   ) {
-    corner-shape: superellipse(4);
+    corner-shape: superellipse(2);
   }
 }
 
 @supports (clip-path: shape(from 1px 0, hline to 100%, vline to 100%, close)) {
-  @supports not (corner-shape: superellipse(4)) {
+  @supports not (corner-shape: superellipse(2)) {
     :is(.app-shell) {
       --continuous-corner-radius: var(--radius-page);
     }
