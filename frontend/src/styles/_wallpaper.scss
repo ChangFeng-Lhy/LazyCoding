@@ -1,0 +1,285 @@
+@use 'tokens' as design;
+
+/* ===== Wallpaper layer and frosted glass surfaces ===== */
+
+.app-wallpaper {
+  position: fixed;
+  z-index: 0;
+  inset: 0;
+  overflow: hidden;
+  background: #0b0f12;
+  pointer-events: none;
+}
+
+.app-wallpaper::after {
+  position: absolute;
+  inset: 0;
+  background: rgb(5 9 12 / 18%);
+  content: "";
+}
+
+.app-wallpaper img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+  object-position: center;
+  user-select: none;
+  pointer-events: none;
+}
+
+.app-shell {
+  position: relative;
+  z-index: 1;
+}
+
+.app-shell.wallpaper-mode {
+  background: transparent;
+}
+
+/* Every primary surface shares the same translucent glass material. */
+.app-shell.wallpaper-mode :is(
+  .topbar,
+  .git-pane,
+  .main-pane,
+  .term-pane,
+  .app-foot,
+  .no-project
+) {
+  border-color: rgb(143 167 163 / 20%);
+  background: rgb(12 17 21 / var(--glass-fallback-alpha, 0.86));
+}
+
+.app-shell.wallpaper-mode :is(
+  .main-tabs,
+  .terminal-toolbar,
+  .terminal-status,
+  .sc-zone-head,
+  .sc-splitter
+) {
+  background: rgb(10 15 19 / var(--glass-chrome-alpha, 0.28));
+}
+
+.app-shell.wallpaper-mode .sc-splitter:after {
+  background: rgb(221 235 232 / 16%);
+}
+
+.app-shell.wallpaper-mode .sc-stack,
+.app-shell.wallpaper-mode .terminal-pane,
+.app-shell.wallpaper-mode .terminal-hosts,
+.app-shell.wallpaper-mode .terminal-hosts.split .terminal-host.visible {
+  background: transparent;
+}
+
+.app-shell.wallpaper-mode .terminal-hosts.split {
+  background: rgb(221 235 232 / 10%);
+}
+
+.app-shell.wallpaper-mode .terminal-empty {
+  text-shadow: 0 1px 12px rgb(0 0 0 / 42%);
+}
+
+/* Keep selections and hovers translucent so they feel layered in the glass. */
+.app-shell.wallpaper-mode :is(
+  .project-tab.active,
+  .main-tab.active,
+  .term-item.selected,
+  .sc-tree-row.selected,
+  .history-child-row.file.selected,
+  .history-row.expanded
+) {
+  background: rgb(255 255 255 / 10%);
+}
+
+.app-shell.wallpaper-mode :is(
+  .sc-tree-row:hover,
+  .sc-group-head:hover,
+  .sc-step:hover:not(:disabled),
+  .sc-zone-head .zone-action:hover,
+  .history-row:hover,
+  .history-child-row.file:hover,
+  .history-load-more:hover:not(:disabled),
+  .term-item:hover
+) {
+  background: rgb(255 255 255 / 5%);
+}
+
+.app-shell.wallpaper-mode .settings-button {
+  background: rgb(8 12 15 / 45%);
+}
+
+.app-shell.wallpaper-mode .history-scope-select {
+  background: rgb(8 12 15 / 55%);
+}
+
+.app-shell.wallpaper-mode .term-rename-input {
+  background: rgb(8 12 15 / 65%);
+}
+
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .app-shell.wallpaper-mode :is(
+    .topbar,
+    .git-pane,
+    .main-pane,
+    .term-pane,
+    .app-foot,
+    .no-project
+  ) {
+    background: rgb(12 17 21 / var(--glass-alpha, 0.66));
+    -webkit-backdrop-filter: blur(var(--glass-blur, 18px)) saturate(1.16);
+    backdrop-filter: blur(var(--glass-blur, 18px)) saturate(1.16);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .app-shell.wallpaper-mode :is(
+    .topbar,
+    .git-pane,
+    .main-pane,
+    .term-pane,
+    .app-foot,
+    .no-project
+  ) {
+    background: rgb(12 17 21 / 92%);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+/* Settings: wallpaper picker, glass controls, and preview */
+
+.setting-copy .setting-label {
+  display: block;
+  color: #d4dcd9;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.wallpaper-row {
+  align-items: flex-start;
+}
+
+.wallpaper-row .setting-copy p {
+  margin-bottom: 0;
+}
+
+.wallpaper-actions {
+  margin-top: 9px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.wallpaper-pick {
+  padding: 5px 10px;
+  border: 1px solid #48545a;
+  border-radius: var(--radius-control);
+  background: #293237;
+  color: #d4dcd9;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.wallpaper-pick:hover:not(:disabled) {
+  border-color: #695a3c;
+  color: var(--amber);
+}
+
+.wallpaper-pick:disabled {
+  opacity: .5;
+  cursor: wait;
+}
+
+.wallpaper-remove {
+  padding: 5px 2px;
+  border: 0;
+  background: transparent;
+  color: #d08a80;
+  font-size: 9px;
+  cursor: pointer;
+}
+
+.wallpaper-remove:hover:not(:disabled) {
+  color: var(--red);
+}
+
+.wallpaper-remove:disabled {
+  opacity: .5;
+  cursor: wait;
+}
+
+.wallpaper-preview {
+  width: 132px;
+  height: 78px;
+  flex: none;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  border: 1px solid #3c484e;
+  border-radius: var(--radius-component);
+  background: #151c20;
+  color: #6f7c80;
+  font-size: 9px;
+}
+
+.wallpaper-preview.has-image {
+  border-color: #59666c;
+}
+
+.wallpaper-preview img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
+
+.wallpaper-error {
+  margin: 8px 0 0 !important;
+  color: var(--red) !important;
+}
+
+.glass-row {
+  align-items: center;
+}
+
+.glass-slider {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #899697;
+  font: 10px var(--mono);
+}
+
+.glass-slider input[type="range"] {
+  width: 148px;
+  margin: 0;
+  accent-color: var(--amber);
+  cursor: pointer;
+}
+
+.glass-slider output {
+  min-width: 43px;
+  color: #dfe6e2;
+  text-align: right;
+  font: 10px var(--mono);
+}
+
+@media (max-width: design.$breakpoint-mobile) {
+  .wallpaper-preview {
+    width: 96px;
+    height: 64px;
+  }
+  .glass-row {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .glass-slider {
+    width: 100%;
+  }
+  .glass-slider input[type="range"] {
+    width: auto;
+    flex: 1;
+  }
+}

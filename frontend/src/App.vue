@@ -6,6 +6,24 @@ import GitChanges from './components/GitChanges.vue'
 import GitHistory from './components/GitHistory.vue'
 import DiffPanel, { type DiffPayload } from './components/DiffPanel.vue'
 import TermTitle from './components/TermTitle.vue'
+import { BRAND_MARK, BRAND_MARK_COLORS, BRAND_MARK_VIEWBOX } from './brandMark'
+import {
+  DEFAULT_GLASS_BLUR,
+  DEFAULT_GLASS_TRANSPARENCY,
+  MAX_GLASS_BLUR,
+  MAX_GLASS_TRANSPARENCY,
+  MIN_GLASS_BLUR,
+  MIN_GLASS_TRANSPARENCY,
+  WALLPAPER_ACCEPT,
+  glassVariables,
+  loadStoredWallpaper,
+  normalizeGlassBlur,
+  normalizeGlassTransparency,
+  removeStoredWallpaper,
+  storeWallpaper,
+  terminalTheme,
+  wallpaperValidationError,
+} from './wallpaper'
 import { terminalClipboardAction } from './terminalClipboard'
 import { createBurstScheduler, type BurstScheduler } from './burstScheduler'
 import {
@@ -84,6 +102,8 @@ const GIT_PANE_WIDTH_KEY = 'myserver.git-pane-width'
 const CHANGES_RATIO_KEY = 'myserver.changes-ratio'
 const HISTORY_SCOPE_KEY = 'myserver.history-scope'
 const TERMINAL_TITLE_DISPLAY_LENGTH_KEY = 'myserver.terminal-title-display-length'
+const WALLPAPER_TRANSPARENCY_KEY = 'myserver.wallpaper-transparency'
+const WALLPAPER_BLUR_KEY = 'myserver.wallpaper-blur'
 const REQUIRE_PAIRING = false
 const TERMINAL_FIT_DELAY_MS = 80
 const TERMINAL_TITLE_SAVE_DELAY_MS = 200
@@ -98,6 +118,16 @@ function readTerminalTitleDisplayLength() {
   return saved === null
     ? DEFAULT_TERMINAL_TITLE_DISPLAY_LENGTH
     : normalizeTerminalTitleDisplayLength(saved)
+}
+
+function readGlassTransparency() {
+  const saved = localStorage.getItem(WALLPAPER_TRANSPARENCY_KEY)
+  return saved === null ? DEFAULT_GLASS_TRANSPARENCY : normalizeGlassTransparency(saved)
+}
+
+function readGlassBlur() {
+  const saved = localStorage.getItem(WALLPAPER_BLUR_KEY)
+  return saved === null ? DEFAULT_GLASS_BLUR : normalizeGlassBlur(saved)
 }
 
 function readSavedProjects(): SavedProject[] {
@@ -179,6 +209,13 @@ const settingsPath = ref('')
 const settingsFolders = ref<Folder[]>([])
 const settingsParent = ref<string | null>(null)
 const settingsError = ref('')
+const wallpaperUrl = ref('')
+const wallpaperName = ref('')
+const wallpaperError = ref('')
+const wallpaperBusy = ref(false)
+const wallpaperInput = ref<HTMLInputElement | null>(null)
+const wallpaperTransparency = ref(readGlassTransparency())
+const wallpaperBlur = ref(readGlassBlur())
 const termTitleDisplayLength = ref(readTerminalTitleDisplayLength())
 const termTitleDisplayLengthDraft = ref(String(termTitleDisplayLength.value))
 
@@ -200,12 +237,15 @@ const draggingResizer = ref<'' | 'git' | 'stack'>('')
 const historyScope = ref<HistoryScope>(localStorage.getItem(HISTORY_SCOPE_KEY) === 'all' ? 'all' : 'current')
 
 let refreshTimer: number | undefined
+let wallpaperRevision = 0
 let diffRequest = 0
 let requestCounter = 0
 const gitRequests = new Map<string, RequestRecord>()
 const timelineRequests = new Map<string, RequestRecord>()
 const commitRequests = new Map<string, RequestRecord>()
 
+const hasWallpaper = computed(() => !!wallpaperUrl.value)
+const glassStyle = computed(() => glassVariables(wallpaperTransparency.value, wallpaperBlur.value))
 const activeProject = computed(() => projects.value.find(project => project.path === activePath.value))
 const activeGitProject = computed(() => activeProject.value)
 const currentTerms = computed(() => terms.value[activePath.value] ?? [])
@@ -739,6 +779,104 @@ function pickDefaultHere() {
   if (settingsPath.value) saveDefaultFolder(settingsPath.value)
 }
 
+function wallpaperErrorMessage(error: unknown, fallback: string) {
+  return error instanceof Error && error.message ? error.message : fallback
+}
+
+function setWallpaperObjectUrl(blob: Blob | null, name: string) {
+  const nextUrl = blob ? URL.createObjectURL(blob) : ''
+  const previousUrl = wallpaperUrl.value
+  wallpaperUrl.value = nextUrl
+  wallpaperName.value = name
+  if (previousUrl) URL.revokeObjectURL(previousUrl)
+}
+
+async function restoreWallpaper() {
+  const revision = wallpaperRevision
+  try {
+    const stored = await loadStoredWallpaper()
+    if (revision !== wallpaperRevision || !stored) return
+    setWallpaperObjectUrl(stored.blob, stored.name)
+    wallpaperError.value = ''
+  } catch (error) {
+    if (revision === wallpaperRevision) {
+      wallpaperError.value = wallpaperErrorMessage(error, '读取壁纸失败')
+    }
+  }
+}
+
+function openWallpaperPicker() {
+  if (wallpaperBusy.value) return
+  wallpaperInput.value?.click()
+}
+
+function setGlassTransparency(value: number) {
+  const normalized = normalizeGlassTransparency(value)
+  wallpaperTransparency.value = normalized
+  localStorage.setItem(WALLPAPER_TRANSPARENCY_KEY, String(normalized))
+}
+
+function onGlassTransparencyInput(event: Event) {
+  setGlassTransparency(Number((event.target as HTMLInputElement).value))
+}
+
+function setGlassBlur(value: number) {
+  const normalized = normalizeGlassBlur(value)
+  wallpaperBlur.value = normalized
+  localStorage.setItem(WALLPAPER_BLUR_KEY, String(normalized))
+}
+
+function onGlassBlurInput(event: Event) {
+  setGlassBlur(Number((event.target as HTMLInputElement).value))
+}
+
+async function onWallpaperFileChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  const validation = wallpaperValidationError(file)
+  if (validation) {
+    wallpaperError.value = validation
+    return
+  }
+  wallpaperBusy.value = true
+  try {
+    const stored = await storeWallpaper(file)
+    wallpaperRevision += 1
+    setWallpaperObjectUrl(stored.blob, stored.name)
+    wallpaperError.value = ''
+  } catch (error) {
+    wallpaperError.value = wallpaperErrorMessage(error, '保存壁纸失败')
+  } finally {
+    wallpaperBusy.value = false
+  }
+}
+
+async function clearWallpaper() {
+  if (wallpaperBusy.value) return
+  wallpaperBusy.value = true
+  try {
+    await removeStoredWallpaper()
+    wallpaperRevision += 1
+    setWallpaperObjectUrl(null, '')
+    wallpaperError.value = ''
+  } catch (error) {
+    wallpaperError.value = wallpaperErrorMessage(error, '移除壁纸失败')
+  } finally {
+    wallpaperBusy.value = false
+  }
+}
+
+function applyTerminalTheme() {
+  const theme = terminalTheme(hasWallpaper.value)
+  for (const list of Object.values(terms.value)) {
+    for (const term of list) {
+      if (term.terminal) term.terminal.options.theme = theme
+    }
+  }
+}
+
 function terminalStatusText(status: Term['status']) {
   return status === 'connected' ? '运行中' : status === 'connecting' ? '正在连接' : '已结束'
 }
@@ -899,13 +1037,9 @@ function mountTerminal(term: Term) {
     fontSize: 14,
     lineHeight: 1.35,
     scrollback: 5000,
+    allowTransparency: true,
     fontFamily: '"JetBrainsMono Nerd Font Mono", "JetBrainsMono Nerd Font", "JetBrains Mono", "Cascadia Code", monospace',
-    theme: {
-      background: '#101519',
-      foreground: '#e7ebe7',
-      cursor: '#e2ad4f',
-      selectionBackground: '#40505a',
-    },
+    theme: terminalTheme(hasWallpaper.value),
   })
   const fit = new FitAddon()
   terminal.loadAddon(fit)
@@ -1234,6 +1368,8 @@ watch(activeSplitTermKey, async () => {
   fitTerminal(selectedSplitTerm.value)
 })
 
+watch(hasWallpaper, () => applyTerminalTheme())
+
 watch(mainView, async view => {
   if (view !== 'terminal') return
   await nextTick()
@@ -1269,6 +1405,8 @@ function cleanup() {
   for (const record of timelineRequests.values()) record.controller.abort()
   abortCommitRequests()
   save()
+  wallpaperRevision += 1
+  if (wallpaperUrl.value) URL.revokeObjectURL(wallpaperUrl.value)
   for (const list of Object.values(terms.value)) for (const term of list) dispose(term, false)
 }
 
@@ -1286,6 +1424,7 @@ onMounted(() => {
   window.addEventListener('focus', refreshWhenVisible)
   window.addEventListener('pagehide', saveBeforeLeave)
   document.addEventListener('visibilitychange', refreshWhenVisible)
+  void restoreWallpaper()
   if (selectedTerm.value) connect(selectedTerm.value)
 })
 
@@ -1296,8 +1435,11 @@ refreshTimer = window.setInterval(() => {
 </script>
 
 <template>
-  <main class="app-shell">
-    <header class="topbar"><div class="brand"><span class="brand-mark">⌘</span><span>本机工作台</span></div><div class="project-tabs"><button v-for="p in projects" :key="p.path" class="project-tab" :class="{active:activePath===p.path}" @click="activePath=p.path"><span class="folder-icon">▰</span>{{p.name}}<span class="tab-close" @click.stop="closeProject(p.path)">×</span></button><button class="open-button" @click="openPicker"><b>＋</b> 打开文件夹</button></div><div class="local-state"><i></i>仅本机</div><button class="settings-button" title="设置" @click="openSettings">⚙</button></header>
+  <div v-if="hasWallpaper" class="app-wallpaper" aria-hidden="true">
+    <img :src="wallpaperUrl" alt="" draggable="false" />
+  </div>
+  <main class="app-shell" :class="{ 'wallpaper-mode': hasWallpaper }" :style="glassStyle">
+    <header class="topbar"><div class="brand"><span class="brand-mark" aria-hidden="true"><svg :viewBox="BRAND_MARK_VIEWBOX" focusable="false"><g fill="none" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" :r="BRAND_MARK.outerRadius" :stroke="BRAND_MARK_COLORS.amber" stroke-width="1.25" /><polygon :points="BRAND_MARK.starUp" :stroke="BRAND_MARK_COLORS.crimson" stroke-width="1.35" /><polygon :points="BRAND_MARK.starDown" :stroke="BRAND_MARK_COLORS.crimson" stroke-width="1.35" /><circle cx="12" cy="12" :r="BRAND_MARK.coreRadius" :stroke="BRAND_MARK_COLORS.amber" stroke-width="1" /></g></svg></span><span>本机工作台</span></div><div class="project-tabs"><button v-for="p in projects" :key="p.path" class="project-tab" :class="{active:activePath===p.path}" @click="activePath=p.path"><span class="folder-icon">▰</span>{{p.name}}<span class="tab-close" @click.stop="closeProject(p.path)">×</span></button><button class="open-button" @click="openPicker"><b>＋</b> 打开文件夹</button></div><div class="local-state"><i></i>仅本机</div><button class="settings-button" title="设置" @click="openSettings">⚙</button></header>
     <section v-if="activeProject" class="workspace" :class="{hasDiff:mainView==='diff'}" :style="workspaceStyle"><aside class="git-pane">
       <div class="pane-heading">
         <span>源代码管理</span>
@@ -1373,7 +1515,7 @@ refreshTimer = window.setInterval(() => {
     </section>
     <section v-else class="no-project"><div class="welcome-mark">⌘</div><h1>先打开一个文件夹</h1><p>选择本机项目目录。终端将在该目录中启动，Git 变更也会显示在工作区。</p><button class="primary" @click="openPicker">打开文件夹</button><div class="home-hint">可浏览 <code>$HOME</code> 及其子目录</div><template v-if="REQUIRE_PAIRING"><label class="home-code-label" for="home-code">服务配对码</label><input id="home-code" v-model="code" class="home-code" type="password" placeholder="粘贴服务启动时显示的配对码"></template></section>
     <div v-if="picker" class="modal-backdrop" @click.self="picker=false"><section class="folder-modal"><header><div><h2>打开文件夹</h2><p>选择一个本机项目目录</p></div><button class="modal-close" @click="picker=false">×</button></header><div v-if="REQUIRE_PAIRING&&!code" class="pairing-row"><label for="pairing-code">服务配对码</label><input id="pairing-code" v-model="code" type="password" placeholder="粘贴 Rust 服务启动时显示的配对码" @change="browse()"></div><div class="folder-path"><span>⌂</span><code>{{folderPath||'$HOME'}}</code><button v-if="folderParent" @click="browse(folderParent)">↑ 上级</button></div><div class="folder-list"><button v-for="f in folders" :key="f.path" class="folder-entry" :class="{selected:folderPath===f.path}" @dblclick="browse(f.path)" @click="folderPath=f.path"><span>▰</span>{{f.name}}<b>›</b></button><div v-if="!folders.length" class="folder-empty">此目录没有可浏览的子文件夹</div></div><p v-if="folderError" class="folder-error">{{folderError}}</p><footer><span>仅限 $HOME 内的目录</span><button class="primary" :disabled="!folderPath" @click="addProject">打开此文件夹</button></footer></section></div>
-    <div v-if="settings" class="modal-backdrop" @click.self="settings=false"><section class="folder-modal"><header><div><h2>设置</h2><p>终端显示与默认文件夹</p></div><button class="modal-close" @click="settings=false">×</button></header><div class="setting-row"><div class="setting-copy"><label for="terminal-title-display-length">终端标题最多显示</label><p id="terminal-title-display-hint">终端列表左侧名称的最大字符数，超出部分隐藏</p></div><div class="setting-number"><input id="terminal-title-display-length" :value="termTitleDisplayLengthDraft" type="number" :min="MIN_TERMINAL_TITLE_DISPLAY_LENGTH" :max="MAX_TERMINAL_TITLE_DISPLAY_LENGTH" step="1" inputmode="numeric" aria-describedby="terminal-title-display-hint" @input="onTermTitleDisplayLengthInput" @blur="commitTermTitleDisplayLength" @keydown.enter.stop.prevent="commitTermTitleDisplayLength" /><span>个字符</span></div></div><div class="folder-path"><span>⌂</span><code>{{settingsPath||'$HOME'}}</code><button v-if="settingsParent" @click="browseSettings(settingsParent)">↑ 上级</button></div><div class="folder-list"><button v-for="f in settingsFolders" :key="f.path" class="folder-entry" :class="{selected:settingsPath===f.path}" @dblclick="browseSettings(f.path)" @click="settingsPath=f.path"><span>▰</span>{{f.name}}<b>›</b></button><div v-if="!settingsFolders.length" class="folder-empty">此目录没有可浏览的子文件夹</div></div><p v-if="settingsError" class="folder-error">{{settingsError}}</p><footer><button class="link-button" @click="saveDefaultFolder('')">恢复为 $HOME</button><span class="settings-hint">{{defaultFolder?'当前默认：'+defaultFolder:'未设置，使用 $HOME'}}</span><button class="primary" :disabled="!settingsPath" @click="pickDefaultHere">设为默认文件夹</button></footer></section></div>
+    <div v-if="settings" class="modal-backdrop" @click.self="settings=false"><section class="folder-modal"><header><div><h2>设置</h2><p>终端显示、毛玻璃与默认文件夹</p></div><button class="modal-close" @click="settings=false">×</button></header><div class="setting-row"><div class="setting-copy"><label for="terminal-title-display-length">终端标题最多显示</label><p id="terminal-title-display-hint">终端列表左侧名称的最大字符数，超出部分隐藏</p></div><div class="setting-number"><input id="terminal-title-display-length" :value="termTitleDisplayLengthDraft" type="number" :min="MIN_TERMINAL_TITLE_DISPLAY_LENGTH" :max="MAX_TERMINAL_TITLE_DISPLAY_LENGTH" step="1" inputmode="numeric" aria-describedby="terminal-title-display-hint" @input="onTermTitleDisplayLengthInput" @blur="commitTermTitleDisplayLength" @keydown.enter.stop.prevent="commitTermTitleDisplayLength" /><span>个字符</span></div></div><div class="setting-row wallpaper-row"><div class="setting-copy"><span class="setting-label">终端壁纸</span><p>选择本机图片后，终端与各侧边栏会变成半透明毛玻璃；图片仅保存在当前浏览器。</p><div class="wallpaper-actions"><button type="button" class="wallpaper-pick" :disabled="wallpaperBusy" @click="openWallpaperPicker">{{ wallpaperBusy ? '处理中…' : hasWallpaper ? '更换壁纸' : '选择壁纸' }}</button><button v-if="hasWallpaper" type="button" class="wallpaper-remove" :disabled="wallpaperBusy" @click="clearWallpaper">移除</button></div><p v-if="wallpaperError" class="wallpaper-error" role="alert">{{ wallpaperError }}</p></div><div class="wallpaper-preview" :class="{ 'has-image': hasWallpaper }" :title="wallpaperName || '未选择壁纸'"><img v-if="hasWallpaper" :src="wallpaperUrl" alt="当前壁纸预览" /><span v-else>未选择</span></div><input ref="wallpaperInput" type="file" :accept="WALLPAPER_ACCEPT" hidden @change="onWallpaperFileChange" /></div><div class="setting-row glass-row"><div class="setting-copy"><label for="wallpaper-transparency">遮罩透明度</label><p id="wallpaper-transparency-hint">越高壁纸越明显，过高可能影响文字可读性</p></div><div class="glass-slider"><input id="wallpaper-transparency" type="range" :min="MIN_GLASS_TRANSPARENCY" :max="MAX_GLASS_TRANSPARENCY" step="1" :value="wallpaperTransparency" aria-describedby="wallpaper-transparency-hint" @input="onGlassTransparencyInput" /><output for="wallpaper-transparency">{{ wallpaperTransparency }}%</output></div></div><div class="setting-row glass-row"><div class="setting-copy"><label for="wallpaper-blur">高斯模糊</label><p id="wallpaper-blur-hint">面板背景的高斯模糊半径，数值越大越朦胧</p></div><div class="glass-slider"><input id="wallpaper-blur" type="range" :min="MIN_GLASS_BLUR" :max="MAX_GLASS_BLUR" step="1" :value="wallpaperBlur" aria-describedby="wallpaper-blur-hint" @input="onGlassBlurInput" /><output for="wallpaper-blur">{{ wallpaperBlur }} px</output></div></div><div class="folder-path"><span>⌂</span><code>{{settingsPath||'$HOME'}}</code><button v-if="settingsParent" @click="browseSettings(settingsParent)">↑ 上级</button></div><div class="folder-list"><button v-for="f in settingsFolders" :key="f.path" class="folder-entry" :class="{selected:settingsPath===f.path}" @dblclick="browseSettings(f.path)" @click="settingsPath=f.path"><span>▰</span>{{f.name}}<b>›</b></button><div v-if="!settingsFolders.length" class="folder-empty">此目录没有可浏览的子文件夹</div></div><p v-if="settingsError" class="folder-error">{{settingsError}}</p><footer><button class="link-button" @click="saveDefaultFolder('')">恢复为 $HOME</button><span class="settings-hint">{{defaultFolder?'当前默认：'+defaultFolder:'未设置，使用 $HOME'}}</span><button class="primary" :disabled="!settingsPath" @click="pickDefaultHere">设为默认文件夹</button></footer></section></div>
     <footer class="app-foot"><span><i></i>本地 PTY · WebSocket</span><span>命令在你的机器上运行</span></footer>
   </main>
   <Teleport to="body">
