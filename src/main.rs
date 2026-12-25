@@ -3,13 +3,13 @@ mod session;
 mod ws;
 
 use std::{
-    io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use anyhow::{Context, Result};
+#[cfg(target_os = "linux")]
 use ashpd::{
     Error as AshpdError,
     desktop::{ResponseError, file_chooser::SelectedFiles},
@@ -25,6 +25,7 @@ use clap::Parser;
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, process::Command};
 use tower_http::services::ServeDir;
+#[cfg(target_os = "linux")]
 use url::Url;
 
 use crate::{
@@ -49,12 +50,8 @@ async fn main() -> Result<()> {
         anyhow::bail!("安全限制：终端服务只能绑定本机回环地址");
     }
 
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .context("HOME 未设置")?
-        .canonicalize()
-        .context("无法解析 HOME 目录")?;
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+    let home = resolve_home()?;
+    let shell = default_shell();
     let sessions = Arc::new(SessionManager::new(ShellSpec {
         program: shell,
         home: home.clone(),
@@ -104,12 +101,33 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn resolve_home() -> Result<PathBuf> {
+    let candidates: &[&str] = if cfg!(windows) {
+        &["USERPROFILE", "HOME"]
+    } else {
+        &["HOME"]
+    };
+    for key in candidates {
+        if let Some(value) = std::env::var_os(key) {
+            if let Ok(path) = dunce::canonicalize(PathBuf::from(value)) {
+                return Ok(path);
+            }
+        }
+    }
+    anyhow::bail!("无法解析用户主目录（HOME / USERPROFILE）")
+}
+
+fn default_shell() -> String {
+    if cfg!(windows) {
+        std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into())
+    } else {
+        std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
+    }
+}
+
 fn random_token() -> Result<String> {
     let mut bytes = [0u8; 24];
-    std::fs::File::open("/dev/urandom")
-        .context("无法读取系统随机源")?
-        .read_exact(&mut bytes)
-        .context("无法生成配对码")?;
+    getrandom::fill(&mut bytes).context("无法生成配对码")?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
@@ -141,28 +159,18 @@ async fn pick_folder(
 
     let start = request
         .path
-        .and_then(|path| path.canonicalize().ok())
+        .and_then(|path| dunce::canonicalize(path).ok())
         .filter(|path| path.starts_with(&state.home) && path.is_dir())
         .unwrap_or_else(|| state.home.clone());
 
-    let outcome = match open_portal_folder(&start).await {
-        Ok(outcome) => outcome,
-        Err(portal_error) => match open_command_folder(&start).await {
-            Ok(outcome) => outcome,
-            Err(command_error) => {
-                return Err(api_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    format!("系统未提供文件夹选择器：{portal_error}；{command_error}"),
-                ));
-            }
-        },
-    };
+    let outcome = open_platform_folder(&start)
+        .await
+        .map_err(|message| api_error(StatusCode::SERVICE_UNAVAILABLE, message))?;
 
     let PickOutcome::Selected(path) = outcome else {
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
-    let path = path
-        .canonicalize()
+    let path = dunce::canonicalize(path)
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "所选文件夹无法访问"))?;
     if !path.starts_with(&state.home) || !path.is_dir() {
         return Err(api_error(StatusCode::FORBIDDEN, "只能选择主目录内的文件夹"));
@@ -176,6 +184,60 @@ async fn pick_folder(
     Ok(Json(json!({ "path": path })).into_response())
 }
 
+#[cfg(target_os = "linux")]
+async fn open_platform_folder(start: &Path) -> Result<PickOutcome, String> {
+    match open_portal_folder(start).await {
+        Ok(outcome) => Ok(outcome),
+        Err(portal_error) => match open_command_folder(start).await {
+            Ok(outcome) => Ok(outcome),
+            Err(command_error) => Err(format!(
+                "系统未提供文件夹选择器：{portal_error}；{command_error}"
+            )),
+        },
+    }
+}
+
+#[cfg(all(not(target_os = "linux"), not(windows)))]
+async fn open_platform_folder(start: &Path) -> Result<PickOutcome, String> {
+    open_command_folder(start).await
+}
+
+#[cfg(windows)]
+async fn open_platform_folder(start: &Path) -> Result<PickOutcome, String> {
+    let start = start.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         Add-Type -AssemblyName System.Windows.Forms; \
+         $dialog = New-Object System.Windows.Forms.FolderBrowserDialog; \
+         $dialog.Description = '选择文件夹'; \
+         $dialog.ShowNewFolderButton = $true; \
+         $dialog.SelectedPath = '{start}'; \
+         if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
+           [Console]::Out.Write($dialog.SelectedPath) \
+         }}"
+    );
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-Command", &script])
+        .output()
+        .await
+        .map_err(|error| format!("PowerShell 无法启动：{error}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if detail.is_empty() {
+            format!("文件夹选择器退出状态 {}", output.status.code().unwrap_or(-1))
+        } else {
+            format!("文件夹选择器：{detail}")
+        });
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if path.is_empty() {
+        Ok(PickOutcome::Cancelled)
+    } else {
+        Ok(PickOutcome::Selected(PathBuf::from(path)))
+    }
+}
+
+#[cfg(target_os = "linux")]
 async fn open_portal_folder(start: &Path) -> Result<PickOutcome, String> {
     let request = SelectedFiles::open_file()
         .title("选择文件夹")
@@ -207,6 +269,7 @@ async fn open_portal_folder(start: &Path) -> Result<PickOutcome, String> {
     Ok(PickOutcome::Selected(path))
 }
 
+#[cfg(not(windows))]
 async fn open_command_folder(start: &Path) -> Result<PickOutcome, String> {
     let mut failures = Vec::new();
 
@@ -243,6 +306,7 @@ async fn open_command_folder(start: &Path) -> Result<PickOutcome, String> {
     Err(failures.join("；"))
 }
 
+#[cfg(not(windows))]
 fn command_outcome(name: &str, output: std::process::Output) -> Result<PickOutcome, String> {
     if output.status.success() {
         let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -477,8 +541,8 @@ async fn git_timeline(
     }
     let path = query
         .path
-        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "缺少仓库路径"))?
-        .canonicalize()
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "缺少仓库路径"))?;
+    let path = dunce::canonicalize(path)
         .map_err(|_| api_error(StatusCode::NOT_FOUND, "目录不存在或无法访问"))?;
     if !path.starts_with(&state.home) || !path.is_dir() {
         return Err(api_error(StatusCode::FORBIDDEN, "只能访问主目录下的项目"));
@@ -651,11 +715,8 @@ async fn git_commit(
     if !authorized(&headers, &state.token) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let path = query
-        .path
-        .ok_or(StatusCode::BAD_REQUEST)?
-        .canonicalize()
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let path = query.path.ok_or(StatusCode::BAD_REQUEST)?;
+    let path = dunce::canonicalize(path).map_err(|_| StatusCode::BAD_REQUEST)?;
     if !path.starts_with(&state.home) || !path.is_dir() {
         return Err(StatusCode::FORBIDDEN);
     }

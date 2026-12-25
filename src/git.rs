@@ -101,8 +101,41 @@ fn require_auth(headers: &HeaderMap, state: &AppState) -> Result<(), Response> {
     }
 }
 
+fn git_program() -> std::ffi::OsString {
+    #[cfg(windows)]
+    {
+        if let Some(path) = std::env::var_os("PATH") {
+            for entry in path.to_string_lossy().split(';') {
+                let entry = entry.trim().trim_matches('"');
+                if entry.is_empty() {
+                    continue;
+                }
+                let candidate = Path::new(entry).join("git.exe");
+                if candidate.is_file() {
+                    return candidate.into_os_string();
+                }
+            }
+        }
+        if let Some(program_files) = std::env::var_os("ProgramFiles") {
+            let candidate = PathBuf::from(program_files).join(r"Git\cmd\git.exe");
+            if candidate.is_file() {
+                return candidate.into_os_string();
+            }
+        }
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            let candidate = PathBuf::from(local_app_data)
+                .join("Programs")
+                .join(r"Git\cmd\git.exe");
+            if candidate.is_file() {
+                return candidate.into_os_string();
+            }
+        }
+    }
+    "git".into()
+}
+
 pub(crate) fn run_git(root: &Path, args: &[&str]) -> std::io::Result<Output> {
-    let mut child = Command::new("git")
+    let mut child = Command::new(git_program())
         .arg("-C")
         .arg(root)
         // 后台查询不取得可选的锁（例如刷新索引），也不应等待终端输入或运行钩子/编辑器。
@@ -169,13 +202,10 @@ fn allowed_path(state: &AppState, raw_path: Option<&str>) -> Result<PathBuf, Ope
     let requested = raw_path
         .filter(|value| !value.is_empty())
         .ok_or(OpenRepoError::MissingPath)?;
-    let canonical =
-        PathBuf::from(requested)
-            .canonicalize()
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::NotFound => OpenRepoError::NotFound,
-                _ => OpenRepoError::Forbidden("目录无法访问"),
-            })?;
+    let canonical = dunce::canonicalize(requested).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => OpenRepoError::NotFound,
+        _ => OpenRepoError::Forbidden("目录无法访问"),
+    })?;
     if !canonical.starts_with(&state.home) {
         return Err(OpenRepoError::Forbidden("只能访问主目录下的项目"));
     }
@@ -201,8 +231,7 @@ fn open_repo(state: &AppState, raw_path: Option<&str>) -> Result<Repo, OpenRepoE
         }));
     }
     let root_text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let root = PathBuf::from(root_text)
-        .canonicalize()
+    let root = dunce::canonicalize(root_text)
         .map_err(|error| OpenRepoError::Internal(format!("无法解析仓库根目录：{error}")))?;
     if !root.starts_with(&state.home) {
         return Err(OpenRepoError::Forbidden("仓库根目录不在允许范围内"));
@@ -274,8 +303,7 @@ fn resolve_file(repo: &Repo, raw: &str) -> Result<(String, PathBuf), Response> {
         }
     }
     let parent_ok = match absolute.parent() {
-        Some(parent) if parent.exists() => parent
-            .canonicalize()
+        Some(parent) if parent.exists() => dunce::canonicalize(parent)
             .map(|canonical| canonical.starts_with(&repo.root))
             .unwrap_or(false),
         Some(_) => true,
@@ -977,10 +1005,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_symlink_escape() {
         let root = temp_repo();
-        #[cfg(unix)]
         std::os::unix::fs::symlink("/etc", root.join("leak")).unwrap();
         let repo = Repo {
             root: root.clone(),

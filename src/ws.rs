@@ -65,7 +65,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .unwrap_or_else(|| state.home.clone());
-    let Ok(cwd) = cwd.canonicalize() else {
+    let Ok(cwd) = dunce::canonicalize(&cwd) else {
         let _ = close_with(
             &mut sender,
             json!({ "type": "error", "message": "项目目录不存在" }),
