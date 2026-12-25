@@ -16,15 +16,17 @@ use ashpd::{
 };
 use axum::{
     Json, Router,
-    extract::{Query, RawQuery, State},
+    body::Body,
+    extract::{Query, RawQuery, Request, State},
     http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use clap::Parser;
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, process::Command};
-use tower_http::services::ServeDir;
+use tower_http::services::{ServeDir, ServeFile};
 #[cfg(target_os = "linux")]
 use url::Url;
 
@@ -35,10 +37,12 @@ use crate::{
 use url::form_urlencoded;
 
 #[derive(Parser)]
-#[command(about = "仅本机访问的浏览器终端")]
+#[command(about = "本机与局域网浏览器终端")]
 struct Args {
-    #[arg(long, default_value = "127.0.0.1:3000")]
-    listen: SocketAddr,
+    #[arg(long, conflicts_with = "lan")]
+    listen: Option<SocketAddr>,
+    #[arg(long, help = "显式开启局域网访问（HTTP 明文，仅限可信局域网）")]
+    lan: bool,
     #[arg(long, default_value = "frontend/dist")]
     web_root: PathBuf,
 }
@@ -46,8 +50,15 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    if !args.listen.ip().is_loopback() {
-        anyhow::bail!("安全限制：终端服务只能绑定本机回环地址");
+    let listen = args.listen.unwrap_or_else(|| {
+        if args.lan {
+            SocketAddr::from(([0, 0, 0, 0], 3000))
+        } else {
+            SocketAddr::from(([127, 0, 0, 1], 3000))
+        }
+    });
+    if !ws::bind_is_allowed(listen.ip()) {
+        anyhow::bail!("监听地址必须是回环地址、局域网地址或未指定地址");
     }
 
     let home = resolve_home()?;
@@ -59,10 +70,14 @@ async fn main() -> Result<()> {
 
     let token = random_token()?;
     let token: Arc<str> = token.into();
+    let listener = TcpListener::bind(listen).await?;
+    let address = listener.local_addr()?;
+    let listen = address;
     let state = AppState {
         token: Arc::clone(&token),
         sessions,
         home,
+        listen,
     };
 
     if !args.web_root.is_dir() {
@@ -72,26 +87,28 @@ async fn main() -> Result<()> {
         );
     }
 
-    let app = Router::new()
-        .route("/ws", get(websocket_handler))
-        .route("/api/pick-folder", post(pick_folder))
-        .route("/api/git", get(git::git_status))
-        .route("/api/git/diff", get(git::git_diff))
-        .route("/api/commit/file", get(git::git_commit_file))
-        .route("/api/timeline", get(git_timeline))
-        .route("/api/head", get(git::git_head))
-        .route("/api/commit", get(git_commit))
-        .fallback_service(ServeDir::new(&args.web_root).append_index_html_on_directories(true))
-        .with_state(state);
+    let app = build_router(state, &args.web_root);
 
-    let listener = TcpListener::bind(args.listen).await?;
-    let address = listener.local_addr()?;
-    println!("本机终端：http://{address}");
-    if ws::REQUIRE_PAIRING {
-        println!("配对码：{token}");
+    if listen.ip().is_loopback() {
+        println!("本机工作台：http://{address}");
     } else {
-        println!("配对码校验已关闭");
+        println!("局域网访问已开启（HTTP 明文，仅在可信局域网使用）");
+        let addresses = lan_addresses(listen.ip());
+        if addresses.is_empty() {
+            println!(
+                "未能枚举局域网地址，请确认本机网络接口后访问 http://<局域网地址>:{}/remote",
+                address.port()
+            );
+        } else {
+            for (interface, ip) in addresses {
+                println!(
+                    "远程终端（{interface}）：http://{}/remote",
+                    SocketAddr::new(ip, address.port())
+                );
+            }
+        }
     }
+    println!("配对码：{token}");
 
     tokio::select! {
         result = axum::serve(listener, app) => result?,
@@ -99,6 +116,128 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn build_router(state: ws::AppState, web_root: &Path) -> Router {
+    Router::new()
+        .route("/ws", get(websocket_handler))
+        .route_service("/remote", ServeFile::new(web_root.join("index.html")))
+        .route("/api/remote/info", get(remote_info))
+        .route("/api/remote/sessions", get(remote_sessions))
+        .route("/api/pick-folder", post(pick_folder))
+        .route("/api/git", get(git::git_status))
+        .route("/api/git/diff", get(git::git_diff))
+        .route("/api/commit/file", get(git::git_commit_file))
+        .route("/api/timeline", get(git_timeline))
+        .route("/api/head", get(git::git_head))
+        .route("/api/commit", get(git_commit))
+        .fallback_service(ServeDir::new(web_root).append_index_html_on_directories(true))
+        .route_layer(middleware::from_fn_with_state(state.clone(), request_guard))
+        .with_state(state)
+}
+
+fn lan_addresses(bind_ip: std::net::IpAddr) -> Vec<(String, std::net::IpAddr)> {
+    let mut addresses: Vec<_> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|interface| {
+            let ip = interface.ip();
+            let is_remote = !ip.is_loopback()
+                && ws::bind_is_allowed(ip)
+                && (bind_ip.is_unspecified() || ip == bind_ip);
+            is_remote.then_some((interface.name, ip))
+        })
+        .collect();
+    addresses.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+    addresses.dedup();
+    addresses
+}
+
+async fn remote_sessions(
+    State(state): State<ws::AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    if !authorized(&headers, &state.token) {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "配对码无效"));
+    }
+    let sessions: Vec<Value> = state
+        .sessions
+        .alive_sessions()
+        .into_iter()
+        .map(|session| {
+            let directory = if session.cwd() == state.home {
+                "$HOME".to_string()
+            } else {
+                session
+                    .cwd()
+                    .strip_prefix(&state.home)
+                    .ok()
+                    .and_then(Path::file_name)
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "$HOME".to_string())
+            };
+            json!({
+                "id": session.id(),
+                "label": format!("终端 #{}", session.id()),
+                "directory": directory,
+                "status": "online",
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "sessions": sessions })))
+}
+
+async fn remote_info(
+    State(state): State<ws::AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    if !authorized(&headers, &state.token) {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "配对码无效"));
+    }
+    let lan_enabled = !state.listen.ip().is_loopback();
+    let urls: Vec<Value> = if lan_enabled {
+        lan_addresses(state.listen.ip())
+            .into_iter()
+            .map(|(interface, ip)| {
+                json!({
+                    "interface": interface,
+                    "url": format!("http://{}/remote", SocketAddr::new(ip, state.listen.port())),
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(Json(json!({
+        "lanEnabled": lan_enabled,
+        "listenAddress": state.listen.to_string(),
+        "port": state.listen.port(),
+        "urls": urls,
+        "transport": "HTTP 明文",
+    })))
+}
+
+async fn request_guard(
+    State(state): State<ws::AppState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    if !ws::request_host_allowed(request.headers(), &state) {
+        return api_error(StatusCode::FORBIDDEN, "请求主机不受允许").into_response();
+    }
+    if let Some(origin) = request.headers().get(axum::http::header::ORIGIN)
+        && !origin
+            .to_str()
+            .is_ok_and(|value| ws::origin_matches_host(value, request.headers(), &state))
+    {
+        return api_error(StatusCode::FORBIDDEN, "请求来源不受允许").into_response();
+    }
+    if (request.uri().path() == "/api" || request.uri().path().starts_with("/api/"))
+        && !authorized(request.headers(), &state.token)
+    {
+        return api_error(StatusCode::UNAUTHORIZED, "配对码无效").into_response();
+    }
+    next.run(request).await
 }
 
 fn resolve_home() -> Result<PathBuf> {
@@ -137,10 +276,10 @@ struct PickFolderRequest {
 }
 
 pub(crate) fn authorized(headers: &HeaderMap, token: &str) -> bool {
-    if !ws::REQUIRE_PAIRING {
-        return true;
-    }
-    headers.get("x-pairing-code").and_then(|v| v.to_str().ok()) == Some(token)
+    headers
+        .get("x-pairing-code")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|supplied| ws::token_matches(supplied, token))
 }
 
 enum PickOutcome {
@@ -224,7 +363,10 @@ async fn open_platform_folder(start: &Path) -> Result<PickOutcome, String> {
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if detail.is_empty() {
-            format!("文件夹选择器退出状态 {}", output.status.code().unwrap_or(-1))
+            format!(
+                "文件夹选择器退出状态 {}",
+                output.status.code().unwrap_or(-1)
+            )
         } else {
             format!("文件夹选择器：{detail}")
         });
@@ -909,6 +1051,99 @@ async fn git_commit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower::ServiceExt;
+
+    fn test_state() -> ws::AppState {
+        let home = dunce::canonicalize(std::env::temp_dir()).unwrap();
+        ws::AppState {
+            token: Arc::from("test-pairing-code"),
+            sessions: Arc::new(SessionManager::new(ShellSpec {
+                program: if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.into(),
+                home: home.clone(),
+            })),
+            home,
+            listen: "127.0.0.1:3000".parse().unwrap(),
+        }
+    }
+
+    fn api_request(path: &str, method: axum::http::Method, token: Option<&str>) -> Request<Body> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "127.0.0.1:3000");
+        if let Some(token) = token {
+            request = request.header("x-pairing-code", token);
+        }
+        request.body(Body::empty()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn every_sensitive_api_rejects_missing_or_invalid_pairing() {
+        let app = build_router(test_state(), Path::new("frontend/dist"));
+        let routes = [
+            ("/api/remote/info", axum::http::Method::GET),
+            ("/api/remote/sessions", axum::http::Method::GET),
+            ("/api/pick-folder", axum::http::Method::POST),
+            ("/api/git", axum::http::Method::GET),
+            ("/api/git/diff", axum::http::Method::GET),
+            ("/api/commit/file", axum::http::Method::GET),
+            ("/api/timeline", axum::http::Method::GET),
+            ("/api/head", axum::http::Method::GET),
+            ("/api/commit", axum::http::Method::GET),
+        ];
+        for (path, method) in routes {
+            for token in [None, Some("invalid-pairing-code")] {
+                let response = app
+                    .clone()
+                    .oneshot(api_request(path, method.clone(), token))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sensitive_apis_reject_an_origin_that_does_not_match_the_host() {
+        let app = build_router(test_state(), Path::new("frontend/dist"));
+        let request = Request::builder()
+            .uri("/api/remote/info")
+            .header("host", "127.0.0.1:3000")
+            .header("origin", "http://attacker.example:3000")
+            .header("x-pairing-code", "test-pairing-code")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn paired_session_list_only_contains_live_sessions() {
+        let state = test_state();
+        let session = state.sessions.create(state.home.clone()).unwrap();
+        let session_id = session.id();
+        let sessions = Arc::clone(&state.sessions);
+        let app = build_router(state, Path::new("frontend/dist"));
+        let response = app
+            .oneshot(api_request(
+                "/api/remote/sessions",
+                axum::http::Method::GET,
+                Some("test-pairing-code"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(value["sessions"][0]["id"], session_id);
+        assert_eq!(value["sessions"][0]["directory"], "$HOME");
+        session.end();
+        assert!(sessions.alive_sessions().is_empty());
+    }
 
     #[test]
     fn parses_nul_delimited_timeline_records() {

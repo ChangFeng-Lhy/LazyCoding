@@ -30,8 +30,103 @@ pub struct HistoryChunk {
 
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
-    Output { seq: u64, data: Vec<u8> },
+    Output {
+        seq: u64,
+        data: Vec<u8>,
+    },
+    ControlChanged {
+        owner: Option<(u64, String)>,
+        pending: Option<(u64, String)>,
+        resolved: Option<(u64, bool)>,
+    },
     Exited,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlState {
+    pub owner: Option<(u64, String)>,
+    pub pending: Option<(u64, String)>,
+}
+
+#[derive(Debug, Default)]
+struct ControlLease {
+    owner: Option<(u64, String)>,
+    pending: Option<(u64, String)>,
+}
+
+impl ControlLease {
+    fn acquire(&mut self, connection_id: u64, client_name: &str) -> bool {
+        if self.owner.is_none() {
+            self.owner = Some((connection_id, client_name.to_string()));
+        }
+        self.owner
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == connection_id)
+    }
+
+    fn request(&mut self, connection_id: u64, client_name: &str) -> Option<u64> {
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == connection_id)
+        {
+            return Some(connection_id);
+        }
+        let Some((owner, _)) = self.owner.as_ref() else {
+            self.owner = Some((connection_id, client_name.to_string()));
+            return Some(connection_id);
+        };
+        if self.pending.is_none() {
+            self.pending = Some((connection_id, client_name.to_string()));
+        }
+        Some(*owner)
+    }
+
+    fn resolve(&mut self, owner_id: u64, requester_id: u64, approved: bool) -> bool {
+        let owns_control = self
+            .owner
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == owner_id);
+        let is_pending = self
+            .pending
+            .as_ref()
+            .is_some_and(|(requester, _)| *requester == requester_id);
+        if !owns_control || !is_pending {
+            return false;
+        }
+        if approved {
+            self.owner = self.pending.take();
+        } else {
+            self.pending = None;
+        }
+        true
+    }
+
+    fn disconnect(&mut self, connection_id: u64) -> bool {
+        let pending_disconnected = self
+            .pending
+            .as_ref()
+            .is_some_and(|(requester, _)| *requester == connection_id);
+        if pending_disconnected {
+            self.pending = None;
+        }
+        if !self
+            .owner
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == connection_id)
+        {
+            return pending_disconnected;
+        }
+        self.owner = self.pending.take();
+        true
+    }
+
+    fn state(&self) -> ControlState {
+        ControlState {
+            owner: self.owner.clone(),
+            pending: self.pending.clone(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -101,12 +196,14 @@ impl OutputRing {
 
 pub struct Session {
     id: u64,
+    cwd: PathBuf,
     input: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     history: Arc<Mutex<OutputRing>>,
     events: broadcast::Sender<SessionEvent>,
     alive: Arc<AtomicBool>,
+    control: Mutex<ControlLease>,
 }
 
 impl Session {
@@ -158,12 +255,14 @@ impl Session {
 
         Ok(Self {
             id,
+            cwd: spec.home.clone(),
             input: Mutex::new(writer),
             master: Mutex::new(master),
             killer: Mutex::new(killer),
             history,
             events,
             alive,
+            control: Mutex::new(ControlLease::default()),
         })
     }
 
@@ -175,13 +274,80 @@ impl Session {
         self.alive.load(Ordering::Acquire)
     }
 
-    pub fn write(&self, data: &[u8]) -> std::io::Result<()> {
+    pub fn cwd(&self) -> &std::path::Path {
+        &self.cwd
+    }
+
+    pub fn control_state(&self) -> ControlState {
+        lock(&self.control).state()
+    }
+
+    pub fn acquire_control(&self, connection_id: u64, client_name: &str) -> bool {
+        let mut control = lock(&self.control);
+        let acquired = control.acquire(connection_id, client_name);
+        if acquired {
+            self.publish_control(&control, None);
+        }
+        acquired
+    }
+
+    pub fn request_control(&self, connection_id: u64, client_name: &str) -> Option<u64> {
+        let mut control = lock(&self.control);
+        let owner = control.request(connection_id, client_name)?;
+        self.publish_control(&control, None);
+        Some(owner)
+    }
+
+    pub fn resolve_control(&self, owner_id: u64, requester_id: u64, approved: bool) -> bool {
+        let mut control = lock(&self.control);
+        if !control.resolve(owner_id, requester_id, approved) {
+            return false;
+        }
+        self.publish_control(&control, Some((requester_id, approved)));
+        true
+    }
+
+    pub fn release_control(&self, connection_id: u64) {
+        let mut control = lock(&self.control);
+        if control.disconnect(connection_id) {
+            self.publish_control(&control, None);
+        }
+    }
+
+    fn publish_control(&self, control: &ControlLease, resolved: Option<(u64, bool)>) {
+        let _ = self.events.send(SessionEvent::ControlChanged {
+            owner: control.owner.clone(),
+            pending: control.pending.clone(),
+            resolved,
+        });
+    }
+
+    pub fn write(&self, connection_id: u64, data: &[u8]) -> std::io::Result<()> {
+        let control = lock(&self.control);
+        if !control
+            .owner
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == connection_id)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "终端当前由其他客户端控制",
+            ));
+        }
         let mut input = lock(&self.input);
         input.write_all(data)?;
         input.flush()
     }
 
-    pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+    pub fn resize(&self, connection_id: u64, cols: u16, rows: u16) -> Result<()> {
+        let control = lock(&self.control);
+        if !control
+            .owner
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == connection_id)
+        {
+            anyhow::bail!("终端当前由其他客户端控制");
+        }
         lock(&self.master).resize(PtySize {
             rows: rows.clamp(1, 200),
             cols: cols.clamp(1, 500),
@@ -227,7 +393,9 @@ impl Drop for Session {
 pub struct SessionManager {
     spec: ShellSpec,
     next_id: AtomicU64,
+    next_connection_id: AtomicU64,
     sessions: Mutex<std::collections::HashMap<u64, Arc<Session>>>,
+    creation_requests: Mutex<std::collections::HashMap<String, u64>>,
 }
 
 impl SessionManager {
@@ -235,8 +403,14 @@ impl SessionManager {
         Self {
             spec,
             next_id: AtomicU64::new(1),
+            next_connection_id: AtomicU64::new(1),
             sessions: Mutex::new(std::collections::HashMap::new()),
+            creation_requests: Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    pub fn next_connection_id(&self) -> u64 {
+        self.next_connection_id.fetch_add(1, Ordering::Relaxed)
     }
 
     pub fn create(&self, cwd: PathBuf) -> Result<Arc<Session>> {
@@ -250,11 +424,34 @@ impl SessionManager {
         Ok(session)
     }
 
+    pub fn create_for_request(
+        &self,
+        request_id: &str,
+        cwd: PathBuf,
+    ) -> Result<Option<Arc<Session>>> {
+        let mut requests = lock(&self.creation_requests);
+        if let Some(id) = requests.get(request_id) {
+            return Ok(self.get(*id));
+        }
+
+        let session = self.create(cwd)?;
+        requests.insert(request_id.to_string(), session.id());
+        Ok(Some(session))
+    }
+
     pub fn get(&self, id: u64) -> Option<Arc<Session>> {
         lock(&self.sessions)
             .get(&id)
             .filter(|session| session.is_alive())
             .cloned()
+    }
+
+    pub fn alive_sessions(&self) -> Vec<Arc<Session>> {
+        lock(&self.sessions)
+            .values()
+            .filter(|session| session.is_alive())
+            .cloned()
+            .collect()
     }
 
     pub fn end(&self, id: u64) {
@@ -273,6 +470,33 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn a_desktop_create_request_reuses_its_session_after_reconnect() {
+        let manager = SessionManager::new(ShellSpec {
+            program: "/bin/sh".into(),
+            home: std::env::temp_dir(),
+        });
+        let first = manager
+            .create_for_request("desktop-create-1", std::env::temp_dir())
+            .unwrap()
+            .unwrap();
+        let reconnected = manager
+            .create_for_request("desktop-create-1", std::env::temp_dir())
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.id(), reconnected.id());
+        assert_eq!(manager.alive_sessions().len(), 1);
+
+        first.end();
+        assert!(
+            manager
+                .create_for_request("desktop-create-1", std::env::temp_dir())
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn ring_keeps_chunks_in_order_and_tracks_sequence() {
