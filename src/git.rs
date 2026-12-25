@@ -41,6 +41,7 @@ pub struct DiffQuery {
 struct Repo {
     root: PathBuf,
     has_head: bool,
+    head_hash: Option<String>,
 }
 
 enum OpenRepoError {
@@ -164,7 +165,7 @@ pub(crate) fn run_git(root: &Path, args: &[&str]) -> std::io::Result<Output> {
     })
 }
 
-fn open_repo(state: &AppState, raw_path: Option<&str>) -> Result<Repo, OpenRepoError> {
+fn allowed_path(state: &AppState, raw_path: Option<&str>) -> Result<PathBuf, OpenRepoError> {
     let requested = raw_path
         .filter(|value| !value.is_empty())
         .ok_or(OpenRepoError::MissingPath)?;
@@ -181,6 +182,11 @@ fn open_repo(state: &AppState, raw_path: Option<&str>) -> Result<Repo, OpenRepoE
     if !canonical.is_dir() {
         return Err(OpenRepoError::NotFound);
     }
+    Ok(canonical)
+}
+
+fn open_repo(state: &AppState, raw_path: Option<&str>) -> Result<Repo, OpenRepoError> {
+    let canonical = allowed_path(state, raw_path)?;
     let output = run_git(&canonical, &["rev-parse", "--show-toplevel"])
         .map_err(|error| OpenRepoError::Internal(format!("无法执行 git：{error}")))?;
     if !output.status.success() {
@@ -201,11 +207,20 @@ fn open_repo(state: &AppState, raw_path: Option<&str>) -> Result<Repo, OpenRepoE
     if !root.starts_with(&state.home) {
         return Err(OpenRepoError::Forbidden("仓库根目录不在允许范围内"));
     }
-    let has_head = run_git(&root, &["rev-parse", "--verify", "HEAD"])
-        .map_err(|error| OpenRepoError::Internal(format!("无法检查 HEAD：{error}")))?
-        .status
-        .success();
-    Ok(Repo { root, has_head })
+    let head = run_git(&root, &["rev-parse", "--verify", "HEAD"])
+        .map_err(|error| OpenRepoError::Internal(format!("无法检查 HEAD：{error}")))?;
+    let head_hash = if head.status.success() {
+        let value = String::from_utf8_lossy(&head.stdout).trim().to_string();
+        (!value.is_empty()).then_some(value)
+    } else {
+        None
+    };
+    let has_head = head_hash.is_some();
+    Ok(Repo {
+        root,
+        has_head,
+        head_hash,
+    })
 }
 
 /// 将客户端给出的仓库相对路径规范化为绝对路径，并拒绝绝对路径、`..` 和符号链接逃逸。
@@ -367,6 +382,141 @@ fn branch_name(repo: &Repo) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct RefEntry {
+    full_name: String,
+    name: String,
+    kind: &'static str,
+    current: bool,
+}
+
+/// 列出可被提交图筛选的引用。只保留能解析到提交的本地分支、远程分支和 tag，
+/// 并跳过 `refs/remotes/*/HEAD` 这类 symbolic ref，避免选择器出现 `origin` 这种歧义项。
+fn list_refs(root: &Path) -> Result<Vec<RefEntry>, String> {
+    let output = run_git(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%1f%(refname:short)%1f%(objecttype)%1f%(symref)%1f%(HEAD)%00",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ],
+    )
+    .map_err(|error| format!("无法执行 git for-each-ref：{error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "无法读取引用列表".to_string()
+        } else {
+            stderr
+        });
+    }
+
+    let mut refs = Vec::new();
+    for record in output.stdout.split(|byte| *byte == 0) {
+        let text = String::from_utf8_lossy(record);
+        let text = text.trim_matches(['\n', '\r']);
+        if text.is_empty() {
+            continue;
+        }
+        let mut fields = text.split('\x1f');
+        let full_name = fields.next().unwrap_or("").trim();
+        let name = fields.next().unwrap_or("").trim();
+        let object_type = fields.next().unwrap_or("").trim();
+        let symref = fields.next().unwrap_or("").trim();
+        let head = fields.next().unwrap_or("").trim();
+        if full_name.is_empty() || !symref.is_empty() {
+            continue;
+        }
+        let kind = if full_name.starts_with("refs/heads/") {
+            "branch"
+        } else if full_name.starts_with("refs/remotes/") {
+            if full_name.ends_with("/HEAD") {
+                continue;
+            }
+            "remote"
+        } else if full_name.starts_with("refs/tags/") {
+            if object_type != "commit" && object_type != "tag" {
+                continue;
+            }
+            "tag"
+        } else {
+            continue;
+        };
+        refs.push(RefEntry {
+            full_name: full_name.to_string(),
+            name: name.to_string(),
+            kind,
+            current: head == "*",
+        });
+    }
+    refs.sort_by(|left, right| left.full_name.cmp(&right.full_name));
+    Ok(refs)
+}
+
+pub(crate) fn known_ref_names(root: &Path) -> std::collections::HashSet<String> {
+    list_refs(root)
+        .map(|refs| refs.into_iter().map(|item| item.full_name).collect())
+        .unwrap_or_default()
+}
+
+fn refs_json(refs: &[RefEntry]) -> Value {
+    let entries = |kind: &str| {
+        refs.iter()
+            .filter(|item| item.kind == kind)
+            .map(|item| {
+                json!({
+                    "name": item.name,
+                    "fullName": item.full_name,
+                    "kind": item.kind,
+                    "current": item.current,
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    json!({
+        "local": entries("branch"),
+        "remote": entries("remote"),
+        "tags": entries("tag"),
+    })
+}
+
+/// 轻量 HEAD 探测：只回答“当前提交和分支有没有变化”，供前端 2 秒轮询使用。
+pub async fn git_head(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<RepoQuery>,
+) -> Response {
+    if let Err(response) = require_auth(&headers, &state) {
+        return response;
+    }
+    let path = match allowed_path(&state, query.path.as_deref()) {
+        Ok(path) => path,
+        Err(error) => return error.into_response(),
+    };
+    let head = run_git(&path, &["rev-parse", "--verify", "HEAD"]).ok();
+    let hash = head
+        .as_ref()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|value| !value.is_empty());
+    let branch_output = run_git(&path, &["symbolic-ref", "--short", "-q", "HEAD"]).ok();
+    let branch = branch_output
+        .as_ref()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|value| !value.is_empty());
+    let has_head = hash.is_some();
+    let detached = has_head && branch.is_none();
+    json_value(json!({
+        "hash": hash,
+        "branch": branch,
+        "hasHead": has_head,
+        "detached": detached,
+    }))
+}
+
 pub async fn git_status(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -382,8 +532,10 @@ pub async fn git_status(
             return json_value(json!({
                 "root": null,
                 "branch": null,
+                "headHash": null,
                 "hasHead": false,
                 "isRepo": false,
+                "refs": { "local": [], "remote": [], "tags": [] },
                 "changes": [],
                 "staged": [],
                 "files": [],
@@ -534,11 +686,15 @@ pub async fn git_status(
         }));
     }
 
+    let branch = branch_name(&repo);
+    let refs = list_refs(&repo.root).unwrap_or_default();
     json_value(json!({
         "root": root_text,
         "isRepo": true,
-        "branch": branch_name(&repo),
+        "branch": branch,
+        "headHash": repo.head_hash,
         "hasHead": repo.has_head,
+        "refs": refs_json(&refs),
         "changes": changes,
         "staged": staged,
         "files": legacy,
@@ -811,6 +967,7 @@ mod tests {
         let repo = Repo {
             root: root.clone(),
             has_head: false,
+            head_hash: None,
         };
         assert!(resolve_file(&repo, "../outside").is_err());
         assert!(resolve_file(&repo, "/etc/passwd").is_err());
@@ -828,8 +985,63 @@ mod tests {
         let repo = Repo {
             root: root.clone(),
             has_head: false,
+            head_hash: None,
         };
         assert!(resolve_file(&repo, "leak/passwd").is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lists_refs_by_namespace_and_filters_symbolic_entries() {
+        let root = temp_repo();
+        run_git(
+            &root,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        )
+        .unwrap();
+        run_git(&root, &["branch", "feature"]).unwrap();
+        run_git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
+        run_git(
+            &root,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        )
+        .unwrap();
+        run_git(&root, &["tag", "v1"]).unwrap();
+
+        let refs = list_refs(&root).unwrap();
+        assert!(
+            refs.iter()
+                .any(|item| item.kind == "branch" && item.name == "feature" && !item.current)
+        );
+        assert!(
+            refs.iter()
+                .any(|item| item.kind == "branch" && item.current)
+        );
+        assert!(
+            refs.iter()
+                .any(|item| item.kind == "remote" && item.name == "origin/main")
+        );
+        assert!(!refs.iter().any(|item| item.full_name.ends_with("/HEAD")));
+        assert!(
+            refs.iter()
+                .any(|item| item.kind == "tag" && item.name == "v1")
+        );
+
+        let payload = refs_json(&refs);
+        assert_eq!(payload["local"].as_array().map(Vec::len), Some(2));
+        assert_eq!(payload["remote"].as_array().map(Vec::len), Some(1));
+        assert_eq!(payload["tags"].as_array().map(Vec::len), Some(1));
         let _ = std::fs::remove_dir_all(root);
     }
 }

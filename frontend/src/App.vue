@@ -4,6 +4,7 @@ import { FitAddon } from '@xterm/addon-fit'
 import { Terminal } from '@xterm/xterm'
 import GitChanges from './components/GitChanges.vue'
 import GitHistory from './components/GitHistory.vue'
+import GitBranchFilter from './components/GitBranchFilter.vue'
 import DiffPanel, { type DiffPayload } from './components/DiffPanel.vue'
 import TermTitle from './components/TermTitle.vue'
 import { BRAND_MARK, BRAND_MARK_COLORS, BRAND_MARK_VIEWBOX } from './brandMark'
@@ -35,14 +36,23 @@ import {
   sanitizeTerminalTitle,
   type PersistedTermTitle,
 } from './terminalTitle'
+import { insertionIndexAtY, moveItemToInsertion } from './termOrder'
 import type {
   CommitDetail,
   CommitDetailState,
   CommitFile,
   GitFile,
-  HistoryScope,
+  GitRefs,
+  HistoryFilter,
   TimelineCommit,
 } from './gitTypes'
+import {
+  DEFAULT_HISTORY_FILTER,
+  historyQueryParams,
+  normalizeGitRefs,
+  parseHistoryFilters,
+  pruneHistoryFilter,
+} from './historyFilter'
 
 type SavedProject = { path: string; name: string; terms?: PersistedTermTitle[] }
 type Project = {
@@ -52,6 +62,8 @@ type Project = {
   staged: GitFile[]
   root: string | null
   branch: string | null
+  headHash: string | null
+  refs: GitRefs
   hasHead: boolean
   gitLoaded: boolean
   gitLoading: boolean
@@ -92,6 +104,7 @@ type Selection = {
 type RequestRecord = { seq: number; controller: AbortController }
 type TermMenu = { x: number; y: number; path: string; key: string }
 type RenameTarget = { path: string; key: string }
+type TermDrag = { path: string; key: string; from: number; insertion: number }
 
 const TOKEN_KEY = 'myserver.pairing-code'
 const PROJECTS_KEY = 'myserver.projects'
@@ -99,7 +112,8 @@ const ACTIVE_PATH_KEY = 'myserver.active-path'
 const DEFAULT_PATH_KEY = 'myserver.default-folder'
 const GIT_PANE_WIDTH_KEY = 'myserver.git-pane-width'
 const CHANGES_RATIO_KEY = 'myserver.changes-ratio'
-const HISTORY_SCOPE_KEY = 'myserver.history-scope'
+const HISTORY_FILTER_KEY = 'myserver.history-filters'
+const LEGACY_HISTORY_SCOPE_KEY = 'myserver.history-scope'
 const TERMINAL_TITLE_DISPLAY_LENGTH_KEY = 'myserver.terminal-title-display-length'
 const WALLPAPER_TRANSPARENCY_KEY = 'myserver.wallpaper-transparency'
 const WALLPAPER_BLUR_KEY = 'myserver.wallpaper-blur'
@@ -142,6 +156,23 @@ function readSavedProjects(): SavedProject[] {
   }
 }
 
+function readHistoryFilters(paths: string[]): Record<string, HistoryFilter> {
+  const raw = localStorage.getItem(HISTORY_FILTER_KEY)
+  const stored = parseHistoryFilters(raw)
+  const legacyAll = raw === null && localStorage.getItem(LEGACY_HISTORY_SCOPE_KEY) === 'all'
+  const result: Record<string, HistoryFilter> = {}
+  for (const path of paths) {
+    const fallback: HistoryFilter = {
+      ...DEFAULT_HISTORY_FILTER,
+      refs: [],
+      mode: legacyAll ? 'all' : 'current',
+    }
+    result[path] = stored[path] ?? fallback
+  }
+  if (raw === null && legacyAll) localStorage.removeItem(LEGACY_HISTORY_SCOPE_KEY)
+  return result
+}
+
 function createProject(path: string, name: string): Project {
   return {
     path,
@@ -150,6 +181,8 @@ function createProject(path: string, name: string): Project {
     staged: [],
     root: null,
     branch: null,
+    headHash: null,
+    refs: { local: [], remote: [], tags: [] },
     hasHead: false,
     gitLoaded: false,
     gitLoading: false,
@@ -169,6 +202,8 @@ const savedProjects = readSavedProjects()
 const code = ref(sessionStorage.getItem(TOKEN_KEY) ?? '')
 const defaultFolder = ref(localStorage.getItem(DEFAULT_PATH_KEY) ?? '')
 const projects = ref<Project[]>(savedProjects.map(project => createProject(project.path, project.name)))
+const historyFilters = ref<Record<string, HistoryFilter>>(readHistoryFilters(savedProjects.map(project => project.path)))
+const emptyRefs: GitRefs = { local: [], remote: [], tags: [] }
 const savedActivePath = localStorage.getItem(ACTIVE_PATH_KEY) ?? ''
 const activePath = ref(
   projects.value.some(project => project.path === savedActivePath)
@@ -197,6 +232,8 @@ const splitTermKeys = ref<Record<string, string>>({})
 const termMenu = ref<TermMenu | null>(null)
 const renamingTerm = ref<RenameTarget | null>(null)
 const renameValue = ref('')
+const termDrag = ref<TermDrag | null>(null)
+const termOrderAnnouncement = ref('')
 const renameInput = ref<HTMLInputElement | null>(null)
 const folderBusy = ref(false)
 const folderError = ref('')
@@ -226,9 +263,10 @@ const changesRatio = ref(clamp(Number.isFinite(savedRatio) ? savedRatio : 45, 18
 const changesCollapsed = ref(false)
 const historyCollapsed = ref(false)
 const draggingResizer = ref<'' | 'git' | 'stack'>('')
-const historyScope = ref<HistoryScope>(localStorage.getItem(HISTORY_SCOPE_KEY) === 'all' ? 'all' : 'current')
 
 let refreshTimer: number | undefined
+let headProbeTimer: number | undefined
+let headProbeInFlight = false
 let wallpaperRevision = 0
 let diffRequest = 0
 let requestCounter = 0
@@ -255,6 +293,9 @@ const stagedFiles = computed(() => activeGitProject.value?.staged ?? [])
 const gitLoading = computed(() => activeGitProject.value?.gitLoading ?? false)
 const totalChanges = computed(() => gitFiles.value.length + stagedFiles.value.length)
 const timeline = computed(() => activeGitProject.value?.timeline ?? [])
+const historyFilter = computed<HistoryFilter>(() => (
+  historyFilters.value[activePath.value] ?? DEFAULT_HISTORY_FILTER
+))
 const historyError = computed(() => {
   const project = activeGitProject.value
   if (!project) return ''
@@ -306,6 +347,56 @@ function saveSoon() {
   saveScheduler.schedule(persist)
 }
 
+function persistHistoryFilters() {
+  localStorage.setItem(HISTORY_FILTER_KEY, JSON.stringify(historyFilters.value))
+}
+
+function ensureHistoryFilter(path: string) {
+  if (!path || historyFilters.value[path]) return
+  historyFilters.value = {
+    ...historyFilters.value,
+    [path]: { ...DEFAULT_HISTORY_FILTER, refs: [] },
+  }
+  persistHistoryFilters()
+}
+
+function filterFor(project: Project): HistoryFilter {
+  return historyFilters.value[project.path] ?? DEFAULT_HISTORY_FILTER
+}
+
+function sameFilter(left: HistoryFilter, right: HistoryFilter) {
+  return left.mode === right.mode
+    && left.firstParent === right.firstParent
+    && left.refs.length === right.refs.length
+    && left.refs.every((ref, index) => ref === right.refs[index])
+}
+
+function setHistoryFilter(value: HistoryFilter) {
+  const path = activePath.value
+  if (!path) return
+  const current = historyFilters.value[path] ?? DEFAULT_HISTORY_FILTER
+  if (sameFilter(current, value)) return
+  historyFilters.value = { ...historyFilters.value, [path]: value }
+  persistHistoryFilters()
+  const project = activeGitProject.value
+  if (!project) return
+  project.timeline = []
+  project.timelineLoaded = false
+  project.timelineHasMore = false
+  project.timelineError = ''
+  expandedCommits.value = {}
+  commitDetails.value = {}
+  abortCommitRequests()
+  void refreshTimeline(project, false, false)
+}
+
+const historyEmptyHint = computed(() => {
+  const filter = historyFilter.value
+  if (filter.mode === 'custom' && !filter.refs.length) return '请选择至少一个分支或 tag'
+  if (filter.mode === 'all') return '所有分支都没有可显示的历史'
+  return ''
+})
+
 async function refreshGit(project: Project, showLoading = false) {
   gitRequests.get(project.path)?.controller.abort()
   const controller = new AbortController()
@@ -321,15 +412,41 @@ async function refreshGit(project: Project, showLoading = false) {
     if (seq !== gitRequests.get(project.path)?.seq) return
 
     const previousBranch = project.branch
+    const previousHead = project.headHash
     project.files = Array.isArray(data.changes) ? data.changes as GitFile[] : []
     project.staged = Array.isArray(data.staged) ? data.staged as GitFile[] : []
     project.root = typeof data.root === 'string' ? data.root : null
     project.branch = typeof data.branch === 'string' ? data.branch : null
+    project.headHash = typeof data.headHash === 'string' ? data.headHash : null
+    project.refs = normalizeGitRefs(data.refs)
     project.hasHead = !!data.hasHead
     project.gitNoRepo = data.isRepo === false
     project.gitError = ''
     project.gitFetchedAt = Date.now()
     project.gitLoaded = true
+    ensureHistoryFilter(project.path)
+
+    const hasListedRefs = project.refs.local.length > 0
+      || project.refs.remote.length > 0
+      || project.refs.tags.length > 0
+    if (!project.gitNoRepo && hasListedRefs) {
+      // 引用列表为空也可能是一次临时读取失败，此时先不删除用户选择；
+      // 真正失效的引用会在时间线响应里通过 ignoredRefs 清理。
+      const filter = filterFor(project)
+      const pruned = pruneHistoryFilter(filter, project.refs)
+      if (!sameFilter(filter, pruned)) {
+        historyFilters.value = { ...historyFilters.value, [project.path]: pruned }
+        persistHistoryFilters()
+        if (activePath.value === project.path) {
+          project.timeline = []
+          project.timelineLoaded = false
+          project.timelineHasMore = false
+          expandedCommits.value = {}
+          commitDetails.value = {}
+          abortCommitRequests()
+        }
+      }
+    }
 
     if (previousBranch && previousBranch !== project.branch) {
       project.timeline = []
@@ -340,7 +457,8 @@ async function refreshGit(project: Project, showLoading = false) {
     }
 
     if (activePath.value === project.path) {
-      void refreshTimeline(project, false, project.timelineLoaded)
+      const headChanged = previousHead !== project.headHash
+      void refreshTimeline(project, false, project.timelineLoaded && !headChanged)
       await reconcileSelection()
     }
   } catch (error) {
@@ -381,19 +499,36 @@ async function refreshTimeline(project: Project, loadMore = false, silent = fals
 
   try {
     const skip = loadMore ? project.timeline.length : 0
-    const params = new URLSearchParams({
-      path: project.path,
-      skip: String(skip),
-      limit: '50',
-      scope: historyScope.value,
-    })
-    if (historyScope.value === 'current' && project.branch) params.set('branch', project.branch)
+    const filter = filterFor(project)
+    const params = historyQueryParams(filter, skip, 50)
+    params.set('path', project.path)
 
     const response = await api(`/api/timeline?${params.toString()}`, controller.signal)
     if (seq !== timelineRequests.get(project.path)?.seq) return
     if (!response.ok) throw new Error(await apiErrorText(response))
-    const data = await response.json() as { commits?: TimelineCommit[]; hasMore?: boolean }
+    const data = await response.json() as {
+      commits?: TimelineCommit[]
+      hasMore?: boolean
+      ignoredRefs?: string[]
+    }
     if (seq !== timelineRequests.get(project.path)?.seq) return
+
+    const ignored = Array.isArray(data.ignoredRefs)
+      ? data.ignoredRefs.filter((ref): ref is string => typeof ref === 'string')
+      : []
+    if (ignored.length) {
+      const currentFilter = historyFilters.value[project.path]
+      if (currentFilter && currentFilter.mode === 'custom') {
+        const nextRefs = currentFilter.refs.filter(ref => !ignored.includes(ref))
+        if (nextRefs.length !== currentFilter.refs.length) {
+          historyFilters.value = {
+            ...historyFilters.value,
+            [project.path]: { ...currentFilter, refs: nextRefs },
+          }
+          persistHistoryFilters()
+        }
+      }
+    }
 
     const commits = Array.isArray(data.commits) ? data.commits : []
     if (loadMore) {
@@ -488,17 +623,6 @@ function toggleCommit(commit: TimelineCommit) {
   }
   expandedCommits.value = { ...expandedCommits.value, [commit.hash]: true }
   if (!commitDetails.value[commit.hash]?.data) loadCommitDetail(project, commit)
-}
-
-function onScopeChange(event: Event) {
-  const value = (event.target as HTMLSelectElement).value === 'all' ? 'all' : 'current'
-  historyScope.value = value
-  localStorage.setItem(HISTORY_SCOPE_KEY, value)
-  expandedCommits.value = {}
-  commitDetails.value = {}
-  abortCommitRequests()
-  const project = activeGitProject.value
-  if (project) void refreshTimeline(project, false, false)
 }
 
 function refreshActive(showLoading = true) {
@@ -656,6 +780,7 @@ function addProject(path: string) {
   if (!path) return
   const existing = projects.value.find(project => project.path === path)
   if (existing) {
+    ensureHistoryFilter(existing.path)
     activePath.value = existing.path
     void refreshGit(existing, false)
     return
@@ -663,6 +788,7 @@ function addProject(path: string) {
   const name = path.split('/').filter(Boolean).slice(-1)[0] ?? '项目'
   const project = createProject(path, name)
   projects.value.push(project)
+  ensureHistoryFilter(path)
   terms.value[path] = []
   activePath.value = path
   lastTerms.value[path] = ''
@@ -870,6 +996,87 @@ function terminalStatusText(status: Term['status']) {
 
 function termKey() {
   return `${Date.now()}-${Math.random().toString(16).slice(2, 7)}`
+}
+
+function termDropClass(index: number) {
+  const drag = termDrag.value
+  if (!drag || drag.path !== activePath.value) return ''
+  if (drag.insertion === drag.from || drag.insertion === drag.from + 1) return ''
+  if (drag.insertion === index) return 'drop-before'
+  if (drag.insertion === currentTerms.value.length && index === currentTerms.value.length - 1) return 'drop-after'
+  return ''
+}
+
+function startTermDrag(event: DragEvent, term: Term) {
+  if (renamingTerm.value?.path === term.path && renamingTerm.value?.key === term.key) {
+    event.preventDefault()
+    return
+  }
+  const list = terms.value[term.path] ?? []
+  const from = list.findIndex(item => item.key === term.key)
+  if (from < 0) {
+    event.preventDefault()
+    return
+  }
+  termDrag.value = { path: term.path, key: term.key, from, insertion: from }
+  closeTermMenu()
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', term.key)
+  }
+}
+
+function onTermListDragOver(event: DragEvent) {
+  const drag = termDrag.value
+  if (!drag || drag.path !== activePath.value) return
+  event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+  const list = event.currentTarget as HTMLElement
+  const rects = Array.from(list.querySelectorAll<HTMLElement>('.term-item'), item => {
+    const rect = item.getBoundingClientRect()
+    return { top: rect.top, height: rect.height }
+  })
+  drag.insertion = insertionIndexAtY(rects, event.clientY)
+}
+
+function reorderTerm(path: string, key: string, insertion: number) {
+  const list = terms.value[path]
+  if (!list) return false
+  const from = list.findIndex(item => item.key === key)
+  if (from < 0) return false
+  const next = moveItemToInsertion(list, from, insertion)
+  if (next.every((item, index) => item === list[index])) return false
+  terms.value[path] = next
+  const moved = next.find(item => item.key === key)
+  const position = next.findIndex(item => item.key === key) + 1
+  termOrderAnnouncement.value = `${moved?.label ?? '终端'} 已移动到第 ${position} 位`
+  save()
+  return true
+}
+
+async function moveTermByKeyboard(term: Term, delta: -1 | 1) {
+  const list = terms.value[term.path] ?? []
+  const from = list.findIndex(item => item.key === term.key)
+  if (from < 0) return
+  const target = from + delta
+  if (target < 0 || target >= list.length) return
+  if (!reorderTerm(term.path, term.key, delta < 0 ? from - 1 : from + 2)) return
+  await nextTick()
+  const item = Array.from(document.querySelectorAll<HTMLElement>('.term-item'))
+    .find(element => element.dataset.termKey === term.key)
+  item?.focus()
+}
+
+function onTermListDrop(event: DragEvent) {
+  const drag = termDrag.value
+  if (!drag) return
+  event.preventDefault()
+  if (drag.path === activePath.value) reorderTerm(drag.path, drag.key, drag.insertion)
+  termDrag.value = null
+}
+
+function endTermDrag() {
+  termDrag.value = null
 }
 
 function createTerm(path = activePath.value) {
@@ -1300,6 +1507,27 @@ function resetStackRatio() {
   localStorage.setItem(CHANGES_RATIO_KEY, '45')
 }
 
+async function probeActiveHead() {
+  const project = activeGitProject.value
+  if (!project || document.hidden || project.gitNoRepo || !project.gitLoaded) return
+  if (headProbeInFlight) return
+  headProbeInFlight = true
+  try {
+    const response = await api(`/api/head?path=${encodeURIComponent(project.path)}`)
+    if (!response.ok || activePath.value !== project.path) return
+    const data = await response.json() as { hash?: string | null; branch?: string | null }
+    const hash = typeof data.hash === 'string' ? data.hash : null
+    const branch = typeof data.branch === 'string' ? data.branch : null
+    if (hash !== project.headHash || branch !== project.branch) {
+      await refreshGit(project, false)
+    }
+  } catch {
+    // 轻量探测失败时保持现状，30 秒完整刷新会兜底。
+  } finally {
+    headProbeInFlight = false
+  }
+}
+
 function refreshWhenVisible() {
   if (document.hidden) {
     save()
@@ -1317,6 +1545,7 @@ function saveBeforeLeave() {
 watch(activePath, async path => {
   closeTermMenu()
   cancelRename()
+  ensureHistoryFilter(path)
   activeTerm.value = lastTerms.value[path] ?? (terms.value[path] ?? [])[0]?.key ?? ''
   selection.value = null
   diffData.value = null
@@ -1384,6 +1613,7 @@ function onKeydown(event: KeyboardEvent) {
 
 function cleanup() {
   clearInterval(refreshTimer)
+  clearInterval(headProbeTimer)
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('focus', refreshWhenVisible)
   window.removeEventListener('pagehide', saveBeforeLeave)
@@ -1411,6 +1641,7 @@ onMounted(() => {
   window.addEventListener('focus', refreshWhenVisible)
   window.addEventListener('pagehide', saveBeforeLeave)
   document.addEventListener('visibilitychange', refreshWhenVisible)
+  headProbeTimer = window.setInterval(probeActiveHead, 2_000)
   void restoreWallpaper()
   if (selectedTerm.value) connect(selectedTerm.value)
 })
@@ -1470,10 +1701,11 @@ refreshTimer = window.setInterval(() => {
             <span class="zone-title">提交图</span>
             <span class="zone-count">{{ timeline.length }}</span>
             <span class="zone-spacer"></span>
-            <select class="history-scope-select" :value="historyScope" title="提交图范围" aria-label="提交图范围" @change="onScopeChange">
-              <option value="current">当前分支</option>
-              <option value="all">所有分支</option>
-            </select>
+            <GitBranchFilter
+              :refs="activeGitProject?.refs ?? emptyRefs"
+              :model-value="historyFilter"
+              @update:model-value="setHistoryFilter"
+            />
             <button class="zone-action" type="button" title="刷新提交历史" @click="refreshHistory">↻</button>
           </header>
           <GitHistory
@@ -1485,6 +1717,8 @@ refreshTimer = window.setInterval(() => {
             :expanded="expandedCommits"
             :details="commitDetails"
             :selected-key="selection?.key ?? ''"
+            :first-parent="historyFilter.firstParent"
+            :empty-hint="historyEmptyHint"
             @toggle="toggleCommit"
             @select-file="selectCommitFile"
             @load-more="loadMoreHistory"
@@ -1498,7 +1732,63 @@ refreshTimer = window.setInterval(() => {
         <div class="terminal-pane" v-show="mainView==='terminal'"><div class="terminal-toolbar"><div class="crumb"><span>{{activeProject.name}}</span><span class="slash">/</span><span class="path-text">{{activeProject.path}}</span></div><div class="terminal-actions"><span class="connection" :class="{online:connected}"><i></i>{{connected?'已连接':'未连接'}}</span><button v-if="selectedTerm" class="end-action" @click="endTerm(selectedTerm!)">结束终端</button></div></div><div class="terminal-hosts" :class="{ split: !!activeSplitTermKey }"><div v-for="t in Object.values(terms).flat()" :key="t.key" :ref="el=>t.host=el as HTMLDivElement" class="terminal-host" :class="{ visible: isTermVisible(t), 'primary-pane': activeTerm===t.key }" :style="{ order: activeTerm===t.key ? 0 : 1 }" @focusin="onTerminalFocus(t)" @contextmenu.prevent.stop="openTermMenu($event,t)"></div><div v-if="!currentTerms.length" class="terminal-empty"><span class="prompt">›_</span><h2>从终端开始</h2><p>在 <code>{{activeProject.path}}</code> 中运行 Codex、Git 或其他本机命令。</p><button @click="newTerm">＋ 新建终端</button></div></div><div class="terminal-status"><span><i></i>{{selectedTerm?.status==='connected'?'PTY 已就绪':selectedTerm?.status==='connecting'?'正在连接…':'等待终端'}}</span><span>{{selectedTerm?.label??'无活动终端'}}</span></div></div>
         <DiffPanel v-show="mainView==='diff'" :diff="diffData" :loading="diffLoading" :error="diffError" :title="selection?.commitHash ? selection.file.path : selection?.file.path" :subtitle="selection?.commitHash ? `${selection.commitTitle} · ${selection.commitSubtitle}` : selection?.file.origPath ? `${selection.file.origPath} → ${selection.file.path}` : undefined" @back="closeDiff" @retry="retryDiff" />
       </section>
-      <aside class="term-pane"><div class="pane-heading"><span>终端</span><button class="add-term" title="新建终端" @click="newTerm">＋</button></div><div class="term-list"><div v-for="(t,index) in currentTerms" :key="t.key" class="term-item" :class="{selected:activeTerm===t.key, 'split-pane':activeSplitTermKey===t.key}" role="button" tabindex="0" :aria-label="`${t.label}，${terminalStatusText(t.status)}，第 ${index+1} 个终端`" @click="selectTerm(t)" @keydown.enter.prevent="selectTerm(t)" @keydown.space.prevent="selectTerm(t)" @contextmenu.prevent.stop="openTermMenu($event,t)"><span class="terminal-icon">›_</span><span class="term-copy"><input v-if="renamingTerm?.path===t.path && renamingTerm?.key===t.key" :ref="setRenameInput" v-model="renameValue" class="term-rename-input" aria-label="终端名称" @click.stop @contextmenu.stop @keydown.enter.stop.prevent="commitRename" @keydown.esc.stop.prevent="cancelRename" @blur="commitRename" /><template v-else><TermTitle :label="t.label" :max-graphemes="termTitleDisplayLength" /><small>{{terminalStatusText(t.status)}}</small></template></span><i :class="t.status"></i><span class="term-number">{{String(index+1).padStart(2,'0')}}</span></div></div><button class="new-term-row" @click="newTerm"><span>＋</span> 新建终端</button><div class="term-note"><span class="note-dot"></span>每个终端独立运行<br><span class="note-indent">切换项目不会结束进程</span></div></aside>
+      <aside class="term-pane">
+        <div class="pane-heading">
+          <span>终端</span>
+          <button class="add-term" title="新建终端" @click="newTerm">＋</button>
+        </div>
+        <p class="visually-hidden" aria-live="polite" aria-atomic="true">{{ termOrderAnnouncement }}</p>
+        <div class="term-list" @dragenter="onTermListDragOver" @dragover="onTermListDragOver" @drop="onTermListDrop">
+          <div
+            v-for="(t,index) in currentTerms"
+            :key="t.key"
+            class="term-item"
+            :class="[{selected:activeTerm===t.key, 'split-pane':activeSplitTermKey===t.key, dragging:termDrag?.key===t.key}, termDropClass(index)]"
+            role="button"
+            tabindex="0"
+            :draggable="!(renamingTerm?.path===t.path && renamingTerm?.key===t.key)"
+            :aria-label="`${t.label}，${terminalStatusText(t.status)}，第 ${index+1} 个终端`"
+            :data-term-key="t.key"
+            aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
+            @click="selectTerm(t)"
+            @keydown.enter.prevent="selectTerm(t)"
+            @keydown.space.prevent="selectTerm(t)"
+            @keydown.alt.up.prevent.stop="moveTermByKeyboard(t, -1)"
+            @keydown.alt.down.prevent.stop="moveTermByKeyboard(t, 1)"
+            @contextmenu.prevent.stop="openTermMenu($event,t)"
+            @dragstart="startTermDrag($event, t)"
+            @dragend="endTermDrag"
+          >
+            <span class="terminal-icon">›_</span>
+            <span class="term-copy">
+              <input
+                v-if="renamingTerm?.path===t.path && renamingTerm?.key===t.key"
+                :ref="setRenameInput"
+                v-model="renameValue"
+                class="term-rename-input"
+                aria-label="终端名称"
+                @click.stop
+                @contextmenu.stop
+                @keydown.enter.stop.prevent="commitRename"
+                @keydown.esc.stop.prevent="cancelRename"
+                @blur="commitRename"
+              />
+              <template v-else>
+                <TermTitle :label="t.label" :max-graphemes="termTitleDisplayLength" />
+                <small>{{terminalStatusText(t.status)}}</small>
+              </template>
+            </span>
+            <span class="term-grip" title="拖动调整顺序" aria-hidden="true">⠿</span>
+            <i :class="t.status"></i>
+            <span class="term-number">{{String(index+1).padStart(2,'0')}}</span>
+          </div>
+        </div>
+        <button class="new-term-row" @click="newTerm"><span>＋</span> 新建终端</button>
+        <div class="term-note">
+          <span class="note-dot"></span>每个终端独立运行<br>
+          <span class="note-indent">切换项目不会结束进程</span>
+        </div>
+      </aside>
     </section>
     <section v-else class="no-project"><div class="welcome-mark">⌘</div><h1>先打开一个文件夹</h1><p>选择本机项目目录。终端将在该目录中启动，Git 变更也会显示在工作区。</p><button class="primary" :disabled="folderBusy" @click="openPicker">{{ folderBusy ? '正在等待系统选择…' : '打开文件夹' }}</button><div class="home-hint">仅限 <code>$HOME</code> 内的目录</div><template v-if="REQUIRE_PAIRING"><label class="home-code-label" for="home-code">服务配对码</label><input id="home-code" v-model="code" class="home-code" type="password" placeholder="粘贴服务启动时显示的配对码"></template></section>
     <div v-if="settings" class="modal-backdrop" @click.self="settings=false"><section class="folder-modal"><header><div><h2>设置</h2><p>终端显示、毛玻璃与默认文件夹</p></div><button class="modal-close" @click="settings=false">×</button></header><div class="setting-row"><div class="setting-copy"><label for="terminal-title-display-length">终端标题最多显示</label><p id="terminal-title-display-hint">终端列表左侧名称的最大字符数，超出部分隐藏</p></div><div class="setting-number"><input id="terminal-title-display-length" :value="termTitleDisplayLengthDraft" type="number" :min="MIN_TERMINAL_TITLE_DISPLAY_LENGTH" :max="MAX_TERMINAL_TITLE_DISPLAY_LENGTH" step="1" inputmode="numeric" aria-describedby="terminal-title-display-hint" @input="onTermTitleDisplayLengthInput" @blur="commitTermTitleDisplayLength" @keydown.enter.stop.prevent="commitTermTitleDisplayLength" /><span>个字符</span></div></div><div class="setting-row wallpaper-row"><div class="setting-copy"><span class="setting-label">终端壁纸</span><p>选择本机图片后，终端与各侧边栏会变成半透明毛玻璃；图片仅保存在当前浏览器。</p><div class="wallpaper-actions"><button type="button" class="wallpaper-pick" :disabled="wallpaperBusy" @click="openWallpaperPicker">{{ wallpaperBusy ? '处理中…' : hasWallpaper ? '更换壁纸' : '选择壁纸' }}</button><button v-if="hasWallpaper" type="button" class="wallpaper-remove" :disabled="wallpaperBusy" @click="clearWallpaper">移除</button></div><p v-if="wallpaperError" class="wallpaper-error" role="alert">{{ wallpaperError }}</p></div><div class="wallpaper-preview" :class="{ 'has-image': hasWallpaper }" :title="wallpaperName || '未选择壁纸'"><img v-if="hasWallpaper" :src="wallpaperUrl" alt="当前壁纸预览" /><span v-else>未选择</span></div><input ref="wallpaperInput" type="file" :accept="WALLPAPER_ACCEPT" hidden @change="onWallpaperFileChange" /></div><div class="setting-row glass-row"><div class="setting-copy"><label for="wallpaper-transparency">遮罩透明度</label><p id="wallpaper-transparency-hint">越高壁纸越明显，过高可能影响文字可读性</p></div><div class="glass-slider"><input id="wallpaper-transparency" type="range" :min="MIN_GLASS_TRANSPARENCY" :max="MAX_GLASS_TRANSPARENCY" step="1" :value="wallpaperTransparency" aria-describedby="wallpaper-transparency-hint" @input="onGlassTransparencyInput" /><output for="wallpaper-transparency">{{ wallpaperTransparency }}%</output></div></div><div class="setting-row glass-row"><div class="setting-copy"><label for="wallpaper-blur">高斯模糊</label><p id="wallpaper-blur-hint">面板背景的高斯模糊半径，数值越大越朦胧</p></div><div class="glass-slider"><input id="wallpaper-blur" type="range" :min="MIN_GLASS_BLUR" :max="MAX_GLASS_BLUR" step="1" :value="wallpaperBlur" aria-describedby="wallpaper-blur-hint" @input="onGlassBlurInput" /><output for="wallpaper-blur">{{ wallpaperBlur }} px</output></div></div><div class="setting-row default-folder-row"><div class="setting-copy"><span class="setting-label">默认文件夹</span><p>顶部和欢迎页的“打开文件夹”会从这里开始；仅限 $HOME 内的目录。</p><code class="default-folder-path" :title="defaultFolder || '$HOME'">{{ defaultFolder || '$HOME' }}</code></div><div class="default-folder-actions"><button type="button" class="default-folder-pick" :disabled="folderBusy" @click="pickDefaultFolder">{{ folderBusy ? '等待选择…' : '选择文件夹…' }}</button><button v-if="defaultFolder" type="button" class="link-button" @click="saveDefaultFolder('')">恢复为 $HOME</button></div></div></section></div>

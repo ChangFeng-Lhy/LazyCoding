@@ -84,3 +84,33 @@ test('placeholder keeps the parent commit lane count and highlights the node lan
   assert.equal(placeholder.paths[0].strokeWidth, 3)
   assert.equal(placeholder.paths[1].strokeWidth, 1)
 })
+
+test('first-parent graph hides side-branch lanes but keeps merge markers', () => {
+  const models = buildHistoryGraph([
+    commit('m', ['a', 'b'], [{ kind: 'head', name: 'main' }]),
+    commit('a', ['base']),
+    commit('base', []),
+  ], { firstParent: true })
+
+  assert.equal(models.length, 3)
+  assert.deepEqual(models[0].graphParents, ['a'])
+  assert.equal(models[0].hiddenParentCount, 1)
+  assert.deepEqual(models[0].outputSwimlanes.map(node => node.id), ['a'])
+  assert.equal(models[0].hiddenParentCount, models[0].commit.parents.length - models[0].graphParents.length)
+
+  const rendered = renderHistoryGraph(models[0])
+  assert.equal(rendered.width, SWIMLANE_WIDTH * 2)
+  assert.equal(rendered.circles.length, 3)
+  assert.equal(rendered.circles[0].kind, 'head-outer')
+  assert.equal(rendered.circles[2].kind, 'hidden-parent')
+  assert.ok(!rendered.paths.some(path => path.d.includes('b')))
+  assert.equal(models[1].hiddenParentCount, 0)
+
+  // 第二父提交即便出现在列表中，也不与前一个 merge 产生连通路径。
+  const withSideBranch = buildHistoryGraph([
+    commit('m', ['a', 'b'], [{ kind: 'head', name: 'main' }]),
+    commit('b', ['base']),
+  ], { firstParent: true })
+  assert.deepEqual(withSideBranch[0].outputSwimlanes.map(node => node.id), ['a'])
+  assert.equal(withSideBranch[1].inputSwimlanes.some(node => node.id === 'b'), false)
+})

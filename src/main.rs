@@ -16,7 +16,7 @@ use ashpd::{
 };
 use axum::{
     Json, Router,
-    extract::{Query, State},
+    extract::{Query, RawQuery, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -31,6 +31,7 @@ use crate::{
     session::{SessionManager, ShellSpec},
     ws::{AppState, websocket_handler},
 };
+use url::form_urlencoded;
 
 #[derive(Parser)]
 #[command(about = "仅本机访问的浏览器终端")]
@@ -81,6 +82,7 @@ async fn main() -> Result<()> {
         .route("/api/git/diff", get(git::git_diff))
         .route("/api/commit/file", get(git::git_commit_file))
         .route("/api/timeline", get(git_timeline))
+        .route("/api/head", get(git::git_head))
         .route("/api/commit", get(git_commit))
         .fallback_service(ServeDir::new(&args.web_root).append_index_html_on_directories(true))
         .with_state(state);
@@ -268,6 +270,8 @@ struct TimelineQuery {
     limit: Option<usize>,
     scope: Option<String>,
     branch: Option<String>,
+    #[serde(rename = "firstParent")]
+    first_parent: Option<String>,
 }
 
 type ApiError = (StatusCode, Json<Value>);
@@ -323,6 +327,101 @@ fn resolve_timeline_revision(path: &str, reference: Option<&str>) -> Result<Stri
     Ok(revision)
 }
 
+fn current_branch(path: &str) -> Option<String> {
+    let output = git::run_git(
+        std::path::Path::new(path),
+        &["symbolic-ref", "--short", "-q", "HEAD"],
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+fn parse_repeated_refs(raw: Option<&str>) -> Vec<String> {
+    let mut refs: Vec<String> = raw
+        .map(|raw| {
+            form_urlencoded::parse(raw.as_bytes())
+                .filter(|(key, _)| key == "ref")
+                .map(|(_, value)| value.into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    refs.retain(|value| !value.is_empty());
+    refs.sort();
+    refs.dedup();
+    refs
+}
+
+struct TimelineSpec<'a> {
+    scope: &'a str,
+    first_parent: bool,
+    skip: usize,
+    limit: usize,
+    revision: Option<&'a str>,
+    refs: &'a [String],
+    branch: Option<&'a str>,
+}
+
+fn timeline_decoration_args(scope: &str, refs: &[String], branch: Option<&str>) -> Vec<String> {
+    let mut args = Vec::new();
+    match scope {
+        "custom" => {
+            for item in refs {
+                if item != "HEAD" {
+                    args.push(format!("--decorate-refs={item}"));
+                }
+            }
+        }
+        "current" => {
+            if let Some(branch) = branch {
+                args.push(format!("--decorate-refs=refs/heads/{branch}"));
+            }
+        }
+        "branches" => {
+            args.push("--decorate-refs=refs/heads/*".to_string());
+            args.push("--decorate-refs=refs/remotes/*".to_string());
+            args.push("--decorate-refs-exclude=refs/remotes/*/HEAD".to_string());
+        }
+        _ => {}
+    }
+    args.push("--decorate-refs=HEAD".to_string());
+    args
+}
+
+fn timeline_args(spec: TimelineSpec<'_>) -> Vec<String> {
+    let mut args = vec![
+        "log".to_string(),
+        "--topo-order".to_string(),
+        format!("--skip={}", spec.skip),
+        format!("--max-count={}", spec.limit + 1),
+        "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%B%x00".to_string(),
+    ];
+    if spec.first_parent {
+        args.push("--first-parent".to_string());
+    }
+    if spec.scope != "all" {
+        args.extend(timeline_decoration_args(spec.scope, spec.refs, spec.branch));
+    }
+    match spec.scope {
+        "branches" => {
+            args.push("--branches".to_string());
+            args.push("--remotes".to_string());
+        }
+        "all" => args.push("--all".to_string()),
+        "current" => {
+            if let Some(revision) = spec.revision {
+                args.push(revision.to_string());
+            }
+        }
+        "custom" => args.extend(spec.refs.iter().cloned()),
+        _ => {}
+    }
+    args
+}
+
 fn parse_timeline_records(stdout: &[u8]) -> Result<Vec<Value>, String> {
     let mut commits = Vec::new();
     for record in stdout
@@ -371,6 +470,7 @@ async fn git_timeline(
     State(state): State<ws::AppState>,
     headers: HeaderMap,
     Query(query): Query<TimelineQuery>,
+    RawQuery(raw_query): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
     if !authorized(&headers, &state.token) {
         return Err(api_error(StatusCode::UNAUTHORIZED, "配对码无效"));
@@ -389,24 +489,75 @@ async fn git_timeline(
 
     let skip = query.skip.unwrap_or(0).min(1_000_000);
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
-    let scope = query.scope.as_deref().unwrap_or("current");
-    if !matches!(scope, "current" | "all") {
+    let first_parent = query
+        .first_parent
+        .as_deref()
+        .is_some_and(|value| matches!(value, "1" | "true" | "yes" | "on"));
+    let requested_refs = parse_repeated_refs(raw_query.as_deref());
+    let mut scope = query.scope.as_deref().unwrap_or("current").to_string();
+    if !requested_refs.is_empty() {
+        scope = "custom".to_string();
+    }
+    if !matches!(scope.as_str(), "current" | "custom" | "branches" | "all") {
         return Err(api_error(StatusCode::BAD_REQUEST, "不支持的时间线范围"));
     }
 
-    let mut args = vec![
-        "log".to_string(),
-        "--topo-order".to_string(),
-        format!("--skip={skip}"),
-        format!("--max-count={}", limit + 1),
-        "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%B%x00".to_string(),
-    ];
-    if scope == "all" {
-        args.insert(1, "--all".to_string());
-    } else {
-        let revision = resolve_timeline_revision(path, query.branch.as_deref())?;
-        args.push(revision);
+    let mut refs = Vec::new();
+    let mut ignored_refs = Vec::new();
+    if scope == "custom" {
+        if requested_refs.is_empty() {
+            return Ok(Json(json!({
+                "commits": [],
+                "hasMore": false,
+                "skip": skip,
+                "limit": limit,
+                "scope": scope,
+                "refs": refs,
+                "ignoredRefs": ignored_refs,
+                "firstParent": first_parent,
+            })));
+        }
+        let known = git::known_ref_names(std::path::Path::new(path));
+        for item in &requested_refs {
+            if item == "HEAD" || known.contains(item) {
+                refs.push(item.clone());
+            } else {
+                ignored_refs.push(item.clone());
+            }
+        }
+        if refs.is_empty() {
+            return Ok(Json(json!({
+                "commits": [],
+                "hasMore": false,
+                "skip": skip,
+                "limit": limit,
+                "scope": scope,
+                "refs": refs,
+                "ignoredRefs": ignored_refs,
+                "firstParent": first_parent,
+            })));
+        }
     }
+
+    let revision = if scope == "current" {
+        Some(resolve_timeline_revision(path, query.branch.as_deref())?)
+    } else {
+        None
+    };
+    let branch = if scope == "current" {
+        current_branch(path)
+    } else {
+        None
+    };
+    let args = timeline_args(TimelineSpec {
+        scope: &scope,
+        first_parent,
+        skip,
+        limit,
+        revision: revision.as_deref(),
+        refs: &refs,
+        branch: branch.as_deref(),
+    });
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = git::run_git(std::path::Path::new(path), &arg_refs).map_err(|error| {
         api_error(
@@ -419,6 +570,7 @@ async fn git_timeline(
         if stderr.contains("does not have any commits yet")
             || stderr.contains("bad default revision")
             || stderr.contains("unknown revision")
+            || stderr.contains("bad revision")
         {
             return Ok(Json(json!({
                 "commits": [],
@@ -426,6 +578,9 @@ async fn git_timeline(
                 "skip": skip,
                 "limit": limit,
                 "scope": scope,
+                "refs": refs,
+                "ignoredRefs": ignored_refs,
+                "firstParent": first_parent,
             })));
         }
         return Err(git_output_error(
@@ -445,6 +600,9 @@ async fn git_timeline(
         "skip": skip,
         "limit": limit,
         "scope": scope,
+        "refs": refs,
+        "ignoredRefs": ignored_refs,
+        "firstParent": first_parent,
     })))
 }
 
@@ -711,5 +869,92 @@ mod tests {
         assert_eq!(refs[0], json!({"kind": "head", "name": "main"}));
         assert_eq!(refs[1], json!({"kind": "remote", "name": "origin/main"}));
         assert_eq!(refs[2], json!({"kind": "tag", "name": "v2"}));
+    }
+
+    #[test]
+    fn parses_repeated_ref_parameters() {
+        let refs = parse_repeated_refs(Some(
+            "ref=refs%2Fheads%2Fmain&ref=refs%2Fheads%2Ffeature&ref=refs%2Fheads%2Fmain&scope=custom",
+        ));
+        assert_eq!(refs, vec!["refs/heads/feature", "refs/heads/main"]);
+        assert!(parse_repeated_refs(None).is_empty());
+    }
+
+    #[test]
+    fn custom_timeline_args_filter_decorations_and_keep_first_parent() {
+        let refs = vec!["refs/heads/main".to_string(), "refs/tags/v1".to_string()];
+        let args = timeline_args(TimelineSpec {
+            scope: "custom",
+            first_parent: true,
+            skip: 50,
+            limit: 50,
+            revision: None,
+            refs: &refs,
+            branch: None,
+        });
+        assert!(args.iter().any(|arg| arg == "--first-parent"));
+        assert!(
+            args.iter()
+                .any(|arg| arg == "--decorate-refs=refs/heads/main")
+        );
+        assert!(args.iter().any(|arg| arg == "--decorate-refs=refs/tags/v1"));
+        assert!(args.iter().any(|arg| arg == "--decorate-refs=HEAD"));
+        assert!(args.iter().any(|arg| arg == "--skip=50"));
+        assert!(args.iter().any(|arg| arg == "--max-count=51"));
+        assert!(!args.iter().any(|arg| arg == "--all"));
+    }
+
+    #[test]
+    fn all_branches_uses_branches_and_remotes_without_tags() {
+        let args = timeline_args(TimelineSpec {
+            scope: "branches",
+            first_parent: false,
+            skip: 0,
+            limit: 50,
+            revision: None,
+            refs: &[],
+            branch: None,
+        });
+        assert!(args.iter().any(|arg| arg == "--branches"));
+        assert!(args.iter().any(|arg| arg == "--remotes"));
+        assert!(!args.iter().any(|arg| arg == "--all"));
+        assert!(
+            args.iter()
+                .any(|arg| arg == "--decorate-refs-exclude=refs/remotes/*/HEAD")
+        );
+        assert!(args.iter().any(|arg| arg == "--decorate-refs=HEAD"));
+    }
+
+    #[test]
+    fn current_scope_only_decorates_the_current_branch() {
+        let args = timeline_args(TimelineSpec {
+            scope: "current",
+            first_parent: false,
+            skip: 0,
+            limit: 50,
+            revision: Some("abc123"),
+            refs: &[],
+            branch: Some("main"),
+        });
+        assert!(
+            args.iter()
+                .any(|arg| arg == "--decorate-refs=refs/heads/main")
+        );
+        assert!(args.iter().any(|arg| arg == "abc123"));
+    }
+
+    #[test]
+    fn all_scope_keeps_all_decorations() {
+        let args = timeline_args(TimelineSpec {
+            scope: "all",
+            first_parent: false,
+            skip: 0,
+            limit: 50,
+            revision: None,
+            refs: &[],
+            branch: None,
+        });
+        assert!(args.iter().any(|arg| arg == "--all"));
+        assert!(!args.iter().any(|arg| arg.starts_with("--decorate-refs")));
     }
 }

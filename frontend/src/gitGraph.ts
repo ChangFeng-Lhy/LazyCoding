@@ -23,9 +23,16 @@ export type ColoredRef = TimelineRef & {
 export type HistoryGraphModel = {
   commit: TimelineCommit
   kind: 'head' | 'node'
+  graphParents: string[]
+  hiddenParentCount: number
   inputSwimlanes: GraphNode[]
   outputSwimlanes: GraphNode[]
   refs: ColoredRef[]
+}
+
+export type BuildHistoryGraphOptions = {
+  /** first-parent 模式只画第一父泳道，侧分支父提交用 hiddenParentCount 标记。 */
+  firstParent?: boolean
 }
 
 export type GraphPath = {
@@ -42,7 +49,7 @@ export type GraphCircle = {
   strokeWidth: number
   color?: string
   fill?: string
-  kind: 'head-outer' | 'head-inner' | 'merge-outer' | 'merge-inner' | 'node'
+  kind: 'head-outer' | 'head-inner' | 'merge-outer' | 'merge-inner' | 'node' | 'hidden-parent'
   dashed?: boolean
 }
 
@@ -109,22 +116,26 @@ export function graphNodeIndex(model: HistoryGraphModel) {
   return circleIndex(model)
 }
 
-export function buildHistoryGraph(commits: TimelineCommit[]): HistoryGraphModel[] {
+export function buildHistoryGraph(
+  commits: TimelineCommit[],
+  options: BuildHistoryGraphOptions = {},
+): HistoryGraphModel[] {
   let colorIndex = -1
   const models: HistoryGraphModel[] = []
   const byHash = new Map(commits.map(commit => [commit.hash, commit]))
 
   for (const commit of commits) {
+    const graphParents = options.firstParent ? commit.parents.slice(0, 1) : commit.parents
     const inputSwimlanes = cloneNodes(models[models.length - 1]?.outputSwimlanes ?? [])
     const outputSwimlanes: GraphNode[] = []
     let firstParentAdded = false
 
-    if (commit.parents.length > 0) {
+    if (graphParents.length > 0) {
       for (const node of inputSwimlanes) {
         if (node.id === commit.hash) {
           if (!firstParentAdded) {
             outputSwimlanes.push({
-              id: commit.parents[0]!,
+              id: graphParents[0]!,
               color: getLabelColor(commit) ?? node.color,
             })
             firstParentAdded = true
@@ -135,8 +146,8 @@ export function buildHistoryGraph(commits: TimelineCommit[]): HistoryGraphModel[
       }
     }
 
-    for (let index = firstParentAdded ? 1 : 0; index < commit.parents.length; index += 1) {
-      const parent = commit.parents[index]!
+    for (let index = firstParentAdded ? 1 : 0; index < graphParents.length; index += 1) {
+      const parent = graphParents[index]!
       let color: string | undefined
       if (index === 0) {
         color = getLabelColor(commit)
@@ -172,6 +183,8 @@ export function buildHistoryGraph(commits: TimelineCommit[]): HistoryGraphModel[
     models.push({
       commit,
       kind: commit.refs.some(ref => ref.kind === 'head') ? 'head' : 'node',
+      graphParents,
+      hiddenParentCount: commit.parents.length - graphParents.length,
       inputSwimlanes,
       outputSwimlanes,
       refs,
@@ -249,8 +262,8 @@ export function renderHistoryGraph(model: HistoryGraphModel): RenderedGraph {
     }
   }
 
-  for (let index = 1; index < commit.parents.length; index += 1) {
-    const parentOutputIndex = findLastIndex(outputSwimlanes, commit.parents[index]!)
+  for (let index = 1; index < model.graphParents.length; index += 1) {
+    const parentOutputIndex = findLastIndex(outputSwimlanes, model.graphParents[index]!)
     if (parentOutputIndex === -1) continue
     const color = outputSwimlanes[parentOutputIndex]!.color
     paths.push(path(
@@ -262,7 +275,7 @@ export function renderHistoryGraph(model: HistoryGraphModel): RenderedGraph {
   if (inputIndex !== -1) {
     paths.push(verticalPath(SWIMLANE_WIDTH * (nodeIndex + 1), 0, SWIMLANE_HEIGHT / 2, inputSwimlanes[inputIndex]!.color))
   }
-  if (commit.parents.length > 0) {
+  if (model.graphParents.length > 0) {
     paths.push(verticalPath(SWIMLANE_WIDTH * (nodeIndex + 1), SWIMLANE_HEIGHT / 2, SWIMLANE_HEIGHT, nodeColor))
   }
 
@@ -274,6 +287,19 @@ export function renderHistoryGraph(model: HistoryGraphModel): RenderedGraph {
     circles.push(circle(nodeIndex, CIRCLE_RADIUS - 1, CIRCLE_STROKE_WIDTH, 'merge-inner', nodeColor, nodeColor))
   } else {
     circles.push(circle(nodeIndex, CIRCLE_RADIUS + 1, CIRCLE_STROKE_WIDTH, 'node', nodeColor, nodeColor))
+  }
+
+  if (model.hiddenParentCount > 0) {
+    circles.push({
+      cx: SWIMLANE_WIDTH * (nodeIndex + 1) + 8,
+      cy: 4,
+      r: 2,
+      strokeWidth: 1,
+      color: nodeColor,
+      fill: 'none',
+      kind: 'hidden-parent',
+      dashed: true,
+    })
   }
 
   return {

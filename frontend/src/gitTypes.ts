@@ -51,4 +51,26 @@ export type CommitDetailState = {
   data: CommitDetail | null
 }
 
-export type HistoryScope = 'current' | 'all'
+export type GitRefKind = 'branch' | 'remote' | 'tag'
+
+export type GitRef = {
+  name: string
+  fullName: string
+  kind: GitRefKind
+  current: boolean
+}
+
+export type GitRefs = {
+  local: GitRef[]
+  remote: GitRef[]
+  tags: GitRef[]
+}
+
+export type HistoryMode = 'current' | 'all' | 'custom'
+
+export type HistoryFilter = {
+  mode: HistoryMode
+  /** 自定义模式下选中的完整引用名，例如 refs/heads/main。 */
+  refs: string[]
+  firstParent: boolean
+}

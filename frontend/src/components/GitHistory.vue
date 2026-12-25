@@ -21,6 +21,8 @@ const props = defineProps<{
   expanded: Record<string, boolean>
   details: Record<string, CommitDetailState>
   selectedKey: string
+  firstParent: boolean
+  emptyHint: string
 }>()
 
 const emit = defineEmits<{
@@ -38,7 +40,7 @@ type HistoryRow = {
 }
 
 const rows = computed<HistoryRow[]>(() => {
-  const models = buildHistoryGraph(props.commits)
+  const models = buildHistoryGraph(props.commits, { firstParent: props.firstParent })
   return models.map(model => {
     const graph = renderHistoryGraph(model)
     const childPlaceholder = renderGraphPlaceholder(model.outputSwimlanes, graphNodeIndex(model))
@@ -51,12 +53,15 @@ const rows = computed<HistoryRow[]>(() => {
   })
 })
 
-function commitTitle(commit: TimelineCommit) {
+function commitTitle(commit: TimelineCommit, hiddenParentCount = 0) {
   const parts = [
     `${commit.short} · ${commit.subject}`,
     `${commit.author} <${commit.email}>`,
     commit.date,
   ]
+  if (hiddenParentCount > 0) {
+    parts.push('', `仅第一父提交：已隐藏 ${hiddenParentCount} 个侧分支父提交`)
+  }
   if (commit.body?.trim()) parts.push('', commit.body.trim())
   return parts.join('\n')
 }
@@ -137,7 +142,7 @@ function onCommitKeydown(event: KeyboardEvent, commit: TimelineCommit) {
     </div>
     <div v-else-if="!commits.length" class="history-state">
       <strong>暂无提交记录</strong>
-      <p>当前分支还没有可显示的历史</p>
+      <p>{{ emptyHint || '当前分支还没有可显示的历史' }}</p>
     </div>
 
     <div v-else class="history-list" :class="{ under: loading }">
@@ -147,7 +152,7 @@ function onCommitKeydown(event: KeyboardEvent, commit: TimelineCommit) {
           :class="{ expanded: expanded[row.model.commit.hash], current: row.model.kind === 'head' }"
           role="button"
           tabindex="0"
-          :title="commitTitle(row.model.commit)"
+          :title="commitTitle(row.model.commit, row.model.hiddenParentCount)"
           :aria-expanded="!!expanded[row.model.commit.hash]"
           @click="emit('toggle', row.model.commit)"
           @keydown="onCommitKeydown($event, row.model.commit)"
