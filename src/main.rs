@@ -2,19 +2,30 @@ mod git;
 mod session;
 mod ws;
 
-use std::{io::Read, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    io::Read,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result};
+use ashpd::{
+    Error as AshpdError,
+    desktop::{ResponseError, file_chooser::SelectedFiles},
+};
 use axum::{
     Json, Router,
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
-    routing::get,
+    response::{IntoResponse, Response},
+    routing::{get, post},
 };
 use clap::Parser;
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, process::Command};
 use tower_http::services::ServeDir;
+use url::Url;
 
 use crate::{
     session::{SessionManager, ShellSpec},
@@ -65,7 +76,7 @@ async fn main() -> Result<()> {
 
     let app = Router::new()
         .route("/ws", get(websocket_handler))
-        .route("/api/folders", get(folders))
+        .route("/api/pick-folder", post(pick_folder))
         .route("/api/git", get(git::git_status))
         .route("/api/git/diff", get(git::git_diff))
         .route("/api/commit/file", get(git::git_commit_file))
@@ -101,7 +112,7 @@ fn random_token() -> Result<String> {
 }
 
 #[derive(serde::Deserialize)]
-struct FolderQuery {
+struct PickFolderRequest {
     path: Option<PathBuf>,
 }
 
@@ -112,37 +123,142 @@ pub(crate) fn authorized(headers: &HeaderMap, token: &str) -> bool {
     headers.get("x-pairing-code").and_then(|v| v.to_str().ok()) == Some(token)
 }
 
-async fn folders(
+enum PickOutcome {
+    Selected(PathBuf),
+    Cancelled,
+}
+
+async fn pick_folder(
     State(state): State<ws::AppState>,
     headers: HeaderMap,
-    Query(query): Query<FolderQuery>,
-) -> Result<Json<Value>, StatusCode> {
+    Json(request): Json<PickFolderRequest>,
+) -> Result<Response, ApiError> {
     if !authorized(&headers, &state.token) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(api_error(StatusCode::UNAUTHORIZED, "配对码无效"));
     }
-    let requested = query.path.unwrap_or_else(|| state.home.clone());
-    let path = requested
-        .canonicalize()
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    if !path.starts_with(&state.home) || !path.is_dir() {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let mut entries = Vec::new();
-    for entry in std::fs::read_dir(&path)
-        .map_err(|_| StatusCode::FORBIDDEN)?
-        .flatten()
-    {
-        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !name.starts_with('.') {
-                entries.push(json!({"name": name, "path": entry.path()}));
+
+    let start = request
+        .path
+        .and_then(|path| path.canonicalize().ok())
+        .filter(|path| path.starts_with(&state.home) && path.is_dir())
+        .unwrap_or_else(|| state.home.clone());
+
+    let outcome = match open_portal_folder(&start).await {
+        Ok(outcome) => outcome,
+        Err(portal_error) => match open_command_folder(&start).await {
+            Ok(outcome) => outcome,
+            Err(command_error) => {
+                return Err(api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("系统未提供文件夹选择器：{portal_error}；{command_error}"),
+                ));
             }
-        }
+        },
+    };
+
+    let PickOutcome::Selected(path) = outcome else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+    let path = path
+        .canonicalize()
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "所选文件夹无法访问"))?;
+    if !path.starts_with(&state.home) || !path.is_dir() {
+        return Err(api_error(StatusCode::FORBIDDEN, "只能选择主目录内的文件夹"));
     }
-    entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    Ok(Json(
-        json!({"path": path, "parent": (path != state.home).then(|| path.parent()).flatten(), "entries": entries}),
-    ))
+    let Some(path) = path.to_str() else {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "文件夹路径不是有效的 UTF-8",
+        ));
+    };
+    Ok(Json(json!({ "path": path })).into_response())
+}
+
+async fn open_portal_folder(start: &Path) -> Result<PickOutcome, String> {
+    let request = SelectedFiles::open_file()
+        .title("选择文件夹")
+        .accept_label("选择")
+        .modal(true)
+        .multiple(false)
+        .directory(true)
+        .current_folder(start)
+        .map_err(|error| format!("XDG Portal 参数无效：{error}"))?
+        .send()
+        .await
+        .map_err(|error| format!("XDG Portal 不可用：{error}"))?;
+
+    let selected = match request.response() {
+        Ok(selected) => selected,
+        Err(AshpdError::Response(ResponseError::Cancelled | ResponseError::Other)) => {
+            return Ok(PickOutcome::Cancelled);
+        }
+        Err(error) => return Err(format!("XDG Portal 返回失败：{error}")),
+    };
+
+    let Some(uri) = selected.uris().first() else {
+        return Ok(PickOutcome::Cancelled);
+    };
+    let path = Url::parse(uri.as_str())
+        .ok()
+        .and_then(|url| url.to_file_path().ok())
+        .ok_or_else(|| format!("无法解析所选路径：{uri}"))?;
+    Ok(PickOutcome::Selected(path))
+}
+
+async fn open_command_folder(start: &Path) -> Result<PickOutcome, String> {
+    let mut failures = Vec::new();
+
+    match Command::new("zenity")
+        .arg("--file-selection")
+        .arg("--directory")
+        .arg("--title=选择文件夹")
+        .arg(format!("--filename={}/", start.display()))
+        .output()
+        .await
+    {
+        Ok(output) => return command_outcome("zenity", output),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            failures.push("zenity 未安装".to_string());
+        }
+        Err(error) => failures.push(format!("zenity 无法启动：{error}")),
+    }
+
+    match Command::new("kdialog")
+        .arg("--getexistingdirectory")
+        .arg(start)
+        .arg("--title")
+        .arg("选择文件夹")
+        .output()
+        .await
+    {
+        Ok(output) => return command_outcome("kdialog", output),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            failures.push("kdialog 未安装".to_string());
+        }
+        Err(error) => failures.push(format!("kdialog 无法启动：{error}")),
+    }
+
+    Err(failures.join("；"))
+}
+
+fn command_outcome(name: &str, output: std::process::Output) -> Result<PickOutcome, String> {
+    if output.status.success() {
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if path.is_empty() {
+            return Err(format!("{name} 未返回文件夹路径"));
+        }
+        return Ok(PickOutcome::Selected(PathBuf::from(path)));
+    }
+    let code = output.status.code().unwrap_or(-1);
+    if code == 1 {
+        return Ok(PickOutcome::Cancelled);
+    }
+    let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Err(if detail.is_empty() {
+        format!("{name} 退出状态 {code}")
+    } else {
+        format!("{name}：{detail}")
+    })
 }
 
 #[derive(serde::Deserialize)]
