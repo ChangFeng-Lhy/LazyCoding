@@ -622,6 +622,15 @@
   color: #d7dfdc;
 }
 
+.sc-group-head[aria-disabled="true"] {
+  cursor: default;
+}
+
+.sc-group-head[aria-disabled="true"]:hover {
+  background: transparent;
+  color: #9eaaa8;
+}
+
 .sc-chevron {
   flex: none;
   width: 12px;

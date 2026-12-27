@@ -24,12 +24,32 @@ pub enum EndpointKind {
     Lan,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Http,
+    Https,
+}
+
+impl Transport {
+    pub fn scheme(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+        }
+    }
+
+    pub fn is_https(self) -> bool {
+        self == Self::Https
+    }
+}
+
 pub struct Runtime {
     pub pairing: PairingManager,
     pub sessions: Arc<SessionManager>,
     pub home: PathBuf,
     pub config_dir: PathBuf,
-    pub tls: Arc<TlsMaterial>,
+    pub tls: Option<Arc<TlsMaterial>>,
+    pub transport: Transport,
     pub lan: Arc<LanRuntime>,
     pub local_port: u16,
     pub dev_port: u16,
@@ -108,7 +128,8 @@ impl Runtime {
         sessions: Arc<SessionManager>,
         home: PathBuf,
         config_dir: PathBuf,
-        tls: Arc<TlsMaterial>,
+        tls: Option<Arc<TlsMaterial>>,
+        transport: Transport,
         local_port: u16,
         dev_port: u16,
         web_root: PathBuf,
@@ -119,6 +140,7 @@ impl Runtime {
             home,
             config_dir,
             tls,
+            transport,
             lan: Arc::new(LanRuntime::new(false)),
             local_port,
             dev_port,

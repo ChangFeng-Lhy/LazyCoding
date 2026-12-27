@@ -3,9 +3,16 @@ set -Eeuo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 APP_PORT="${MYSERVER_APP_PORT:-8888}"
+SCHEME="http"
+case "${MYSERVER_HTTPS:-}" in
+  1|true|TRUE|yes|YES|on|ON) SCHEME="https" ;;
+esac
 BACKEND_PORT=3000
 BACKEND_PID=""
 FRONTEND_PID=""
+BACKEND_LOG="$(mktemp "${TMPDIR:-/tmp}/myserver-backend.XXXXXX")"
+BACKEND_STARTUP=""
+chmod 600 "$BACKEND_LOG"
 
 cd "$ROOT_DIR"
 
@@ -30,6 +37,7 @@ cleanup() {
     kill "$BACKEND_PID" 2>/dev/null || true
   fi
   wait 2>/dev/null || true
+  rm -f "$BACKEND_LOG"
   exit "$status"
 }
 
@@ -87,13 +95,14 @@ cargo build
 
 ./target/debug/myserver \
   --listen "127.0.0.1:${BACKEND_PORT}" \
-  --web-root frontend/dist &
+  --web-root frontend/dist >"$BACKEND_LOG" 2>&1 &
 BACKEND_PID=$!
 
 backend_ready=0
 for ((i = 0; i < 100; i++)); do
   if ! kill -0 "$BACKEND_PID" 2>/dev/null; then
-    echo "Rust 服务启动失败。" >&2
+    echo "Rust 服务启动失败：" >&2
+    cat "$BACKEND_LOG" >&2
     exit 1
   fi
   if port_in_use "$BACKEND_PORT"; then
@@ -105,8 +114,13 @@ done
 
 if (( backend_ready == 0 )); then
   echo "等待 Rust 服务启动超时。" >&2
+  cat "$BACKEND_LOG" >&2
   exit 1
 fi
+
+# 读取后立刻删除日志路径；后台进程继续持有已解除链接的文件描述符，PIN 只保留在内存中。
+BACKEND_STARTUP="$(cat "$BACKEND_LOG")"
+rm -f "$BACKEND_LOG"
 
 (
   cd frontend
@@ -117,9 +131,32 @@ fi
 ) &
 FRONTEND_PID=$!
 
+frontend_ready=0
+for ((i = 0; i < 100; i++)); do
+  if ! kill -0 "$FRONTEND_PID" 2>/dev/null; then
+    echo "前端服务启动失败。" >&2
+    exit 1
+  fi
+  if port_in_use "$APP_PORT"; then
+    frontend_ready=1
+    break
+  fi
+  sleep 0.1
+done
+
+if (( frontend_ready == 0 )); then
+  echo "等待前端服务启动超时。" >&2
+  exit 1
+fi
+
+# Vite 启动时会清屏；等两个服务都就绪后再输出一次，确保 PIN 留在终端底部。
+sleep 0.2
 echo
-echo "一键启动完成：https://127.0.0.1:${APP_PORT}"
-echo "内部后端：https://127.0.0.1:${BACKEND_PORT}"
+echo "服务启动信息："
+printf '%s\n' "$BACKEND_STARTUP"
+echo
+echo "一键启动完成：${SCHEME}://127.0.0.1:${APP_PORT}"
+echo "内部后端：${SCHEME}://127.0.0.1:${BACKEND_PORT}"
 echo "按 Ctrl+C 同时停止前后端。"
 echo
 

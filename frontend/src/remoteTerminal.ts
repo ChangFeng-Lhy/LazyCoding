@@ -12,8 +12,71 @@ export type StorageWriter = Pick<Storage, 'setItem'>
 export type StorageRemover = Pick<Storage, 'removeItem'>
 export type RemoteConnectionState = 'idle' | 'connecting' | 'connected' | 'disconnected' | 'ended'
 export type QuickballPosition = { edge: 'left' | 'right'; topRatio: number }
+export type DeviceKind = 'phone' | 'tablet' | 'computer'
+export type DeviceDetectionInput = {
+  userAgent?: string
+  platform?: string
+  userAgentData?: { mobile?: boolean; platform?: string }
+  maxTouchPoints?: number
+}
+
+export const DEVICE_KIND_LABELS: Record<DeviceKind, string> = {
+  phone: '手机',
+  tablet: '平板',
+  computer: '电脑',
+}
 
 const DEFAULT_QUICKBALL_POSITION: QuickballPosition = { edge: 'right', topRatio: 1 }
+
+export function detectDeviceKind(input: DeviceDetectionInput): DeviceKind {
+  const userAgent = (input.userAgent ?? '').toLowerCase()
+  const platform = (input.platform ?? '').toLowerCase()
+  const hintPlatform = (input.userAgentData?.platform ?? '').toLowerCase()
+  const mobileHint = input.userAgentData?.mobile
+  const touchPoints = input.maxTouchPoints ?? 0
+
+  if (userAgent.includes('ipad')) return 'tablet'
+  if (
+    userAgent.includes('iphone')
+    || userAgent.includes('ipod')
+    || userAgent.includes('windows phone')
+    || userAgent.includes('iemobile')
+    || userAgent.includes('blackberry')
+  ) return 'phone'
+
+  // iPadOS 桌面模式会把自己伪装成 Macintosh，触控点数是可靠的补充信号。
+  if ((hintPlatform === 'macos' || platform === 'macintel' || userAgent.includes('macintosh')) && touchPoints > 1) {
+    return 'tablet'
+  }
+
+  const android = userAgent.includes('android') || platform.includes('android') || hintPlatform === 'android'
+  if (android) {
+    if (mobileHint === true || userAgent.includes('mobile') || userAgent.includes('mobi')) return 'phone'
+    return 'tablet'
+  }
+  if (mobileHint === true) return 'phone'
+  if (userAgent.includes('mobi')) return 'phone'
+  return 'computer'
+}
+
+type NavigatorWithUserAgentData = Navigator & {
+  userAgentData?: { mobile?: boolean; platform?: string }
+}
+
+export function currentDeviceKind(): DeviceKind {
+  if (typeof navigator === 'undefined') return 'computer'
+  const current = navigator as NavigatorWithUserAgentData
+  return detectDeviceKind({
+    userAgent: current.userAgent,
+    platform: current.platform,
+    userAgentData: current.userAgentData,
+    maxTouchPoints: current.maxTouchPoints,
+  })
+}
+
+export function deviceKindLabel(kind: DeviceKind): string {
+  return DEVICE_KIND_LABELS[kind]
+}
 
 export function sanitizePinInput(value: string): string {
   return value.replace(/\D/g, '').slice(0, PIN_LENGTH)
@@ -104,8 +167,12 @@ export function sendQuickKey(terminal: Pick<Terminal, 'input' | 'modes'>, key: Q
   terminal.input(quickKeyData(key, terminal.modes.applicationCursorKeysMode), false)
 }
 
-export function createRemoteAuthMessage(token: string, sessionId: number) {
-  return { type: 'auth', token, sessionId }
+export function createRemoteAuthMessage(
+  token: string,
+  sessionId: number,
+  deviceKind: DeviceKind = 'computer',
+) {
+  return { type: 'auth', token, sessionId, deviceKind }
 }
 
 export function remoteMessageEffect(message: Record<string, unknown>, selectedSessionId: number | null) {

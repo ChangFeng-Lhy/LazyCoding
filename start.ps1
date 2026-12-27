@@ -122,9 +122,12 @@ try {
   }
   if (-not $frontendReady) { throw '等待前端服务启动超时。' }
 
+  $httpsEnabled = @('1', 'true', 'yes', 'on') -contains "$($env:MYSERVER_HTTPS)".ToLowerInvariant()
+  $scheme = if ($httpsEnabled) { 'https' } else { 'http' }
+
   Write-Host ''
-  Write-Host "一键启动完成：https://127.0.0.1:$appPort"
-  Write-Host "内部后端：https://127.0.0.1:$backendPort"
+  Write-Host "一键启动完成：${scheme}://127.0.0.1:$appPort"
+  Write-Host "内部后端：${scheme}://127.0.0.1:$backendPort"
   Write-Host '按 Ctrl+C 同时停止前后端。'
   Write-Host ''
 

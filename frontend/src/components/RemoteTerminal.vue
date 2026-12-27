@@ -6,6 +6,8 @@ import { createBurstScheduler, type BurstScheduler } from '../burstScheduler'
 import {
   clearSessionToken,
   createRemoteAuthMessage,
+  currentDeviceKind,
+  deviceKindLabel,
   readQuickballEnabled,
   readQuickballPosition,
   readSessionToken,
@@ -48,6 +50,8 @@ const QUICK_ACTIONS: Array<{ key: QuickKey; label: string; name: string }> = [
   { key: 'enter', label: 'Enter', name: 'Enter' },
 ]
 
+const deviceKind = currentDeviceKind()
+const deviceLabel = deviceKindLabel(deviceKind)
 const sessionToken = ref(readSessionToken(sessionStorage))
 const pinInput = ref('')
 const secureTransport = location.protocol === 'https:'
@@ -63,7 +67,7 @@ const canControl = ref(false)
 const controllerName = ref('')
 const controlPending = ref(false)
 const pairingState = ref<'unpaired' | 'checking' | 'paired' | 'error'>('unpaired')
-const message = ref('输入电脑终端窗口显示的五位数字 PIN。')
+const message = ref('输入电脑本机工作台顶部显示的五位数字 PIN。')
 const refreshing = ref(false)
 const statusHeight = ref(50)
 
@@ -106,6 +110,12 @@ const connectionLabel = computed(() => {
   return pairingState.value === 'paired' ? '选择在线终端' : '尚未配对'
 })
 const canUseQuickKeys = computed(() => connectionState.value === 'connected' && canControl.value)
+
+function connectionFailureMessage() {
+  return secureTransport
+    ? '无法连接电脑服务，请检查 HTTPS 证书、局域网和电脑状态。'
+    : '无法连接电脑服务，请检查局域网和电脑状态。'
+}
 const quickballTop = computed(() => {
   const minimum = 58
   const maximum = Math.max(minimum, visualHeight.value - statusHeight.value - 64)
@@ -192,7 +202,7 @@ async function loadSessions(token = sessionToken.value) {
     return true
   } catch {
     pairingState.value = 'error'
-    message.value = '无法连接电脑服务，请检查 HTTPS 证书、局域网和电脑状态。'
+    message.value = connectionFailureMessage()
     return false
   } finally {
     refreshing.value = false
@@ -202,7 +212,7 @@ async function loadSessions(token = sessionToken.value) {
 async function pair() {
   const submittedPin = sanitizePinInput(pinInput.value)
   if (submittedPin.length !== 5) {
-    message.value = '请输入电脑终端窗口显示的五位数字 PIN。'
+    message.value = '请输入电脑本机工作台顶部显示的五位数字 PIN。'
     return
   }
   pairingState.value = 'checking'
@@ -216,7 +226,7 @@ async function pair() {
     const body = await response.json().catch(() => null) as { token?: string; error?: string; retryAfterSeconds?: number } | null
     if (response.status === 401) {
       pairingState.value = 'error'
-      message.value = 'PIN 不正确，请检查电脑上的五位数字。'
+      message.value = 'PIN 不正确，请检查电脑本机工作台顶部显示的五位数字。'
       return
     }
     if (response.status === 429) {
@@ -239,7 +249,7 @@ async function pair() {
     }
   } catch {
     pairingState.value = 'error'
-    message.value = '无法连接电脑服务，请检查 HTTPS 证书、局域网和电脑状态。'
+    message.value = connectionFailureMessage()
   }
 }
 
@@ -274,7 +284,7 @@ function connectSelectedSession() {
   activeSocket.binaryType = 'arraybuffer'
   activeSocket.onopen = () => {
     if (socket !== activeSocket) return
-    activeSocket.send(JSON.stringify(createRemoteAuthMessage(sessionToken.value, sessionId)))
+    activeSocket.send(JSON.stringify(createRemoteAuthMessage(sessionToken.value, sessionId, deviceKind)))
   }
   activeSocket.onmessage = event => {
     if (socket !== activeSocket) return
@@ -373,7 +383,7 @@ function connectSelectedSession() {
     }
   }
   activeSocket.onerror = () => {
-    if (socket === activeSocket) message.value = '无法连接电脑服务，请检查 HTTPS 证书、局域网和电脑状态。'
+    if (socket === activeSocket) message.value = connectionFailureMessage()
   }
 }
 
@@ -609,7 +619,8 @@ onBeforeUnmount(() => {
         <span>远程终端</span>
       </div>
       <div class="remote-header-actions">
-        <span v-if="isPortrait" class="remote-https-badge" :class="{ secure: secureTransport }"><i aria-hidden="true"></i>HTTPS</span>
+        <span v-if="isPortrait" class="remote-https-badge" :class="{ secure: secureTransport }"><i aria-hidden="true"></i>{{ secureTransport ? 'HTTPS' : 'HTTP' }}</span>
+        <span v-if="!isPortrait" class="remote-device-badge" :title="`当前设备类型：${deviceLabel}`">{{ deviceLabel }}</span>
         <span class="remote-pair-state" :class="pairingState"><i aria-hidden="true"></i>{{ pairingState === 'paired' ? (isPortrait ? '已验证' : '已配对') : pairingState === 'checking' ? '验证中' : pairingState === 'error' ? '需重试' : '需 PIN' }}</span>
         <button
           v-if="pairingState === 'paired' || !isPortrait"
@@ -628,8 +639,8 @@ onBeforeUnmount(() => {
     <section v-if="pairingState !== 'paired'" class="remote-pairing">
       <div class="remote-pairing-copy">
         <h1>{{ isPortrait ? '连上电脑里的终端' : '连接电脑上的终端' }}</h1>
-        <p v-if="isPortrait">输入电脑终端窗口显示的五位数字 PIN。PIN 只用于换取本次服务有效的会话令牌。</p>
-        <p v-else>五位数字 PIN 显示在电脑启动 myserver 时的终端窗口中。</p>
+        <p v-if="isPortrait">输入电脑本机工作台顶部显示的五位数字 PIN。PIN 只用于换取本次服务有效的会话令牌。</p>
+        <p v-else>五位数字 PIN 显示在电脑本机工作台顶部或设置页中。</p>
       </div>
       <form class="remote-pair-form" @submit.prevent="pair">
         <label for="remote-pin-input">五位数字 PIN</label>
@@ -647,9 +658,12 @@ onBeforeUnmount(() => {
         />
         <button type="submit" :disabled="pairingState === 'checking'">{{ pairingState === 'checking' ? '正在验证…' : '连接电脑' }}</button>
       </form>
-      <div class="remote-trust-note">
+      <div v-if="secureTransport" class="remote-trust-note">
         <span>浏览器提示证书不受信任时，可先继续一次并下载本地 CA 证书；安装信任后即可无警告连接。</span>
         <a href="/ca.crt" download>下载 CA 证书</a>
+      </div>
+      <div v-else class="remote-trust-note remote-plaintext-note">
+        <span>当前使用明文 HTTP / WS。PIN、会话令牌和终端内容不会加密，仅应在可信局域网使用。</span>
       </div>
     </section>
 
@@ -693,7 +707,7 @@ onBeforeUnmount(() => {
         <button type="button" :disabled="controlPending" @click="requestControl">{{ controlPending ? '等待确认' : '申请控制' }}</button>
       </span>
       <span class="remote-status-message">{{ message }}</span>
-      <span class="remote-transport-note">{{ secureTransport ? 'HTTPS / WSS 已加密' : '当前连接未使用 HTTPS' }}</span>
+      <span class="remote-transport-note" :class="{ secure: secureTransport }">{{ secureTransport ? 'HTTPS / WSS 已加密' : 'HTTP / WS 明文传输' }}</span>
     </footer>
 
     <template v-if="quickballEnabled && pairingState === 'paired'">

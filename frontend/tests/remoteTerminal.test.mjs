@@ -1,12 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  DEVICE_KIND_LABELS,
   PIN_LENGTH,
   QUICKBALL_ENABLED_KEY,
   QUICKBALL_POSITION_KEY,
   SESSION_TOKEN_KEY,
   clearSessionToken,
   createRemoteAuthMessage,
+  detectDeviceKind,
+  deviceKindLabel,
   quickKeyData,
   readQuickballEnabled,
   readQuickballPosition,
@@ -102,12 +105,53 @@ test('one quick action enters xterm once and reaches its input event once', () =
   assert.deepEqual(websocketInput, ['\u0003'])
 })
 
+test('device detection groups clients into phone, tablet, and computer', () => {
+  assert.equal(detectDeviceKind({
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148',
+    maxTouchPoints: 5,
+  }), 'phone')
+  assert.equal(detectDeviceKind({
+    userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 9) AppleWebKit/537.36 Mobile Safari/537.36',
+    userAgentData: { mobile: true, platform: 'Android' },
+    maxTouchPoints: 5,
+  }), 'phone')
+  assert.equal(detectDeviceKind({
+    userAgent: 'Mozilla/5.0 (Linux; Android 14; SM-X700) AppleWebKit/537.36 Safari/537.36',
+    userAgentData: { mobile: false, platform: 'Android' },
+    maxTouchPoints: 5,
+  }), 'tablet')
+  assert.equal(detectDeviceKind({
+    userAgent: 'Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15',
+    maxTouchPoints: 5,
+  }), 'tablet')
+  assert.equal(detectDeviceKind({
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15',
+    platform: 'MacIntel',
+    maxTouchPoints: 5,
+  }), 'tablet')
+  assert.equal(detectDeviceKind({
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+    userAgentData: { mobile: false, platform: 'Windows' },
+    maxTouchPoints: 10,
+  }), 'computer')
+  assert.equal(detectDeviceKind({
+    userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36',
+    userAgentData: { mobile: true, platform: 'Android' },
+  }), 'phone')
+  assert.deepEqual(DEVICE_KIND_LABELS, { phone: '手机', tablet: '平板', computer: '电脑' })
+  assert.equal(deviceKindLabel('phone'), '手机')
+  assert.equal(deviceKindLabel('tablet'), '平板')
+  assert.equal(deviceKindLabel('computer'), '电脑')
+})
+
 test('remote authentication uses the session token and always attaches the selected session', () => {
-  const first = createRemoteAuthMessage('session-token', 42)
-  const reconnect = createRemoteAuthMessage('session-token', 42)
+  const first = createRemoteAuthMessage('session-token', 42, 'phone')
+  const reconnect = createRemoteAuthMessage('session-token', 42, 'phone')
   assert.deepEqual(first, reconnect)
   assert.equal(first.token, 'session-token')
   assert.equal(first.sessionId, 42)
+  assert.equal(first.deviceKind, 'phone')
+  assert.equal(createRemoteAuthMessage('session-token', 42).deviceKind, 'computer')
   assert.equal('clientKind' in first, false)
   assert.equal('cwd' in first, false)
 })

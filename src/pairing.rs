@@ -21,15 +21,6 @@ pub enum ClientRole {
     Remote,
 }
 
-impl ClientRole {
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::Local => "本机工作台",
-            Self::Remote => "远程设备",
-        }
-    }
-}
-
 #[derive(Debug)]
 pub struct TokenRecord {
     pub role: ClientRole,
@@ -90,6 +81,10 @@ impl PairingManager {
                 limits: Mutex::new(PairingLimits::default()),
             }),
         }
+    }
+
+    pub fn pin(&self) -> &str {
+        &self.inner.pin
     }
 
     pub fn issue_token(&self, role: ClientRole) -> Result<String> {

@@ -48,6 +48,19 @@
   gap: 10px;
 }
 
+.remote-device-badge {
+  min-height: 24px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 8px;
+  border: 1px solid #3b474c;
+  border-radius: 999px;
+  background: #20292d;
+  color: #c5cfcb;
+  font-size: 10px;
+  white-space: nowrap;
+}
+
 .remote-pair-state {
   display: inline-flex;
   align-items: center;

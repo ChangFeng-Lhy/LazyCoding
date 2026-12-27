@@ -6,6 +6,7 @@ import { defineConfig, type Plugin } from 'vite'
 import { brandMarkSvg } from './src/brandMark'
 
 const backendPort = process.env.MYSERVER_BACKEND_PORT || '3000'
+const httpsEnabled = ['1', 'true', 'yes', 'on'].includes((process.env.MYSERVER_HTTPS || '').toLowerCase())
 
 function configDir() {
   if (process.env.MYSERVER_CONFIG_DIR) return process.env.MYSERVER_CONFIG_DIR
@@ -60,19 +61,19 @@ export default defineConfig(({ command }) => ({
     host: '127.0.0.1',
     port: 8888,
     strictPort: true,
-    https: command === 'serve' ? devTls() : undefined,
+    https: command === 'serve' && httpsEnabled ? devTls() : undefined,
     proxy: {
       '/ws': {
-        target: `wss://127.0.0.1:${backendPort}`,
+        target: `${httpsEnabled ? 'wss' : 'ws'}://127.0.0.1:${backendPort}`,
         ws: true,
         secure: false,
       },
       '/api': {
-        target: `https://127.0.0.1:${backendPort}`,
+        target: `${httpsEnabled ? 'https' : 'http'}://127.0.0.1:${backendPort}`,
         secure: false,
       },
       '/ca.crt': {
-        target: `https://127.0.0.1:${backendPort}`,
+        target: `${httpsEnabled ? 'https' : 'http'}://127.0.0.1:${backendPort}`,
         secure: false,
       },
     },

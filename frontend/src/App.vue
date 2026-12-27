@@ -74,8 +74,8 @@ import {
 } from './folderPath'
 import {
   clearSessionToken,
+  currentDeviceKind,
   readSessionToken,
-  sanitizePinInput,
   writeSessionToken,
 } from './remoteTerminal'
 
@@ -143,6 +143,7 @@ type RemoteServiceInfo = {
   certificateFingerprint: string
   homePath?: string
   homeLabel?: string
+  pin?: string
 }
 type TermMenu = { x: number; y: number; path: string; key: string }
 type RenameTarget = { path: string; key: string }
@@ -163,7 +164,6 @@ const TERMINAL_FONT_SIZE_KEY = 'myserver.terminal-font-size'
 const FLAT_CHANGES_KEY = 'myserver.flat-changes'
 const WALLPAPER_TRANSPARENCY_KEY = 'myserver.wallpaper-transparency'
 const WALLPAPER_BLUR_KEY = 'myserver.wallpaper-blur'
-const REQUIRE_PAIRING = true
 const TERMINAL_FIT_DELAY_MS = 80
 const TERMINAL_TITLE_SAVE_DELAY_MS = 200
 const TIMELINE_PAGE_SIZE = 50
@@ -264,11 +264,10 @@ function createProject(path: string, name: string): Project {
 }
 
 const savedProjects = readSavedProjects()
+const clientDeviceKind = currentDeviceKind()
 const authToken = ref(readSessionToken(sessionStorage))
-const pinInput = ref('')
-const pairingReady = ref(false)
-const pairingBusy = ref(false)
-const pairingError = ref('')
+const sessionReady = ref(false)
+const sessionError = ref('')
 const remoteServiceInfo = ref<RemoteServiceInfo | null>(null)
 const lanSwitching = ref(false)
 const lanError = ref('')
@@ -402,6 +401,8 @@ const workspaceStyle = computed(() => ({
 }))
 const stackStyle = computed(() => ({ '--changes-ratio': `${changesRatio.value}%` }))
 const termStackStyle = computed(() => ({ '--term-list-ratio': `${termListRatio.value}%` }))
+const lanUsesHttps = computed(() => remoteServiceInfo.value?.transport.startsWith('HTTPS') ?? false)
+const lanProtocol = computed(() => lanUsesHttps.value ? 'HTTPS' : 'HTTP')
 
 function authHeaders(token = authToken.value, json = false) {
   const headers: Record<string, string> = { Authorization: `Bearer ${token}` }
@@ -415,78 +416,52 @@ function api(path: string, signal?: AbortSignal) {
 
 async function verifySessionToken(value: string) {
   try {
-    const response = await fetch('/api/remote/sessions', {
+    const response = await fetch('/api/remote/settings', {
       headers: authHeaders(value),
       cache: 'no-store',
     })
-    if (response.status === 401) {
-      pairingError.value = '会话令牌已失效，请输入新的配对 PIN。'
-      return false
-    }
-    if (!response.ok) pairingError.value = `服务返回错误（HTTP ${response.status}）。`
-    return response.ok
+    if (!response.ok) return false
+    remoteServiceInfo.value = await response.json() as RemoteServiceInfo
+    return true
   } catch {
-    pairingError.value = '无法连接本机服务，请检查服务状态。'
     return false
   }
 }
 
-async function requestPairingToken(pin: string) {
-  try {
-    const response = await fetch('/api/pair', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pin }),
-    })
-    const body = await response.json().catch(() => null) as { token?: string; error?: string; retryAfterSeconds?: number } | null
-    if (response.status === 401) {
-      pairingError.value = 'PIN 不正确，请检查服务启动窗口中的五位数字。'
-      return null
+async function initializeSession() {
+  sessionError.value = ''
+  if (authToken.value && await verifySessionToken(authToken.value)) {
+    sessionReady.value = true
+  } else {
+    authToken.value = ''
+    clearSessionToken(sessionStorage)
+    try {
+      const response = await fetch('/api/local/session', {
+        method: 'POST',
+        cache: 'no-store',
+      })
+      if (response.status === 403) {
+        window.location.replace('/remote')
+        return
+      }
+      if (!response.ok) throw new Error(await apiErrorText(response))
+      const body = await response.json().catch(() => null) as { token?: string } | null
+      if (typeof body?.token !== 'string') throw new Error('本机服务未返回会话令牌')
+      authToken.value = body.token
+      writeSessionToken(sessionStorage, body.token)
+      sessionReady.value = true
+    } catch (error) {
+      sessionError.value = error instanceof Error && error.message
+        ? error.message
+        : '无法连接本机服务，请检查服务状态。'
+      return
     }
-    if (response.status === 429) {
-      const seconds = body?.retryAfterSeconds
-      pairingError.value = seconds
-        ? `尝试次数过多，请在 ${seconds} 秒后重试。`
-        : (body?.error || '尝试次数过多，请稍后重试。')
-      return null
-    }
-    if (!response.ok || typeof body?.token !== 'string') {
-      pairingError.value = body?.error || `服务返回错误（HTTP ${response.status}）。`
-      return null
-    }
-    return body.token
-  } catch {
-    pairingError.value = '无法连接本机服务，请检查服务状态。'
-    return null
   }
-}
 
-function onPinInput(event: Event) {
-  pinInput.value = sanitizePinInput((event.currentTarget as HTMLInputElement).value)
-}
-
-async function completePairing() {
-  if (pairingBusy.value) return
-  pairingError.value = ''
-  const submittedPin = sanitizePinInput(pinInput.value)
-  if (submittedPin.length !== 5) {
-    pairingError.value = '请输入服务启动时显示的五位数字 PIN。'
-    return
-  }
-  pairingBusy.value = true
-  try {
-    const token = await requestPairingToken(submittedPin)
-    if (!token) return
-    authToken.value = token
-    writeSessionToken(sessionStorage, token)
-    pinInput.value = ''
-    pairingReady.value = true
-    void loadRemoteServiceInfo()
-    for (const project of projects.value) void refreshGit(project, false)
-    if (selectedTerm.value) connect(selectedTerm.value)
-  } finally {
-    pairingBusy.value = false
-  }
+  save()
+  void loadRemoteServiceInfo()
+  for (const project of projects.value) void refreshGit(project, false)
+  if (selectedTerm.value) connect(selectedTerm.value)
 }
 
 function isAbortError(error: unknown) {
@@ -1503,7 +1478,7 @@ function applyTerminalTitle(term: Term, rawTitle: string) {
 }
 
 function connect(term: Term) {
-  if (term.status === 'connecting' || term.status === 'connected') return
+  if (!sessionReady.value || term.status === 'connecting' || term.status === 'connected') return
   if (!(terms.value[term.path] ?? []).some(item => item.key === term.key)) return
   const cwd = term.path
   term.terminal?.reset()
@@ -1517,6 +1492,7 @@ function connect(term: Term) {
     cwd,
     sessionId: term.id,
     createRequestId: term.id === undefined ? term.createRequestId : undefined,
+    deviceKind: clientDeviceKind,
   }))
   socket.onmessage = async event => {
     if (typeof event.data === 'string') {
@@ -1544,7 +1520,7 @@ function connect(term: Term) {
         alert(message.message ?? '连接失败')
       } else if (message.type === 'auth_failed') {
         term.status = 'ended'
-        alert('会话令牌已失效，请刷新页面并输入新的配对 PIN。')
+        alert('本机会话已失效，请刷新页面重新连接。')
       }
     } else {
       const chunk = new Uint8Array(event.data)
@@ -1948,7 +1924,7 @@ function resetTermStackRatio() {
 }
 
 async function probeActiveHead() {
-  if (!pairingReady.value) return
+  if (!sessionReady.value) return
   const project = activeGitProject.value
   if (!project || document.hidden || project.gitNoRepo || !project.gitLoaded) return
   if (headProbeInFlight) return
@@ -1970,7 +1946,7 @@ async function probeActiveHead() {
 }
 
 function refreshWhenVisible() {
-  if (!pairingReady.value) return
+  if (!sessionReady.value) return
   if (document.hidden) {
     save()
     return
@@ -2097,24 +2073,11 @@ onMounted(async () => {
     }
   }, 10_000)
   void restoreWallpaper()
-  if (authToken.value) {
-    pairingReady.value = await verifySessionToken(authToken.value)
-    if (!pairingReady.value) {
-      authToken.value = ''
-      clearSessionToken(sessionStorage)
-      pairingError.value = '会话令牌无效或已失效，请输入服务启动时显示的五位数字 PIN。'
-    }
-  }
-  if (pairingReady.value) {
-    save()
-    void loadRemoteServiceInfo()
-    for (const project of projects.value) void refreshGit(project, false)
-    if (selectedTerm.value) connect(selectedTerm.value)
-  }
+  await initializeSession()
 })
 
 refreshTimer = window.setInterval(() => {
-  if (!pairingReady.value) return
+  if (!sessionReady.value) return
   const project = activeGitProject.value
   if (project && !document.hidden) void refreshGit(project, false)
 }, 30_000)
@@ -2125,7 +2088,7 @@ refreshTimer = window.setInterval(() => {
     <img :src="wallpaperUrl" alt="" draggable="false" />
   </div>
   <main class="app-shell" :class="{ 'wallpaper-mode': hasWallpaper }" :style="[glassStyle, terminalFontStyle]">
-    <header class="topbar"><div class="brand"><span class="brand-mark" aria-hidden="true"><svg :viewBox="BRAND_MARK_VIEWBOX" focusable="false"><g fill="none" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" :r="BRAND_MARK.outerRadius" :stroke="BRAND_MARK_COLORS.amber" stroke-width="1.25" /><polygon :points="BRAND_MARK.starUp" :stroke="BRAND_MARK_COLORS.crimson" stroke-width="1.35" /><polygon :points="BRAND_MARK.starDown" :stroke="BRAND_MARK_COLORS.crimson" stroke-width="1.35" /><circle cx="12" cy="12" :r="BRAND_MARK.coreRadius" :stroke="BRAND_MARK_COLORS.amber" stroke-width="1" /></g></svg></span><span>本机工作台</span></div><div class="project-tabs"><button v-for="p in projects" :key="p.path" class="project-tab" :class="{active:activePath===p.path}" @click="activePath=p.path"><span class="folder-icon">▰</span>{{p.name}}<span class="tab-close" @click.stop="closeProject(p.path)">×</span></button><button class="open-button" type="button" :disabled="folderBusy" :title="folderBusy ? '选择中…' : '打开文件夹'" :aria-label="folderBusy ? '选择中…' : '打开文件夹'" :aria-busy="folderBusy" @click="openPicker"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z" /><path d="M12 11v5M9.5 13.5h5" /></svg></button></div><div class="local-state"><i></i>{{ remoteServiceInfo?.lanEnabled ? '局域网监听' : '仅本机' }}</div><button class="settings-button" title="设置" @click="openSettings">⚙</button></header>
+    <header class="topbar"><div class="brand"><span class="brand-mark" aria-hidden="true"><svg :viewBox="BRAND_MARK_VIEWBOX" focusable="false"><g fill="none" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" :r="BRAND_MARK.outerRadius" :stroke="BRAND_MARK_COLORS.amber" stroke-width="1.25" /><polygon :points="BRAND_MARK.starUp" :stroke="BRAND_MARK_COLORS.crimson" stroke-width="1.35" /><polygon :points="BRAND_MARK.starDown" :stroke="BRAND_MARK_COLORS.crimson" stroke-width="1.35" /><circle cx="12" cy="12" :r="BRAND_MARK.coreRadius" :stroke="BRAND_MARK_COLORS.amber" stroke-width="1" /></g></svg></span><span>本机工作台</span></div><div class="project-tabs"><button v-for="p in projects" :key="p.path" class="project-tab" :class="{active:activePath===p.path}" @click="activePath=p.path"><span class="folder-icon">▰</span>{{p.name}}<span class="tab-close" @click.stop="closeProject(p.path)">×</span></button><button class="open-button" type="button" :disabled="folderBusy" :title="folderBusy ? '选择中…' : '打开文件夹'" :aria-label="folderBusy ? '选择中…' : '打开文件夹'" :aria-busy="folderBusy" @click="openPicker"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z" /><path d="M12 11v5M9.5 13.5h5" /></svg></button></div><div class="local-state"><i></i>{{ remoteServiceInfo?.lanEnabled ? '局域网监听' : '仅本机' }}<span v-if="remoteServiceInfo?.pin" class="local-pin" title="远程终端配对 PIN">PIN <code>{{ remoteServiceInfo.pin }}</code></span></div><button class="settings-button" title="设置" @click="openSettings">⚙</button></header>
     <section v-if="activeProject" class="workspace" :class="{hasDiff:mainView==='diff'}" :style="workspaceStyle"><aside class="git-pane">
       <div class="pane-heading">
         <span>源代码管理</span>
@@ -2197,8 +2160,8 @@ refreshTimer = window.setInterval(() => {
       </div>
       <div class="git-resizer" :class="{ dragging: draggingResizer === 'git' }" title="拖动调整源代码管理宽度" @pointerdown="startGitResize"></div>
     </aside>
-      <section class="main-pane"><div class="main-tabs"><button class="main-tab" :class="{active:mainView==='terminal'}" @click="mainView='terminal'"><span>›_</span> 终端</button><button v-if="selection" class="main-tab diff-tab" :class="{active:mainView==='diff'}" @click="mainView='diff'"><span>↔</span><span class="main-tab-name" :title="selection.file.path">{{selection.file.path}}</span><i class="tab-x" @click.stop="closeDiff()">×</i></button></div>
-        <div class="terminal-pane" v-show="mainView==='terminal'"><div class="terminal-toolbar"><div class="crumb"><span>{{activeProject.name}}</span><span class="slash">/</span><span class="path-text">{{activeProject.path}}</span></div><div class="terminal-actions"><span class="connection" :class="{online:connected}"><i></i>{{connected?'已连接':'未连接'}}</span><button v-if="selectedTerm?.status==='connected' && !selectedTerm.canControl" class="end-action" @click="requestTermControl(selectedTerm!)">申请控制</button><button v-if="selectedTerm" class="end-action" @click="endTerm(selectedTerm!)">结束终端</button></div></div><div class="terminal-hosts" :class="{ split: !!activeSplitTermKey }"><div v-for="t in Object.values(terms).flat()" :key="t.key" :ref="el=>t.host=el as HTMLDivElement" class="terminal-host" :class="{ visible: isTermVisible(t), 'primary-pane': activeTerm===t.key }" :style="{ order: activeTerm===t.key ? 0 : 1 }" @focusin="onTerminalFocus(t)" @contextmenu.prevent.stop="openTermMenu($event,t)"></div><div v-if="!currentTerms.length" class="terminal-empty"><span class="prompt">›_</span><h2>从终端开始</h2><p>在 <code>{{activeProject.path}}</code> 中运行 Codex、Git 或其他本机命令。</p><button @click="newTerm">＋ 新建终端</button></div></div><div class="terminal-status"><span><i></i>{{selectedTerm?.status==='connected'?(selectedTerm.canControl?'PTY 已就绪':`只读 · 由${selectedTerm.controllerName||'其他设备'}控制`):selectedTerm?.status==='connecting'?'正在连接…':'等待终端'}}</span><span>{{selectedTerm?.label??'无活动终端'}}</span></div></div>
+      <section class="main-pane"><div class="main-tabs"><button class="main-tab" :class="{active:mainView==='terminal'}" @click="mainView='terminal'"><span>›_</span> 终端</button><button v-if="selection" class="main-tab diff-tab" :class="{active:mainView==='diff'}" @click="mainView='diff'"><span>↔</span><span class="main-tab-name" :title="selection.file.path">{{selection.file.path}}</span><i class="tab-x" @click.stop="closeDiff()">×</i></button><div v-if="mainView==='terminal'" class="terminal-actions"><span class="connection" :class="{online:connected}"><i></i>{{connected?'已连接':'未连接'}}</span><button v-if="selectedTerm?.status==='connected' && !selectedTerm.canControl" class="end-action" @click="requestTermControl(selectedTerm!)">申请控制</button><button v-if="selectedTerm" class="end-action" @click="endTerm(selectedTerm!)">结束终端</button></div></div>
+        <div class="terminal-pane" v-show="mainView==='terminal'"><div class="terminal-hosts" :class="{ split: !!activeSplitTermKey }"><div v-for="t in Object.values(terms).flat()" :key="t.key" :ref="el=>t.host=el as HTMLDivElement" class="terminal-host" :class="{ visible: isTermVisible(t), 'primary-pane': activeTerm===t.key }" :style="{ order: activeTerm===t.key ? 0 : 1 }" @focusin="onTerminalFocus(t)" @contextmenu.prevent.stop="openTermMenu($event,t)"></div><div v-if="!currentTerms.length" class="terminal-empty"><span class="prompt">›_</span><h2>从终端开始</h2><p>在 <code>{{activeProject.path}}</code> 中运行 Codex、Git 或其他本机命令。</p><button @click="newTerm">＋ 新建终端</button></div></div><div class="terminal-status"><span><i></i>{{selectedTerm?.status==='connected'?(selectedTerm.canControl?'PTY 已就绪':`只读 · 由${selectedTerm.controllerName||'其他设备'}控制`):selectedTerm?.status==='connecting'?'正在连接…':'等待终端'}}</span><span>{{selectedTerm?.label??'无活动终端'}}</span></div></div>
         <DiffPanel v-show="mainView==='diff'" :diff="diffData" :loading="diffLoading" :error="diffError" :title="selection?.commitHash ? selection.file.path : selection?.file.path" :subtitle="selection?.commitHash ? `${selection.commitTitle} · ${selection.commitSubtitle}` : selection?.file.origPath ? `${selection.file.origPath} → ${selection.file.path}` : undefined" @back="closeDiff" @retry="retryDiff" />
       </section>
       <aside class="term-pane">
@@ -2262,12 +2225,12 @@ refreshTimer = window.setInterval(() => {
         <div class="term-resizer" :class="{ dragging: draggingResizer === 'term' }" title="拖动调整终端列表宽度" @pointerdown="startTermResize"></div>
       </aside>
     </section>
-    <section v-else class="no-project"><div class="welcome-mark">⌘</div><h1>先打开一个文件夹</h1><p>选择本机项目目录。终端将在该目录中启动，Git 变更也会显示在工作区。</p><button class="primary" :disabled="folderBusy" @click="openPicker">{{ folderBusy ? '正在等待系统选择…' : '打开文件夹' }}</button><div class="home-hint">仅限 <code>{{ homeLabel }}</code> 内的目录</div><template v-if="REQUIRE_PAIRING"><label class="home-code-label" for="home-code">配对 PIN</label><input id="home-code" class="home-code" :value="pinInput" type="text" inputmode="numeric" maxlength="5" autocomplete="one-time-code" placeholder="输入五位数字 PIN" @input="onPinInput"></template></section>
+    <section v-else class="no-project"><div class="welcome-mark">⌘</div><h1>先打开一个文件夹</h1><p>选择本机项目目录。终端将在该目录中启动，Git 变更也会显示在工作区。</p><button class="primary" :disabled="folderBusy" @click="openPicker">{{ folderBusy ? '正在等待系统选择…' : '打开文件夹' }}</button><div class="home-hint">仅限 <code>{{ homeLabel }}</code> 内的目录</div></section>
     <div v-if="settings" class="modal-backdrop" @click.self="settings=false"><section class="folder-modal settings-modal"><header><h2>设置</h2><button class="modal-close" @click="settings=false">×</button></header><section class="remote-service-setting" aria-label="局域网访问">
   <div class="remote-service-heading">
     <div>
       <h3>局域网访问</h3>
-      <p>开启后，同一局域网中的手机可通过 HTTPS / WSS 连接远程终端。</p>
+      <p>开启后，同一局域网中的手机、平板或电脑可通过 {{ lanUsesHttps ? 'HTTPS / WSS' : 'HTTP / WS 明文' }} 连接远程终端。</p>
     </div>
     <button
       type="button"
@@ -2280,35 +2243,33 @@ refreshTimer = window.setInterval(() => {
       @click="toggleLanAccess"
     ><span aria-hidden="true"></span></button>
   </div>
-  <p v-if="lanSwitching">正在更新 HTTPS 监听…</p>
+  <p v-if="remoteServiceInfo?.pin" class="remote-service-pin">当前配对 PIN：<code>{{ remoteServiceInfo.pin }}</code>（仅远程终端需要输入）</p>
+  <p v-if="lanSwitching">正在更新 {{ lanProtocol }} 监听…</p>
   <template v-else-if="remoteServiceInfo">
-    <p v-if="remoteServiceInfo.lanEnabled">监听地址 <code>https://0.0.0.0:{{ remoteServiceInfo.lanPort }}</code></p>
-    <p v-else>当前仅本机可用。开启后将在端口 <code>{{ remoteServiceInfo.lanPort }}</code> 提供 HTTPS 服务。</p>
+    <p v-if="remoteServiceInfo.lanEnabled">监听地址 <code>{{ lanUsesHttps ? 'https' : 'http' }}://0.0.0.0:{{ remoteServiceInfo.lanPort }}</code></p>
+    <p v-else>当前仅本机可用。开启后将在端口 <code>{{ remoteServiceInfo.lanPort }}</code> 提供 {{ lanProtocol }} 服务。</p>
     <div v-if="remoteServiceInfo.lanEnabled && remoteServiceInfo.urls.length" class="remote-service-addresses">
       <a v-for="address in remoteServiceInfo.urls" :key="address.url" :href="address.url">{{ address.interface }} · {{ address.url }}</a>
     </div>
     <p v-if="remoteServiceInfo.lanEnabled && !remoteServiceInfo.urls.length">服务未能枚举局域网地址，请确认电脑网络接口后重试。</p>
-    <div class="remote-certificate-row">
+    <div v-if="lanUsesHttps" class="remote-certificate-row">
       <a :href="remoteServiceInfo.certificateUrl" download>下载本地 CA 证书</a>
       <code :title="remoteServiceInfo.certificateFingerprint">{{ remoteServiceInfo.certificateFingerprint }}</code>
     </div>
-    <p class="remote-service-transport">首次使用需在手机安装并信任本地 CA 证书。配对 PIN 只用于换取当前服务有效的会话令牌。</p>
+    <p v-if="lanUsesHttps" class="remote-service-transport">首次使用需在远程设备安装并信任本地 CA 证书。配对 PIN 只用于远程终端换取当前服务有效的会话令牌。</p>
+    <p v-else class="remote-service-transport">当前使用明文 HTTP / WS。PIN、会话令牌和终端内容不会加密，仅限可信局域网。</p>
   </template>
   <p v-else>正在读取局域网访问状态…</p>
   <p v-if="lanError" class="remote-service-error" role="alert">{{ lanError }}</p>
 </section><div class="setting-row"><div class="setting-copy"><span id="flat-changes-label" class="setting-label">平铺显示更改</span></div><button type="button" class="setting-switch" :class="{ on: flatChanges }" role="switch" :aria-checked="flatChanges" aria-labelledby="flat-changes-label" @click="toggleFlatChanges"><span aria-hidden="true"></span></button></div><div class="setting-row"><div class="setting-copy"><label for="terminal-font-size">终端字体大小</label></div><div class="setting-number"><input id="terminal-font-size" :value="terminalFontSizeDraft" type="number" :min="MIN_TERMINAL_FONT_SIZE" :max="MAX_TERMINAL_FONT_SIZE" step="1" inputmode="numeric" @input="onTerminalFontSizeInput" @blur="commitTerminalFontSize" @keydown.enter.stop.prevent="commitTerminalFontSize" /><span>px</span></div></div><div class="setting-row"><div class="setting-copy"><label for="terminal-title-display-length">终端标题最多显示</label></div><div class="setting-number"><input id="terminal-title-display-length" :value="termTitleDisplayLengthDraft" type="number" :min="MIN_TERMINAL_TITLE_DISPLAY_LENGTH" :max="MAX_TERMINAL_TITLE_DISPLAY_LENGTH" step="1" inputmode="numeric" @input="onTermTitleDisplayLengthInput" @blur="commitTermTitleDisplayLength" @keydown.enter.stop.prevent="commitTermTitleDisplayLength" /><span>个字符</span></div></div><div class="setting-row wallpaper-row"><div class="setting-copy"><span class="setting-label">终端壁纸</span><div class="wallpaper-actions"><button type="button" class="wallpaper-pick" :disabled="wallpaperBusy" @click="openWallpaperPicker">{{ wallpaperBusy ? '处理中…' : hasWallpaper ? '更换壁纸' : '选择壁纸' }}</button><button v-if="hasWallpaper" type="button" class="wallpaper-remove" :disabled="wallpaperBusy" @click="clearWallpaper">移除</button></div><p v-if="wallpaperError" class="wallpaper-error" role="alert">{{ wallpaperError }}</p></div><div class="wallpaper-preview" :class="{ 'has-image': hasWallpaper }" :title="wallpaperName || '未选择壁纸'"><img v-if="hasWallpaper" :src="wallpaperUrl" alt="当前壁纸预览" /><span v-else>未选择</span></div><input ref="wallpaperInput" type="file" :accept="WALLPAPER_ACCEPT" hidden @change="onWallpaperFileChange" /></div><div class="setting-row glass-row"><div class="setting-copy"><label for="wallpaper-transparency">遮罩透明度</label></div><div class="glass-slider"><input id="wallpaper-transparency" type="range" :min="MIN_GLASS_TRANSPARENCY" :max="MAX_GLASS_TRANSPARENCY" step="1" :value="wallpaperTransparency" @input="onGlassTransparencyInput" /><output for="wallpaper-transparency">{{ wallpaperTransparency }}%</output></div></div><div class="setting-row glass-row"><div class="setting-copy"><label for="wallpaper-blur">高斯模糊</label></div><div class="glass-slider"><input id="wallpaper-blur" type="range" :min="MIN_GLASS_BLUR" :max="MAX_GLASS_BLUR" step="1" :value="wallpaperBlur" @input="onGlassBlurInput" /><output for="wallpaper-blur">{{ wallpaperBlur }} px</output></div></div><div class="setting-row default-folder-row"><div class="default-folder-copy"><span class="setting-label">默认文件夹</span><code class="default-folder-path" :class="{ 'is-overflowing': defaultFolderLabel.length > 7 }" :title="defaultFolderLabel">{{ defaultFolderLabel }}</code></div><div class="default-folder-actions"><button type="button" class="default-folder-pick" :disabled="folderBusy" @click="pickDefaultFolder">{{ folderBusy ? '等待选择…' : '选择文件夹…' }}</button></div></div></section></div>
     <p v-if="folderError" class="folder-pick-error" role="alert">{{ folderError }}</p>
     <footer class="app-foot"><span><i></i>本地 PTY · WebSocket</span><span>命令在你的机器上运行</span></footer>
-    <div v-if="!pairingReady" class="pairing-gate-backdrop">
-      <section class="pairing-gate" role="dialog" aria-modal="true" aria-labelledby="pairing-gate-title">
-        <h1 id="pairing-gate-title">连接本机服务</h1>
-        <p>输入服务启动时显示的五位数字 PIN。PIN 只用于换取当前会话令牌。</p>
-        <form @submit.prevent="completePairing">
-          <label for="pairing-gate-code">五位数字 PIN</label>
-          <input id="pairing-gate-code" :value="pinInput" type="text" inputmode="numeric" maxlength="5" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" placeholder="输入服务启动窗口中的 PIN" @input="onPinInput" />
-          <p v-if="pairingError" class="pairing-gate-error" role="alert">{{ pairingError }}</p>
-          <button class="primary" type="submit" :disabled="pairingBusy">{{ pairingBusy ? '正在验证…' : '验证并继续' }}</button>
-        </form>
+    <div v-if="!sessionReady" class="pairing-gate-backdrop">
+      <section class="pairing-gate local-session-gate" role="dialog" aria-modal="true" aria-labelledby="local-session-gate-title">
+        <h1 id="local-session-gate-title">{{ sessionError ? '无法连接本机服务' : '正在连接本机终端' }}</h1>
+        <p v-if="sessionError" role="alert">{{ sessionError }}</p>
+        <p v-else>本机工作台无需输入 PIN，正在自动建立本机会话。</p>
+        <button v-if="sessionError" class="primary" type="button" @click="initializeSession">重试</button>
       </section>
     </div>
   </main>

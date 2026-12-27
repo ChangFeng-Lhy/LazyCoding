@@ -43,17 +43,19 @@ use url::Url;
 use crate::{
     pairing::{ClientRole, PairError, PairingManager, generate_pin},
     session::{SessionManager, ShellSpec},
-    state::{AppState, EndpointKind, Runtime},
+    state::{AppState, EndpointKind, Runtime, Transport},
     tls::TlsMaterial,
     ws::websocket_handler,
 };
 use url::form_urlencoded;
 
 #[derive(Parser)]
-#[command(about = "本机与局域网浏览器终端（HTTPS）")]
+#[command(about = "本机与局域网浏览器终端")]
 struct Args {
     #[arg(long)]
     listen: Option<SocketAddr>,
+    #[arg(long, help = "显式启用 HTTPS / WSS（当前默认使用 HTTP / WS）")]
+    https: bool,
     #[arg(long, default_value = "frontend/dist")]
     web_root: PathBuf,
 }
@@ -94,10 +96,20 @@ async fn main() -> Result<()> {
     let config_dir = tls::config_dir()?;
     let saved_settings = load_settings(&config_dir);
     let lan_ips = lan_addresses();
-    let tls_material = Arc::new(TlsMaterial::load_or_create(
-        &config_dir,
-        &lan_ips.iter().map(|(_, ip)| *ip).collect::<Vec<_>>(),
-    )?);
+    let use_https = args.https || env_flag("MYSERVER_HTTPS");
+    let transport = if use_https {
+        Transport::Https
+    } else {
+        Transport::Http
+    };
+    let tls_material = if use_https {
+        Some(Arc::new(TlsMaterial::load_or_create(
+            &config_dir,
+            &lan_ips.iter().map(|(_, ip)| *ip).collect::<Vec<_>>(),
+        )?))
+    } else {
+        None
+    };
     let pin = generate_pin()?;
     let pairing = PairingManager::new(pin.clone());
 
@@ -114,7 +126,8 @@ async fn main() -> Result<()> {
         sessions,
         home,
         config_dir.clone(),
-        Arc::clone(&tls_material),
+        tls_material.as_ref().map(Arc::clone),
+        transport,
         local_address.port(),
         dev_port,
         args.web_root.clone(),
@@ -129,18 +142,22 @@ async fn main() -> Result<()> {
 
     if saved_settings.lan_enabled {
         if let Err(error) = start_lan_server(&runtime).await {
-            eprintln!("无法恢复局域网 HTTPS 监听：{error:#}");
+            eprintln!("无法恢复局域网监听：{error:#}");
             let _ = save_settings(&config_dir, &SavedSettings { lan_enabled: false });
         }
     }
 
-    println!("本机工作台：https://{local_address}");
+    println!("本机工作台：{}://{local_address}", transport.scheme());
     println!("配对 PIN：{pin}");
-    println!(
-        "本地 CA 证书：{}（指纹 {})",
-        tls_material.ca_cert_path.display(),
-        tls_material.ca_fingerprint
-    );
+    if let Some(material) = &tls_material {
+        println!(
+            "本地 CA 证书：{}（指纹 {})",
+            material.ca_cert_path.display(),
+            material.ca_fingerprint
+        );
+    } else {
+        println!("传输：HTTP / WS 明文（HTTPS 当前已关闭）");
+    }
     print_remote_access(&runtime, &lan_ips);
 
     let local_state = AppState {
@@ -148,15 +165,31 @@ async fn main() -> Result<()> {
         endpoint: EndpointKind::Local,
     };
     let app = build_router(local_state);
-    let local_tls = RustlsConfig::from_pem_file(&tls_material.cert_path, &tls_material.key_path)
-        .await
-        .context("无法加载本机 HTTPS 证书")?;
     let local_handle = Handle::new();
-    let local_server =
-        axum_server::from_tcp_rustls(local_listener, local_tls)?.handle(local_handle.clone());
+    let serve_task = if let Some(material) = &tls_material {
+        let local_tls = RustlsConfig::from_pem_file(&material.cert_path, &material.key_path)
+            .await
+            .context("无法加载本机 HTTPS 证书")?;
+        let server =
+            axum_server::from_tcp_rustls(local_listener, local_tls)?.handle(local_handle.clone());
+        tokio::spawn(async move {
+            server
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+        })
+    } else {
+        let server = axum_server::from_tcp(local_listener)?.handle(local_handle.clone());
+        tokio::spawn(async move {
+            server
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+        })
+    };
 
     tokio::select! {
-        result = local_server.serve(app.into_make_service_with_connect_info::<SocketAddr>()) => result?,
+        result = serve_task => {
+            result??;
+        }
         _ = tokio::signal::ctrl_c() => {
             stop_lan_server(&runtime).await;
             local_handle.shutdown();
@@ -173,6 +206,7 @@ fn build_router(state: AppState) -> Router {
         .route("/ca.crt", get(ca_certificate))
         .route_service("/remote", ServeFile::new(web_root.join("index.html")))
         .route("/api/pair", post(pair))
+        .route("/api/local/session", post(create_local_session))
         .route("/api/remote/info", get(remote_info))
         .route(
             "/api/remote/settings",
@@ -205,6 +239,15 @@ fn lan_addresses() -> Vec<(String, IpAddr)> {
     addresses
 }
 
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
 fn print_remote_access(runtime: &Runtime, lan_ips: &[(String, IpAddr)]) {
     if !runtime.lan.is_enabled() {
         println!("局域网访问：已关闭（可在本机工作台的设置中开启）");
@@ -219,10 +262,26 @@ fn print_remote_access(runtime: &Runtime, lan_ips: &[(String, IpAddr)]) {
     }
     for (interface, ip) in lan_ips {
         println!(
-            "远程终端（{interface}）：https://{}/remote",
+            "远程终端（{interface}）：{}://{}/remote",
+            runtime.transport.scheme(),
             SocketAddr::new(*ip, runtime.lan_port)
         );
     }
+}
+
+// 本机回环监听上的工作台通过同源 POST 自动取得本机令牌，不需要输入 PIN。
+async fn create_local_session(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    if state.endpoint != EndpointKind::Local {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "只有本机工作台可以创建本机会话",
+        ));
+    }
+    let token = state
+        .pairing
+        .issue_token(ClientRole::Local)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "无法创建本机会话"))?;
+    Ok(Json(json!({ "token": token })))
 }
 
 async fn pair(
@@ -289,10 +348,11 @@ async fn remote_info(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    if !authorized(&headers, &state) {
+    let Some(role) = authorized_role(&headers, &state) else {
         return Err(api_error(StatusCode::UNAUTHORIZED, "令牌无效"));
-    }
-    Ok(Json(remote_service_payload(&state)))
+    };
+    let include_pin = role == ClientRole::Local && state.endpoint == EndpointKind::Local;
+    Ok(Json(remote_service_payload(&state, include_pin)))
 }
 
 async fn remote_settings(
@@ -302,7 +362,10 @@ async fn remote_settings(
     if !authorized(&headers, &state) {
         return Err(api_error(StatusCode::UNAUTHORIZED, "令牌无效"));
     }
-    Ok(Json(remote_service_payload(&state)))
+    Ok(Json(remote_service_payload(
+        &state,
+        state.endpoint == EndpointKind::Local,
+    )))
 }
 
 async fn update_remote_settings(
@@ -337,40 +400,55 @@ async fn update_remote_settings(
     if let Err(error) = save_settings(&state.config_dir, &settings) {
         eprintln!("无法保存局域网设置：{error:#}");
     }
-    Ok(Json(remote_service_payload(&state)))
+    Ok(Json(remote_service_payload(
+        &state,
+        state.endpoint == EndpointKind::Local,
+    )))
 }
 
-fn remote_service_payload(state: &AppState) -> Value {
+fn remote_service_payload(state: &AppState, include_pin: bool) -> Value {
     let lan_enabled = state.lan.is_enabled();
+    let scheme = state.transport.scheme();
     let urls: Vec<Value> = if lan_enabled {
         lan_addresses()
             .into_iter()
             .map(|(interface, ip)| {
                 json!({
                     "interface": interface,
-                    "url": format!("https://{}/remote", SocketAddr::new(ip, state.lan_port)),
+                    "url": format!("{scheme}://{}/remote", SocketAddr::new(ip, state.lan_port)),
                 })
             })
             .collect()
     } else {
         Vec::new()
     };
-    json!({
+    let mut payload = json!({
         "lanEnabled": lan_enabled,
         "listenAddress": SocketAddr::from(([127, 0, 0, 1], state.local_port)).to_string(),
         "port": state.lan_port,
         "localPort": state.local_port,
         "lanPort": state.lan_port,
         "urls": urls,
-        "transport": "HTTPS / WSS",
-        "certificateUrl": "/ca.crt",
-        "certificateFingerprint": state.tls.ca_fingerprint,
+        "transport": if state.transport.is_https() { "HTTPS / WSS" } else { "HTTP / WS" },
+        "certificateUrl": if state.transport.is_https() { "/ca.crt" } else { "" },
+        "certificateFingerprint": state
+            .tls
+            .as_ref()
+            .map(|material| material.ca_fingerprint.as_str())
+            .unwrap_or(""),
         "homePath": state.home.to_string_lossy(),
         "homeLabel": home_label(),
-    })
+    });
+    if include_pin {
+        payload["pin"] = json!(state.pairing.pin());
+    }
+    payload
 }
 
 async fn ca_certificate(State(state): State<AppState>) -> Response {
+    let Some(material) = state.tls.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     match Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/x-x509-ca-cert")
@@ -379,7 +457,7 @@ async fn ca_certificate(State(state): State<AppState>) -> Response {
             "attachment; filename=\"myserver-local-ca.crt\"",
         )
         .header(CACHE_CONTROL, "no-store")
-        .body(Body::from(state.tls.ca_pem.clone()))
+        .body(Body::from(material.ca_pem.clone()))
     {
         Ok(response) => response,
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -404,7 +482,10 @@ async fn request_guard(
     }
 
     let path = request.uri().path();
-    if (path == "/api" || path.starts_with("/api/")) && path != "/api/pair" {
+    if (path == "/api" || path.starts_with("/api/"))
+        && path != "/api/pair"
+        && path != "/api/local/session"
+    {
         let Some(role) = authorized_role(request.headers(), &state) else {
             return api_error(StatusCode::UNAUTHORIZED, "令牌无效或已失效").into_response();
         };
@@ -449,30 +530,47 @@ async fn enable_lan(runtime: &Arc<Runtime>) -> Result<()> {
         return Ok(());
     }
 
-    let addresses = lan_addresses();
-    runtime
-        .tls
-        .regenerate_server_certificate(&addresses.iter().map(|(_, ip)| *ip).collect::<Vec<_>>())?;
+    if runtime.transport.is_https() {
+        let addresses = lan_addresses();
+        let material = runtime.tls.as_ref().context("HTTPS 已启用但未加载证书")?;
+        material.regenerate_server_certificate(
+            &addresses.iter().map(|(_, ip)| *ip).collect::<Vec<_>>(),
+        )?;
+    }
+
     let listener = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, runtime.lan_port))
         .with_context(|| format!("端口 {} 可能已被占用", runtime.lan_port))?;
     listener.set_nonblocking(true)?;
-    let config = RustlsConfig::from_pem_file(&runtime.tls.cert_path, &runtime.tls.key_path)
-        .await
-        .context("无法加载局域网 HTTPS 证书")?;
     let app = build_router(AppState {
         runtime: Arc::clone(runtime),
         endpoint: EndpointKind::Lan,
     });
     let handle = Handle::new();
-    let server = axum_server::from_tcp_rustls(listener, config)?.handle(handle.clone());
-    let task = tokio::spawn(async move {
-        if let Err(error) = server
-            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+    let task = if runtime.transport.is_https() {
+        let material = runtime.tls.as_ref().context("HTTPS 已启用但未加载证书")?;
+        let config = RustlsConfig::from_pem_file(&material.cert_path, &material.key_path)
             .await
-        {
-            eprintln!("局域网 HTTPS 服务异常退出：{error}");
-        }
-    });
+            .context("无法加载局域网 HTTPS 证书")?;
+        let server = axum_server::from_tcp_rustls(listener, config)?.handle(handle.clone());
+        tokio::spawn(async move {
+            if let Err(error) = server
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+            {
+                eprintln!("局域网 HTTPS 服务异常退出：{error}");
+            }
+        })
+    } else {
+        let server = axum_server::from_tcp(listener)?.handle(handle.clone());
+        tokio::spawn(async move {
+            if let Err(error) = server
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+            {
+                eprintln!("局域网 HTTP 服务异常退出：{error}");
+            }
+        })
+    };
     slot.handle = Some(handle);
     slot.task = Some(task);
     runtime.lan.set_enabled(true);
@@ -1397,7 +1495,6 @@ mod tests {
             std::process::id(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ));
-        let tls = Arc::new(TlsMaterial::load_or_create(&config, &[]).unwrap());
         let pairing = PairingManager::new("12345".into());
         let local_token = pairing.issue_token(ClientRole::Local).unwrap();
         let remote_token = pairing.issue_token(ClientRole::Remote).unwrap();
@@ -1409,7 +1506,8 @@ mod tests {
             })),
             home,
             config,
-            tls,
+            None,
+            Transport::Http,
             3000,
             8888,
             PathBuf::from("frontend/dist"),
@@ -1487,7 +1585,7 @@ mod tests {
         let request = Request::builder()
             .uri("/api/remote/info")
             .header("host", "127.0.0.1:3000")
-            .header("origin", "https://attacker.example:3000")
+            .header("origin", "http://attacker.example:3000")
             .header("authorization", format!("Bearer {}", context.local_token))
             .body(Body::empty())
             .unwrap();
@@ -1530,6 +1628,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_session_issues_a_local_token_without_a_pin() {
+        let context = test_context(EndpointKind::Local);
+        let app = build_router(context.state.clone());
+        let request = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/api/local/session")
+            .header("host", host_for(EndpointKind::Local))
+            .header(
+                "origin",
+                format!("http://{}", host_for(EndpointKind::Local)),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let token = value["token"].as_str().unwrap();
+        assert_eq!(
+            context.state.pairing.authorize(token),
+            Some(ClientRole::Local)
+        );
+    }
+
+    #[tokio::test]
+    async fn local_session_still_rejects_cross_origin_requests() {
+        let context = test_context(EndpointKind::Local);
+        let app = build_router(context.state);
+        let request = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/api/local/session")
+            .header("host", host_for(EndpointKind::Local))
+            .header("origin", "http://attacker.example:3000")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn lan_endpoint_does_not_issue_local_session_or_expose_the_pin() {
+        let context = test_context(EndpointKind::Lan);
+        let app = build_router(context.state.clone());
+        let request = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/api/local/session")
+            .header("host", host_for(EndpointKind::Lan))
+            .header("origin", format!("http://{}", host_for(EndpointKind::Lan)))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let response = app
+            .oneshot(api_request_for(
+                EndpointKind::Lan,
+                "/api/remote/info",
+                axum::http::Method::GET,
+                Some(&context.remote_token),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert!(value.get("pin").is_none());
+    }
+
+    #[tokio::test]
     async fn pairing_exchanges_the_pin_for_an_endpoint_bound_token() {
         let context = test_context(EndpointKind::Lan);
         let app = build_router(context.state.clone());
@@ -1537,7 +1708,7 @@ mod tests {
             .method(axum::http::Method::POST)
             .uri("/api/pair")
             .header("host", host_for(EndpointKind::Lan))
-            .header("origin", format!("https://{}", host_for(EndpointKind::Lan)))
+            .header("origin", format!("http://{}", host_for(EndpointKind::Lan)))
             .header("content-type", "application/json")
             .body(Body::from(r#"{"pin":"12 345"}"#))
             .unwrap();
@@ -1558,7 +1729,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_info_reports_https_and_certificate_metadata() {
+    async fn remote_info_reports_http_transport_while_https_is_disabled() {
         let context = test_context(EndpointKind::Local);
         let home = context.state.home.to_string_lossy().into_owned();
         let app = build_router(context.state);
@@ -1577,15 +1748,11 @@ mod tests {
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["homePath"], home);
         assert_eq!(value["homeLabel"], home_label());
-        assert_eq!(value["transport"], "HTTPS / WSS");
+        assert_eq!(value["transport"], "HTTP / WS");
         assert_eq!(value["port"], LAN_PORT);
-        assert_eq!(value["certificateUrl"], "/ca.crt");
-        assert!(
-            value["certificateFingerprint"]
-                .as_str()
-                .unwrap()
-                .contains(':')
-        );
+        assert_eq!(value["pin"], "12345");
+        assert_eq!(value["certificateUrl"], "");
+        assert_eq!(value["certificateFingerprint"], "");
     }
 
     #[tokio::test]

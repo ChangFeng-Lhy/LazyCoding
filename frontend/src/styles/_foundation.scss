@@ -113,6 +113,10 @@ button:focus-visible {
   margin-top: 5px;
 }
 
+.local-session-gate .primary {
+  width: 100%;
+}
+
 .pairing-gate-error {
   margin: 2px 0;
   color: var(--red);
@@ -194,6 +198,22 @@ button:focus-visible {
 
 .remote-service-setting .remote-service-transport {
   color: #d7b16e;
+}
+
+.remote-service-setting .remote-service-pin {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid #3d494d;
+  background: #151d20;
+  color: #c6d0cc;
+}
+
+.remote-service-setting .remote-service-pin code {
+  margin: 0 3px;
+  color: var(--amber);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: .12em;
 }
 
 .remote-service-setting .remote-service-error {
@@ -326,6 +346,23 @@ button:focus-visible {
   color: #91a09b;
   font-size: 12px;
   white-space: nowrap;
+}
+
+.local-pin {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 5px;
+  padding-left: 10px;
+  border-left: 1px solid #364146;
+  color: #a4b0ac;
+  font-size: 11px;
+}
+
+.local-pin code {
+  color: var(--amber);
+  font: 700 12px var(--mono);
+  letter-spacing: .09em;
 }
 
 .local-state i,.terminal-status i,.connection i,.app-foot i {
@@ -511,39 +548,8 @@ button:focus-visible {
   background: #13191d;
 }
 
-.terminal-toolbar {
-  height: 45px;
-  flex: none;
-  padding: 0 14px;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  border-bottom: 1px solid var(--line);
-  background: #1c2428;
-}
-
-.crumb {
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: #d4dbd7;
-  font-size: 10px;
-}
-
-.slash {
-  color: #59676b;
-}
-
-.path-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: #82908f;
-  font: 9px var(--mono);
-}
-
 .terminal-actions {
+  flex: none;
   margin-left: auto;
   display: flex;
   align-items: center;
@@ -1078,9 +1084,6 @@ button:focus-visible {
   .brand {
     padding-right: 12px;
   }
-  .path-text {
-    display: none;
-  }
 }
 
 @media (max-width: design.$breakpoint-mobile) {
@@ -1108,14 +1111,19 @@ button:focus-visible {
     width: 7px;
     height: 7px;
   }
+  .local-pin {
+    margin-left: 2px;
+    padding-left: 6px;
+    font-size: 9px;
+  }
+  .local-pin code {
+    font-size: 10px;
+  }
   .workspace {
     grid-template-columns: minmax(0,1fr);
   }
   .git-pane,.term-pane {
     display: none;
-  }
-  .terminal-toolbar {
-    padding: 0 9px;
   }
   .terminal-empty {
     left: 24px;

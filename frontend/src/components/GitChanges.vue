@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import FileIcon from './FileIcon.vue'
 import type { GitFile } from '../gitTypes'
-import { nextStagedGroupExpanded, resolveStagedGroupDisplay } from '../gitChangesState'
+import { resolveStagedGroupDisplay } from '../gitChangesState'
 
 const props = defineProps<{
   changes: GitFile[]
@@ -163,7 +163,6 @@ const stagedGroup = computed(() => resolveStagedGroupDisplay(props.staged.length
 const rootEl = ref<HTMLElement | null>(null)
 
 watch(() => props.staged.length, async (next, previous) => {
-  stagedExpanded.value = nextStagedGroupExpanded(previous, next, stagedExpanded.value)
   if (previous <= 0 || next > 0) return
 
   const active = document.activeElement as HTMLElement | null
@@ -185,6 +184,11 @@ watch(() => props.staged.length, async (next, previous) => {
   target ??= document.querySelector<HTMLElement>('.pane-heading button[title="刷新 Git 状态"]')
   target?.focus()
 })
+
+function toggleStagedGroup() {
+  if (stagedGroup.value.empty) return
+  stagedExpanded.value = !stagedExpanded.value
+}
 
 function fileKey(file: GitFile) {
   return `${file.staged ? 'staged' : 'change'}:${file.path}`
@@ -281,8 +285,8 @@ async function copyDiagnostics() {
         <p>没有可显示的变更</p>
       </div>
       <div v-else class="sc-groups" :class="{ under: loading }">
-        <section v-if="stagedGroup.visible" class="sc-group" data-git-group="staged">
-          <button class="sc-group-head" type="button" :aria-expanded="stagedGroup.expanded" @click="stagedExpanded = !stagedExpanded">
+        <section class="sc-group" data-git-group="staged">
+          <button class="sc-group-head" type="button" :aria-expanded="stagedGroup.expanded" :aria-disabled="stagedGroup.empty ? 'true' : undefined" @click="toggleStagedGroup">
             <span class="sc-chevron" :class="{ open: stagedGroup.expanded }">›</span>
             <span class="sc-group-title">暂存的更改</span>
             <span class="sc-group-count">{{ staged.length }}</span>

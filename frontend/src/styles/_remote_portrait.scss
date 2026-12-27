@@ -163,6 +163,10 @@
   line-height: 1.5;
 }
 
+.remote-plaintext-note {
+  color: #d7b16e;
+}
+
 .remote-trust-note a {
   width: fit-content;
   min-height: 44px;
@@ -295,8 +299,12 @@
 }
 
 .remote-shell.remote-portrait .remote-transport-note {
-  color: var(--portrait-green);
+  color: var(--portrait-amber);
   font: 10px var(--mono);
+}
+
+.remote-shell.remote-portrait .remote-transport-note.secure {
+  color: var(--portrait-green);
 }
 
 .remote-shell.remote-portrait .remote-quickball {

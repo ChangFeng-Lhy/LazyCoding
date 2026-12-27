@@ -11,7 +11,7 @@ use axum::{
     },
     http::{
         HeaderMap, StatusCode,
-        header::{HOST, ORIGIN},
+        header::{HOST, ORIGIN, USER_AGENT},
     },
     response::{IntoResponse, Response},
 };
@@ -30,6 +30,89 @@ use crate::{
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_HEARTBEAT_CHECK: Duration = Duration::from_secs(5);
 const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceKind {
+    Phone,
+    Tablet,
+    Computer,
+}
+
+impl DeviceKind {
+    fn from_client(value: &str) -> Option<Self> {
+        match value {
+            "phone" => Some(Self::Phone),
+            "tablet" => Some(Self::Tablet),
+            "computer" => Some(Self::Computer),
+            _ => None,
+        }
+    }
+
+    fn from_headers(headers: &HeaderMap) -> Self {
+        let user_agent = headers
+            .get(USER_AGENT)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        let mobile_hint = headers
+            .get("sec-ch-ua-mobile")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| match value.trim() {
+                "?1" => Some(true),
+                "?0" => Some(false),
+                _ => None,
+            });
+        let platform = headers
+            .get("sec-ch-ua-platform")
+            .and_then(|value| value.to_str().ok());
+        detect_device_kind(user_agent, mobile_hint, platform)
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::Phone => "手机",
+            Self::Tablet => "平板",
+            Self::Computer => "电脑",
+        }
+    }
+}
+
+fn detect_device_kind(
+    user_agent: &str,
+    mobile_hint: Option<bool>,
+    platform_hint: Option<&str>,
+) -> DeviceKind {
+    let user_agent = user_agent.to_ascii_lowercase();
+    let platform = platform_hint
+        .unwrap_or("")
+        .trim_matches('"')
+        .to_ascii_lowercase();
+
+    if user_agent.contains("ipad") {
+        return DeviceKind::Tablet;
+    }
+    if user_agent.contains("iphone")
+        || user_agent.contains("ipod")
+        || user_agent.contains("windows phone")
+        || user_agent.contains("iemobile")
+        || user_agent.contains("blackberry")
+    {
+        return DeviceKind::Phone;
+    }
+
+    let android = user_agent.contains("android") || platform == "android";
+    if android {
+        if mobile_hint == Some(true) || user_agent.contains("mobile") || user_agent.contains("mobi")
+        {
+            return DeviceKind::Phone;
+        }
+        return DeviceKind::Tablet;
+    }
+
+    if mobile_hint == Some(true) || user_agent.contains("mobi") {
+        return DeviceKind::Phone;
+    }
+    DeviceKind::Computer
+}
 
 pub fn is_private_lan_address(ip: IpAddr) -> bool {
     match ip {
@@ -52,7 +135,8 @@ pub async fn websocket_handler(
         return StatusCode::FORBIDDEN.into_response();
     }
 
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    let header_device = DeviceKind::from_headers(&headers);
+    ws.on_upgrade(move |socket| handle_socket(socket, state, header_device))
 }
 
 #[cfg(test)]
@@ -85,7 +169,7 @@ pub fn origin_matches_host_with_authority(
     let Some((origin_host, origin_port, scheme)) = parse_origin(origin) else {
         return false;
     };
-    if scheme != "https" || !valid_port(origin_port, state) {
+    if scheme != state.runtime.transport.scheme() || !valid_port(origin_port, state) {
         return false;
     }
     let Some(host) = request_authority(headers, authority) else {
@@ -163,7 +247,7 @@ fn host_is_reachable(host: &str, state: &AppState) -> bool {
     }
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState) {
+async fn handle_socket(socket: WebSocket, state: AppState, header_device: DeviceKind) {
     let (mut sender, mut receiver) = socket.split();
 
     let auth_message = timeout(AUTH_TIMEOUT, receiver.next()).await;
@@ -186,10 +270,15 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     }
 
     let can_manage_local = can_manage_local(role, state.endpoint);
+    let client_device = value
+        .get("deviceKind")
+        .and_then(Value::as_str)
+        .and_then(DeviceKind::from_client)
+        .unwrap_or(header_device);
     let client_name = if can_manage_local {
-        ClientRole::Local.display_name()
+        DeviceKind::Computer.display_name()
     } else {
-        ClientRole::Remote.display_name()
+        client_device.display_name()
     };
     let requested_id = value.get("sessionId").and_then(Value::as_u64);
     let create_request_id = value.get("createRequestId").and_then(Value::as_str);
@@ -479,20 +568,22 @@ mod tests {
     use crate::{
         pairing::PairingManager,
         session::{SessionManager, ShellSpec},
-        state::Runtime,
-        tls::TlsMaterial,
+        state::{Runtime, Transport},
     };
 
     static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
 
     fn state(endpoint: EndpointKind) -> AppState {
+        state_with_transport(endpoint, Transport::Http)
+    }
+
+    fn state_with_transport(endpoint: EndpointKind, transport: Transport) -> AppState {
         let home = PathBuf::from("/tmp");
         let config = std::env::temp_dir().join(format!(
             "myserver-ws-test-{}-{}",
             std::process::id(),
             NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
         ));
-        let tls = Arc::new(TlsMaterial::load_or_create(&config, &[]).unwrap());
         let runtime = Arc::new(Runtime::new(
             PairingManager::new("12345".into()),
             Arc::new(SessionManager::new(ShellSpec {
@@ -501,7 +592,8 @@ mod tests {
             })),
             home,
             config,
-            tls,
+            None,
+            transport,
             3000,
             8888,
             PathBuf::from("frontend/dist"),
@@ -539,8 +631,41 @@ mod tests {
     }
 
     #[test]
-    fn accepts_only_matching_same_host_https_origins_for_bound_service() {
+    fn accepts_only_matching_same_host_http_origins_by_default() {
         let state = state(EndpointKind::Local);
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, "127.0.0.1:3000".parse().unwrap());
+        assert!(origin_matches_host(
+            "http://127.0.0.1:3000",
+            &headers,
+            &state
+        ));
+        assert!(!origin_matches_host(
+            "https://127.0.0.1:3000",
+            &headers,
+            &state
+        ));
+        assert!(!origin_matches_host(
+            "http://example.com:3000",
+            &headers,
+            &state
+        ));
+        assert!(!origin_matches_host(
+            "http://127.0.0.1:3001",
+            &headers,
+            &state
+        ));
+        assert!(!origin_matches_host("null", &headers, &state));
+        assert!(!origin_matches_host(
+            "file:///tmp/index.html",
+            &headers,
+            &state
+        ));
+    }
+
+    #[test]
+    fn https_origin_is_accepted_only_when_https_transport_is_enabled() {
+        let state = state_with_transport(EndpointKind::Local, Transport::Https);
         let mut headers = HeaderMap::new();
         headers.insert(HOST, "127.0.0.1:3000".parse().unwrap());
         assert!(origin_matches_host(
@@ -550,22 +675,6 @@ mod tests {
         ));
         assert!(!origin_matches_host(
             "http://127.0.0.1:3000",
-            &headers,
-            &state
-        ));
-        assert!(!origin_matches_host(
-            "https://example.com:3000",
-            &headers,
-            &state
-        ));
-        assert!(!origin_matches_host(
-            "https://127.0.0.1:3001",
-            &headers,
-            &state
-        ));
-        assert!(!origin_matches_host("null", &headers, &state));
-        assert!(!origin_matches_host(
-            "file:///tmp/index.html",
             &headers,
             &state
         ));
@@ -588,6 +697,55 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(HOST, "192.168.1.2:3443".parse().unwrap());
         assert!(request_host_allowed(&headers, &state));
+    }
+
+    #[test]
+    fn connected_clients_are_grouped_as_phone_tablet_or_computer() {
+        assert_eq!(
+            DeviceKind::from_client("phone").unwrap().display_name(),
+            "手机"
+        );
+        assert_eq!(
+            DeviceKind::from_client("tablet").unwrap().display_name(),
+            "平板"
+        );
+        assert_eq!(
+            DeviceKind::from_client("computer").unwrap().display_name(),
+            "电脑"
+        );
+        assert_eq!(DeviceKind::from_client("watch"), None);
+    }
+
+    #[test]
+    fn device_hints_fall_back_to_phone_tablet_or_computer() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            USER_AGENT,
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(DeviceKind::from_headers(&headers), DeviceKind::Phone);
+
+        headers.insert(
+            USER_AGENT,
+            "Mozilla/5.0 (Linux; Android 14; SM-X700) AppleWebKit/537.36"
+                .parse()
+                .unwrap(),
+        );
+        headers.insert("sec-ch-ua-mobile", "?0".parse().unwrap());
+        headers.insert("sec-ch-ua-platform", r#""Android""#.parse().unwrap());
+        assert_eq!(DeviceKind::from_headers(&headers), DeviceKind::Tablet);
+
+        headers.insert(
+            USER_AGENT,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+                .parse()
+                .unwrap(),
+        );
+        headers.insert("sec-ch-ua-mobile", "?0".parse().unwrap());
+        headers.insert("sec-ch-ua-platform", r#""Windows""#.parse().unwrap());
+        assert_eq!(DeviceKind::from_headers(&headers), DeviceKind::Computer);
     }
 
     #[test]
