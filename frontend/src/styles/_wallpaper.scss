@@ -426,6 +426,143 @@
   line-height: 1.5;
 }
 
+.public-access-section {
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.settings-modal .public-access-row {
+  background: transparent;
+}
+
+.public-access-panel {
+  padding: 4px 24px 18px;
+  display: grid;
+  gap: 12px;
+}
+
+.public-access-copy,
+.public-access-upstream {
+  margin: 0;
+  color: #98a5a5;
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.public-access-field {
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+  color: #c7d0ce;
+  font-size: 11px;
+}
+
+.settings-modal .public-access-field input,
+.settings-modal .public-access-field textarea {
+  width: 100%;
+  min-height: 38px;
+  padding: 9px 11px;
+  border: 1px solid #39464b;
+  border-radius: var(--radius-control);
+  outline: none;
+  background: #171e22;
+  color: #e4eae7;
+  font: 12px var(--mono);
+  resize: vertical;
+}
+
+.settings-modal .public-access-field input:focus-visible,
+.settings-modal .public-access-field textarea:focus-visible {
+  border-color: #9a7836;
+  outline: 2px solid rgb(224 173 79 / 26%);
+  outline-offset: 1px;
+}
+
+.settings-modal .public-access-field input::placeholder,
+.settings-modal .public-access-field textarea::placeholder {
+  color: #657375;
+  opacity: 1;
+}
+
+.settings-modal .public-proxy-hops input {
+  width: 76px;
+}
+
+.public-access-upstream code,
+.public-access-challenge code {
+  color: #e2b65f;
+  font: 12px var(--mono);
+}
+
+.public-access-challenge,
+.public-access-link {
+  min-width: 0;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border: 1px solid #354348;
+  border-radius: var(--radius-component);
+  background: #171e22;
+}
+
+.public-access-challenge > div {
+  min-width: 0;
+  display: grid;
+  gap: 5px;
+}
+
+.public-access-challenge > div > span,
+.public-access-link > span {
+  color: #819092;
+  font-size: 10px;
+}
+
+.public-access-challenge small {
+  color: #8e9b9b;
+  font-size: 10px;
+}
+
+.public-access-challenge button,
+.public-access-apply {
+  min-height: 34px;
+  padding: 0 12px;
+  border: 1px solid #725d31;
+  border-radius: var(--radius-control);
+  background: #3b311e;
+  color: #f0c572;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.public-access-challenge button:disabled,
+.public-access-apply:disabled {
+  opacity: .5;
+  cursor: not-allowed;
+}
+
+.public-access-link a {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: #d7e0dd;
+  font: 11px var(--mono);
+  text-align: right;
+  text-decoration: none;
+}
+
+.public-access-link a:hover {
+  color: var(--amber);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.public-access-panel .lan-access-error {
+  margin: 0 -24px;
+  padding-right: 24px;
+  padding-left: 24px;
+}
+
 .lan-share-view {
   padding: 24px;
 }
@@ -581,6 +718,7 @@
   margin-top: 16px;
   padding-top: 13px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
@@ -605,6 +743,21 @@
   color: var(--amber);
   font-weight: 600;
   text-underline-offset: 3px;
+}
+
+.ca-trust-button {
+  padding: 6px 9px;
+  border: 1px solid #695a3c;
+  border-radius: var(--radius-control);
+  background: #28251f;
+  color: var(--amber);
+  font: 600 10px var(--sans);
+  cursor: pointer;
+}
+
+.ca-trust-button:disabled {
+  opacity: .55;
+  cursor: wait;
 }
 
 .lan-share-note {
@@ -945,6 +1098,16 @@
     padding-right: 18px;
     padding-left: 18px;
   }
+  .public-access-panel {
+    padding-right: 18px;
+    padding-left: 18px;
+  }
+  .public-access-panel .lan-access-error {
+    margin-right: -18px;
+    margin-left: -18px;
+    padding-right: 18px;
+    padding-left: 18px;
+  }
   .lan-share-view {
     padding: 18px;
   }
@@ -999,6 +1162,8 @@
 
 @media (prefers-reduced-motion: reduce) {
   .settings-modal .lan-access-row,
+  .public-access-challenge button,
+  .public-access-apply,
   .lan-disclosure-enter-active,
   .lan-disclosure-leave-active,
   .lan-show-qr-button,

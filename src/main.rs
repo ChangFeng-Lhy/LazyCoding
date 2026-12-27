@@ -1,5 +1,6 @@
 mod git;
 mod pairing;
+mod public_access;
 mod session;
 mod state;
 mod tls;
@@ -23,9 +24,9 @@ use ashpd::{
 use axum::{
     Json, Router,
     body::Body,
-    extract::{ConnectInfo, Query, RawQuery, Request, State},
+    extract::{ConnectInfo, Extension, Query, RawQuery, Request, State},
     http::{
-        HeaderMap, StatusCode,
+        HeaderMap, HeaderName, StatusCode,
         header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE},
     },
     middleware::{self, Next},
@@ -43,6 +44,7 @@ use url::Url;
 
 use crate::{
     pairing::{ClientRole, PairError, PairingManager, generate_pin},
+    public_access::PublicAccessConfig,
     session::{SessionManager, ShellSpec},
     state::{AppState, EndpointKind, OpenProject, Runtime, Transport},
     tls::TlsMaterial,
@@ -70,17 +72,34 @@ struct Args {
 struct SavedSettings {
     #[serde(rename = "lanEnabled", default)]
     lan_enabled: bool,
+    #[serde(rename = "publicAccess", default)]
+    public_access: PublicAccessConfig,
 }
 
 #[derive(Deserialize)]
 struct PairRequest {
+    #[serde(default)]
     pin: String,
+    #[serde(default)]
+    code: String,
 }
 
 #[derive(Deserialize)]
 struct LanSettingRequest {
     enabled: bool,
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PublicAccessRequest {
+    enabled: bool,
+    origin: String,
+    trusted_proxy_peers: Vec<String>,
+    trusted_proxy_hops: usize,
+}
+
+#[derive(Clone, Copy)]
+struct TrustedClientIp(IpAddr);
 
 #[derive(Deserialize)]
 struct OpenProjectsRequest {
@@ -109,6 +128,8 @@ struct SessionEndRequest {
 }
 
 const MAX_SESSION_LABEL_CHARS: usize = 120;
+const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -176,6 +197,7 @@ async fn main() -> Result<()> {
         args.web_root.clone(),
     ));
 
+    runtime.public.load_config(saved_settings.public_access.clone());
     if !args.web_root.is_dir() {
         eprintln!(
             "提示：未找到前端构建目录 {}，请先在 frontend 中运行 npm run build",
@@ -186,7 +208,13 @@ async fn main() -> Result<()> {
     if saved_settings.lan_enabled {
         if let Err(error) = start_lan_server(&runtime).await {
             eprintln!("无法恢复局域网监听：{error:#}");
-            let _ = save_settings(&config_dir, &SavedSettings { lan_enabled: false });
+            let _ = save_settings(
+                &config_dir,
+                &SavedSettings {
+                    lan_enabled: false,
+                    public_access: saved_settings.public_access.clone(),
+                },
+            );
         }
     }
 
@@ -266,6 +294,15 @@ fn build_router(state: AppState) -> Router {
         .route("/ca.crt", get(ca_certificate))
         .route_service("/remote", ServeFile::new(web_root.join("index.html")))
         .route("/api/pair", post(pair))
+        .route("/api/pair/info", get(pair_info))
+        .route(
+            "/api/public/access",
+            get(public_access_settings).put(update_public_access_settings),
+        )
+        .route(
+            "/api/public/access/challenge",
+            post(rotate_public_challenge),
+        )
         .route("/api/local/session", post(create_local_session))
         .route("/api/local/projects", post(update_local_projects))
         .route("/api/local/sessions/name", post(update_local_session_name))
@@ -285,7 +322,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/commit", get(git_commit))
         .route("/ws/events", get(session_events_handler))
         .fallback_service(ServeDir::new(web_root).append_index_html_on_directories(true))
-        .route_layer(middleware::from_fn_with_state(state.clone(), request_guard))
+        .layer(middleware::from_fn_with_state(state.clone(), request_guard))
         .with_state(state)
 }
 
@@ -468,7 +505,7 @@ async fn create_local_session(State(state): State<AppState>) -> Result<Json<Valu
     }
     let token = state
         .pairing
-        .issue_token(ClientRole::Local)
+        .issue_token_for(ClientRole::Local, EndpointKind::Local)
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "无法创建本机会话"))?;
     Ok(Json(json!({ "token": token })))
 }
@@ -584,15 +621,46 @@ fn sanitize_session_label(value: &str) -> Option<String> {
 async fn pair(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    source_ip: Option<axum::extract::Extension<TrustedClientIp>>,
     Json(request): Json<PairRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let role = match state.endpoint {
-        EndpointKind::Local => ClientRole::Local,
-        EndpointKind::Lan => ClientRole::Remote,
+    let result = match state.endpoint {
+        EndpointKind::Local => state.pairing.verify_pin_for(
+            &request.pin,
+            ClientRole::Local,
+            EndpointKind::Local,
+            peer.ip(),
+        ),
+        EndpointKind::Lan => state.pairing.verify_pin_for(
+            &request.pin,
+            ClientRole::Remote,
+            EndpointKind::Lan,
+            peer.ip(),
+        ),
+        EndpointKind::Public => {
+            let Some(Extension(TrustedClientIp(client_ip))) = source_ip else {
+                return Err(api_error(StatusCode::FORBIDDEN, "请求来源不受允许"));
+            };
+            let result = state
+                .pairing
+                .verify_public_challenge(&request.code, client_ip);
+            if !state.public.is_enabled() {
+                state.pairing.revoke_public_access();
+                return Err(api_error(StatusCode::SERVICE_UNAVAILABLE, "公网访问已关闭"));
+            }
+            result
+        }
     };
-    match state.pairing.verify_pin(&request.pin, role, peer.ip()) {
+    match result {
         Ok(token) => Ok(Json(json!({ "token": token }))),
-        Err(PairError::InvalidPin) => Err(api_error(StatusCode::UNAUTHORIZED, "PIN 不正确")),
+        Err(PairError::InvalidPin) => Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            if state.endpoint == EndpointKind::Public {
+                "配对码无效或已过期"
+            } else {
+                "PIN 不正确"
+            },
+        )),
         Err(PairError::Locked { retry_after_secs }) => Err((
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({
@@ -605,6 +673,111 @@ async fn pair(
             "无法创建会话令牌",
         )),
     }
+}
+
+async fn pair_info(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "codeLength": if state.endpoint == EndpointKind::Public { 12 } else { 5 },
+        "endpoint": match state.endpoint {
+            EndpointKind::Local => "local",
+            EndpointKind::Lan => "lan",
+            EndpointKind::Public => "public",
+        },
+    }))
+}
+
+async fn public_access_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    if state.endpoint != EndpointKind::Local || !authorized(&headers, &state) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "只能在本机工作台设置公网访问",
+        ));
+    }
+    Ok(Json(public_access_payload(&state)))
+}
+
+async fn update_public_access_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<PublicAccessRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if state.endpoint != EndpointKind::Local || !authorized(&headers, &state) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "只能在本机工作台设置公网访问",
+        ));
+    }
+    let public_config = PublicAccessConfig {
+        origin: request.origin,
+        trusted_proxy_peers: request.trusted_proxy_peers,
+        trusted_proxy_hops: request.trusted_proxy_hops,
+    };
+    if request.enabled {
+        public_config
+            .validate()
+            .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    }
+
+    let mut settings = load_settings(&state.config_dir);
+    settings.public_access = public_config.clone();
+    if !request.enabled {
+        configure_public_access(&state.runtime, public_config, false, false)
+            .await
+            .map_err(|error| {
+                api_error(StatusCode::CONFLICT, format!("无法关闭公网访问：{error:#}"))
+            })?;
+        save_settings(&state.config_dir, &settings)
+            .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        return Ok(Json(public_access_payload(&state)));
+    }
+
+    save_settings(&state.config_dir, &settings)
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    configure_public_access(&state.runtime, public_config, true, false)
+        .await
+        .map_err(|error| api_error(StatusCode::CONFLICT, format!("无法开启公网访问：{error:#}")))?;
+    Ok(Json(public_access_payload(&state)))
+}
+
+async fn rotate_public_challenge(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    if state.endpoint != EndpointKind::Local || !authorized(&headers, &state) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "只能在本机工作台管理配对码",
+        ));
+    }
+    if !state.public.is_enabled() {
+        return Err(api_error(StatusCode::CONFLICT, "请先开启公网访问"));
+    }
+    state
+        .pairing
+        .create_public_challenge()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "无法生成公网配对码"))?;
+    Ok(Json(public_access_payload(&state)))
+}
+
+fn public_access_payload(state: &AppState) -> Value {
+    let config = state.public.saved_config();
+    let challenge = if state.public.is_enabled() {
+        state.pairing.public_challenge_status()
+    } else {
+        None
+    };
+    json!({
+        "enabled": state.public.is_enabled(),
+        "origin": config.origin,
+        "trustedProxyPeers": config.trusted_proxy_peers,
+        "trustedProxyHops": config.trusted_proxy_hops,
+        "upstream": format!("http://127.0.0.1:{}", state.public.upstream_port()),
+        "pairingChallenge": challenge.as_ref().map(|challenge| challenge.code.as_str()),
+        "challengeExpiresInSeconds": challenge.map(|challenge| challenge.expires_in_seconds),
+    })
 }
 
 async fn remote_sessions(
@@ -713,9 +886,8 @@ async fn update_remote_settings(
             format!("无法开启局域网访问：{error:#}"),
         ));
     }
-    let settings = SavedSettings {
-        lan_enabled: request.enabled,
-    };
+    let mut settings = load_settings(&state.config_dir);
+    settings.lan_enabled = request.enabled;
     if let Err(error) = save_settings(&state.config_dir, &settings) {
         eprintln!("无法保存局域网设置：{error:#}");
     }
@@ -784,6 +956,9 @@ fn remote_service_payload(state: &AppState, include_pin: bool) -> Value {
 }
 
 async fn ca_certificate(State(state): State<AppState>) -> Response {
+    if state.endpoint == EndpointKind::Public {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let Some(material) = state.tls.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -804,24 +979,86 @@ async fn ca_certificate(State(state): State<AppState>) -> Response {
 
 async fn request_guard(
     State(state): State<AppState>,
-    request: Request<Body>,
+    mut request: Request<Body>,
     next: Next,
 ) -> Response {
-    let authority = request.uri().authority().map(|value| value.as_str());
-    if !ws::request_host_allowed_with_authority(request.headers(), authority, &state) {
-        return api_error(StatusCode::FORBIDDEN, "请求主机不受允许").into_response();
-    }
-    if let Some(origin) = request.headers().get(axum::http::header::ORIGIN)
-        && !origin.to_str().is_ok_and(|value| {
-            ws::origin_matches_host_with_authority(value, request.headers(), authority, &state)
-        })
-    {
-        return api_error(StatusCode::FORBIDDEN, "请求来源不受允许").into_response();
+    let authority = request
+        .uri()
+        .authority()
+        .map(|value| value.as_str().to_string());
+    let authority = authority.as_deref();
+    if state.endpoint == EndpointKind::Public {
+        if !state.public.is_enabled() {
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "公网访问已关闭").into_response();
+        }
+        let Some(config) = state.public.validated_config() else {
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "公网访问配置无效").into_response();
+        };
+        let Some(ConnectInfo(peer)) = request.extensions().get::<ConnectInfo<SocketAddr>>() else {
+            return api_error(StatusCode::FORBIDDEN, "无法验证反向代理来源").into_response();
+        };
+        let Some(forwarded_for) = single_header(request.headers(), &X_FORWARDED_FOR) else {
+            return api_error(StatusCode::FORBIDDEN, "无法验证反向代理客户端地址").into_response();
+        };
+        let Some(forwarded_proto) = single_header(request.headers(), &X_FORWARDED_PROTO) else {
+            return api_error(StatusCode::FORBIDDEN, "无法验证 HTTPS 入口").into_response();
+        };
+        let Some(client_ip) = config.client_ip(peer.ip(), forwarded_for, forwarded_proto) else {
+            return api_error(StatusCode::FORBIDDEN, "反向代理来源不受允许").into_response();
+        };
+        request.extensions_mut().insert(TrustedClientIp(client_ip));
+
+        let host_matches = public_request_host_matches(request.headers(), authority, &config);
+        if !host_matches {
+            return api_error(StatusCode::FORBIDDEN, "请求主机不受允许").into_response();
+        }
+        let path = request.uri().path();
+        let origin = single_header(request.headers(), &axum::http::header::ORIGIN);
+        if request.headers().contains_key(axum::http::header::ORIGIN) && origin.is_none() {
+            return api_error(StatusCode::FORBIDDEN, "请求来源不受允许").into_response();
+        }
+        let origin_required = path == "/ws"
+            || path == "/ws/events"
+            || ((path == "/api" || path.starts_with("/api/"))
+                && request.method() != axum::http::Method::GET
+                && request.method() != axum::http::Method::HEAD);
+        if origin.is_some_and(|origin| !config.origin_matches(origin))
+            || (origin_required && origin.is_none())
+        {
+            return api_error(StatusCode::FORBIDDEN, "请求来源不受允许").into_response();
+        }
+    } else {
+        if !ws::request_host_allowed_with_authority(request.headers(), authority, &state) {
+            return api_error(StatusCode::FORBIDDEN, "请求主机不受允许").into_response();
+        }
+        if let Some(origin) = request.headers().get(axum::http::header::ORIGIN)
+            && !origin.to_str().is_ok_and(|value| {
+                ws::origin_matches_host_with_authority(value, request.headers(), authority, &state)
+            })
+        {
+            return api_error(StatusCode::FORBIDDEN, "请求来源不受允许").into_response();
+        }
     }
 
     let path = request.uri().path();
+    let method = request.method().clone();
+    if state.endpoint == EndpointKind::Public
+        && !path.starts_with("/api/")
+        && path != "/api"
+        && !matches!(path, "/ws" | "/ws/events")
+        && !public_static_route_allowed(path, &method)
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if state.endpoint == EndpointKind::Public
+        && (path == "/api" || path.starts_with("/api/"))
+        && !public_api_route_allowed(path, &method)
+    {
+        return api_error(StatusCode::FORBIDDEN, "公网入口不允许此操作").into_response();
+    }
     if (path == "/api" || path.starts_with("/api/"))
         && path != "/api/pair"
+        && path != "/api/pair/info"
         && path != "/api/local/session"
     {
         let Some(role) = authorized_role(request.headers(), &state) else {
@@ -829,7 +1066,7 @@ async fn request_guard(
         };
         let local_only = path == "/api/remote/settings" || !path.starts_with("/api/remote/");
         let remote_git_read = role == ClientRole::Remote
-            && state.endpoint == EndpointKind::Lan
+            && matches!(state.endpoint, EndpointKind::Lan | EndpointKind::Public)
             && remote_git_read_allowed(&request, &state);
         if local_only
             && (role != ClientRole::Local || state.endpoint != EndpointKind::Local)
@@ -838,7 +1075,63 @@ async fn request_guard(
             return api_error(StatusCode::FORBIDDEN, "此操作只能由本机工作台执行").into_response();
         }
     }
-    next.run(request).await
+    let is_api = path == "/api" || path.starts_with("/api/");
+    let mut response = next.run(request).await;
+    if is_api {
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, "no-store".parse().unwrap());
+    }
+    response
+}
+
+fn single_header<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+fn public_request_host_matches(
+    headers: &HeaderMap,
+    authority: Option<&str>,
+    config: &public_access::ValidatedPublicAccess,
+) -> bool {
+    let header_host = single_header(headers, &axum::http::header::HOST);
+    if headers.contains_key(axum::http::header::HOST) && header_host.is_none() {
+        return false;
+    }
+    match (header_host, authority) {
+        (Some(header_host), Some(authority)) => {
+            config.authority_matches(header_host) && config.authority_matches(authority)
+        }
+        (Some(header_host), None) => config.authority_matches(header_host),
+        (None, Some(authority)) => config.authority_matches(authority),
+        (None, None) => false,
+    }
+}
+
+fn public_api_route_allowed(path: &str, method: &axum::http::Method) -> bool {
+    if path == "/api/pair" {
+        return *method == axum::http::Method::POST;
+    }
+    if path == "/api/pair/info" || path == "/api/remote/sessions" {
+        return *method == axum::http::Method::GET;
+    }
+    *method == axum::http::Method::GET
+        && matches!(
+            path,
+            "/api/git"
+                | "/api/git/diff"
+                | "/api/commit/file"
+                | "/api/timeline"
+                | "/api/head"
+                | "/api/commit"
+        )
+}
+
+fn public_static_route_allowed(path: &str, method: &axum::http::Method) -> bool {
+    (method == axum::http::Method::GET || method == axum::http::Method::HEAD)
+        && (path == "/remote" || path == "/favicon.svg" || path.starts_with("/assets/"))
 }
 
 fn remote_git_read_allowed(request: &Request<Body>, state: &AppState) -> bool {
@@ -873,7 +1166,7 @@ fn remote_git_read_allowed(request: &Request<Body>, state: &AppState) -> bool {
 fn authorized_role(headers: &HeaderMap, state: &AppState) -> Option<ClientRole> {
     let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
     let token = value.strip_prefix("Bearer ")?.trim();
-    state.pairing.authorize(token)
+    state.pairing.authorize_for(token, state.endpoint)
 }
 
 pub(crate) fn authorized(headers: &HeaderMap, state: &AppState) -> bool {
@@ -979,6 +1272,90 @@ async fn start_lan_server(runtime: &Arc<Runtime>) -> Result<()> {
 async fn stop_lan_server(runtime: &Arc<Runtime>) {
     if let Err(error) = disable_lan(runtime).await {
         eprintln!("关闭局域网访问时出错：{error:#}");
+    }
+}
+
+async fn configure_public_access(
+    runtime: &Arc<Runtime>,
+    config: PublicAccessConfig,
+    enabled: bool,
+    rotate_challenge: bool,
+) -> Result<()> {
+    let mut slot = runtime.public.slot().await;
+    if !enabled {
+        stop_public_server(runtime, &mut slot).await;
+        runtime.public.load_config(config);
+        return Ok(());
+    }
+
+    config.validate().map_err(anyhow::Error::msg)?;
+    if runtime.public.is_enabled()
+        && slot.handle.is_some()
+        && runtime.public.saved_config() == config
+    {
+        if rotate_challenge {
+            runtime.pairing.create_public_challenge()?;
+        }
+        return Ok(());
+    }
+
+    stop_public_server(runtime, &mut slot).await;
+    runtime
+        .public
+        .update_config(config)
+        .map_err(anyhow::Error::msg)?;
+    runtime.pairing.create_public_challenge()?;
+
+    let address = SocketAddr::from(([127, 0, 0, 1], runtime.public.upstream_port()));
+    let listener = match std::net::TcpListener::bind(address) {
+        Ok(listener) => listener,
+        Err(error) => {
+            runtime.pairing.revoke_public_access();
+            return Err(error).with_context(|| format!("无法绑定 loopback upstream {address}"));
+        }
+    };
+    runtime
+        .public
+        .set_upstream_port(listener.local_addr()?.port());
+    listener.set_nonblocking(true)?;
+    let app = build_router(AppState {
+        runtime: Arc::clone(runtime),
+        endpoint: EndpointKind::Public,
+    });
+    let handle = Handle::new();
+    let server = axum_server::from_tcp(listener)?.handle(handle.clone());
+    slot.handle = Some(handle);
+    runtime.public.set_enabled(true);
+    let server_runtime = Arc::clone(runtime);
+    let task = tokio::spawn(async move {
+        if let Err(error) = server
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+            .await
+        {
+            server_runtime.public.set_enabled(false);
+            server_runtime.pairing.revoke_public_access();
+            eprintln!("公网 loopback upstream 异常退出：{error}");
+        }
+    });
+    slot.task = Some(task);
+    Ok(())
+}
+
+async fn stop_public_server(runtime: &Arc<Runtime>, slot: &mut state::PublicServerSlot) {
+    runtime.public.set_enabled(false);
+    runtime.pairing.revoke_public_access();
+    let handle = slot.handle.take();
+    let task = slot.task.take();
+    if let Some(handle) = handle {
+        handle.graceful_shutdown(Some(Duration::from_secs(1)));
+    }
+    if let Some(mut task) = task
+        && tokio::time::timeout(Duration::from_secs(2), &mut task)
+            .await
+            .is_err()
+    {
+        task.abort();
+        let _ = task.await;
     }
 }
 
@@ -1554,8 +1931,13 @@ async fn git_timeline(
         .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "缺少仓库路径"))?;
     let path = dunce::canonicalize(path)
         .map_err(|_| api_error(StatusCode::NOT_FOUND, "目录不存在或无法访问"))?;
-    if !path.starts_with(&state.home) || !path.is_dir() {
-        return Err(api_error(StatusCode::FORBIDDEN, "只能访问主目录下的项目"));
+    let allowed_path = if state.endpoint == EndpointKind::Public {
+        state.runtime.is_remote_project(&path)
+    } else {
+        path.starts_with(&state.home)
+    };
+    if !allowed_path || !path.is_dir() {
+        return Err(api_error(StatusCode::FORBIDDEN, "只能访问已授权或当前打开的项目目录"));
     }
     let Some(path) = path.to_str() else {
         return Err(api_error(StatusCode::BAD_REQUEST, "仓库路径必须是 UTF-8"));
@@ -1727,7 +2109,12 @@ async fn git_commit(
     }
     let path = query.path.ok_or(StatusCode::BAD_REQUEST)?;
     let path = dunce::canonicalize(path).map_err(|_| StatusCode::BAD_REQUEST)?;
-    if !path.starts_with(&state.home) || !path.is_dir() {
+    let allowed_path = if state.endpoint == EndpointKind::Public {
+        state.runtime.is_remote_project(&path)
+    } else {
+        path.starts_with(&state.home)
+    };
+    if !allowed_path || !path.is_dir() {
         return Err(StatusCode::FORBIDDEN);
     }
     let Some(path) = path.to_str() else {
@@ -1943,8 +2330,12 @@ mod tests {
         ));
         let tls = Arc::new(TlsMaterial::load_or_create(&config, &[]).unwrap());
         let pairing = PairingManager::new("12345".into());
-        let local_token = pairing.issue_token(ClientRole::Local).unwrap();
-        let remote_token = pairing.issue_token(ClientRole::Remote).unwrap();
+        let local_token = pairing
+            .issue_token_for(ClientRole::Local, EndpointKind::Local)
+            .unwrap();
+        let remote_token = pairing
+            .issue_token_for(ClientRole::Remote, endpoint)
+            .unwrap();
         let runtime = Arc::new(Runtime::new(
             pairing,
             Arc::new(SessionManager::new(ShellSpec {
@@ -1967,6 +2358,21 @@ mod tests {
         }
     }
 
+    fn public_context() -> TestContext {
+        let context = test_context(EndpointKind::Public);
+        context
+            .state
+            .public
+            .update_config(PublicAccessConfig {
+                origin: "https://remote.example:3397".into(),
+                trusted_proxy_peers: vec!["127.0.0.1/32".into()],
+                trusted_proxy_hops: 1,
+            })
+            .unwrap();
+        context.state.public.set_enabled(true);
+        context
+    }
+
     fn test_state() -> AppState {
         test_context(EndpointKind::Local).state
     }
@@ -1975,6 +2381,7 @@ mod tests {
         match endpoint {
             EndpointKind::Local => "127.0.0.1:3000",
             EndpointKind::Lan => "192.168.1.2:3443",
+            EndpointKind::Public => "remote.example:3397",
         }
     }
 
@@ -1988,14 +2395,26 @@ mod tests {
         method: axum::http::Method,
         token: Option<&str>,
     ) -> Request<Body> {
-        let mut request = Request::builder()
+        let mut builder = Request::builder()
             .method(method)
             .uri(path)
             .header("host", host_for(endpoint));
-        if let Some(token) = token {
-            request = request.header("authorization", format!("Bearer {token}"));
+        if endpoint == EndpointKind::Public {
+            builder = builder
+                .header("origin", "https://remote.example:3397")
+                .header("x-forwarded-for", "198.51.100.20")
+                .header("x-forwarded-proto", "https");
         }
-        request.body(Body::empty()).unwrap()
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let mut request = builder.body(Body::empty()).unwrap();
+        if endpoint == EndpointKind::Public {
+            request.extensions_mut().insert(ConnectInfo(
+                "127.0.0.1:50000".parse::<SocketAddr>().unwrap(),
+            ));
+        }
+        request
     }
 
     fn api_json_request_for(
@@ -2005,15 +2424,57 @@ mod tests {
         token: Option<&str>,
         body: Value,
     ) -> Request<Body> {
-        let mut request = Request::builder()
+        let mut builder = Request::builder()
             .method(method)
             .uri(path)
             .header("host", host_for(endpoint))
             .header("content-type", "application/json");
-        if let Some(token) = token {
-            request = request.header("authorization", format!("Bearer {token}"));
+        if endpoint == EndpointKind::Public {
+            builder = builder
+                .header("origin", "https://remote.example:3397")
+                .header("x-forwarded-for", "198.51.100.20")
+                .header("x-forwarded-proto", "https");
         }
-        request.body(Body::from(body.to_string())).unwrap()
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let mut request = builder.body(Body::from(body.to_string())).unwrap();
+        if endpoint == EndpointKind::Public {
+            request.extensions_mut().insert(ConnectInfo(
+                "127.0.0.1:50000".parse::<SocketAddr>().unwrap(),
+            ));
+        }
+        request
+    }
+
+    fn public_request_with(
+        path: &str,
+        method: axum::http::Method,
+        token: Option<&str>,
+        host: Option<&str>,
+        origin: Option<&str>,
+        peer: &str,
+        forwarded_for: &str,
+    ) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("x-forwarded-for", forwarded_for)
+            .header("x-forwarded-proto", "https");
+        if let Some(host) = host {
+            builder = builder.header("host", host);
+        }
+        if let Some(origin) = origin {
+            builder = builder.header("origin", origin);
+        }
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let mut request = builder.body(Body::empty()).unwrap();
+        request.extensions_mut().insert(ConnectInfo(
+            format!("{peer}:50000").parse::<SocketAddr>().unwrap(),
+        ));
+        request
     }
 
     #[tokio::test]
@@ -2044,6 +2505,633 @@ mod tests {
                 assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn public_endpoint_is_closed_by_default() {
+        let context = test_context(EndpointKind::Public);
+        assert!(!context.state.public.is_enabled());
+        let response = build_router(context.state)
+            .oneshot(api_request_for(
+                EndpointKind::Public,
+                "/api/pair/info",
+                axum::http::Method::GET,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn public_configuration_persists_without_reopening_the_endpoint_on_restart() {
+        let context = test_context(EndpointKind::Local);
+        let config = PublicAccessConfig {
+            origin: "https://remote.example:3397".into(),
+            trusted_proxy_peers: vec!["127.0.0.1/32".into()],
+            trusted_proxy_hops: 1,
+        };
+        let serialized = serde_json::to_value(&SavedSettings {
+            lan_enabled: true,
+            public_access: config.clone(),
+            ..SavedSettings::default()
+        })
+        .unwrap();
+        assert!(serialized.get("publicEnabled").is_none());
+        save_settings(
+            &context.state.config_dir,
+            &SavedSettings {
+                lan_enabled: true,
+                public_access: config.clone(),
+                ..SavedSettings::default()
+            },
+        )
+        .unwrap();
+        let restored = load_settings(&context.state.config_dir);
+        assert_eq!(restored.public_access, config);
+        context.state.public.load_config(restored.public_access);
+        assert!(!context.state.public.is_enabled());
+    }
+
+    #[tokio::test]
+    async fn public_endpoint_checks_exact_host_origin_and_proxy_peer() {
+        let context = public_context();
+        let app = build_router(context.state.clone());
+        let accepted = app
+            .clone()
+            .oneshot(public_request_with(
+                "/api/pair/info",
+                axum::http::Method::GET,
+                None,
+                Some("remote.example:3397"),
+                Some("https://remote.example:3397"),
+                "127.0.0.1",
+                "198.51.100.20",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
+
+        let mut mismatched_authority = Request::builder()
+            .uri("https://remote.example:3398/api/pair/info")
+            .header("host", "remote.example:3397")
+            .header("origin", "https://remote.example:3397")
+            .header("x-forwarded-for", "198.51.100.20")
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        mismatched_authority.extensions_mut().insert(ConnectInfo(
+            "127.0.0.1:50000".parse::<SocketAddr>().unwrap(),
+        ));
+        let response = app.clone().oneshot(mismatched_authority).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let mut authority_only = Request::builder()
+            .uri("https://remote.example:3397/api/pair/info")
+            .header("origin", "https://remote.example:3397")
+            .header("x-forwarded-for", "198.51.100.20")
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        authority_only.extensions_mut().insert(ConnectInfo(
+            "127.0.0.1:50000".parse::<SocketAddr>().unwrap(),
+        ));
+        let response = app.clone().oneshot(authority_only).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        for (host, origin) in [
+            (
+                Some("attacker.example:3397"),
+                Some("https://remote.example:3397"),
+            ),
+            (
+                Some("remote.example:3398"),
+                Some("https://remote.example:3397"),
+            ),
+            (Some("remote.example"), Some("https://remote.example:3397")),
+            (
+                Some("remote.example:3397"),
+                Some("http://remote.example:3397"),
+            ),
+            (
+                Some("remote.example:3397"),
+                Some("https://attacker.example:3397"),
+            ),
+            (
+                Some("remote.example:3397"),
+                Some("https://remote.example:3398"),
+            ),
+            (Some("remote.example:3397"), Some("null")),
+            (Some("remote.example:3397"), Some("")),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(public_request_with(
+                    "/api/pair/info",
+                    axum::http::Method::GET,
+                    None,
+                    host,
+                    origin,
+                    "127.0.0.1",
+                    "198.51.100.20",
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "{host:?} {origin:?}"
+            );
+        }
+
+        let missing_origin = app
+            .clone()
+            .oneshot(public_request_with(
+                "/api/pair",
+                axum::http::Method::POST,
+                None,
+                Some("remote.example:3397"),
+                None,
+                "127.0.0.1",
+                "198.51.100.20",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing_origin.status(), StatusCode::FORBIDDEN);
+
+        let untrusted_proxy = app
+            .oneshot(public_request_with(
+                "/api/pair/info",
+                axum::http::Method::GET,
+                None,
+                Some("remote.example:3397"),
+                Some("https://remote.example:3397"),
+                "127.0.0.2",
+                "203.0.113.9",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(untrusted_proxy.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn public_endpoint_enforces_remote_routes_and_token_scope() {
+        let context = public_context();
+        context.state.replace_open_projects(vec![OpenProject {
+            path: context.state.home.clone(),
+            name: "临时目录".into(),
+            active: true,
+        }]);
+        let lan_token = context
+            .state
+            .pairing
+            .issue_token_for(ClientRole::Remote, EndpointKind::Lan)
+            .unwrap();
+        let app = build_router(context.state.clone());
+
+        let sessions = app
+            .clone()
+            .oneshot(api_request_for(
+                EndpointKind::Public,
+                "/api/remote/sessions",
+                axum::http::Method::GET,
+                Some(&context.remote_token),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(sessions.status(), StatusCode::OK);
+
+        for token in [&context.local_token, &lan_token] {
+            let response = app
+                .clone()
+                .oneshot(api_request_for(
+                    EndpointKind::Public,
+                    "/api/remote/sessions",
+                    axum::http::Method::GET,
+                    Some(token),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        for (path, method) in [
+            ("/api/remote/info", axum::http::Method::GET),
+            ("/api/remote/settings", axum::http::Method::GET),
+            ("/api/remote/settings", axum::http::Method::PUT),
+            ("/api/local/session", axum::http::Method::POST),
+            ("/api/local/projects", axum::http::Method::POST),
+            ("/api/local/sessions/name", axum::http::Method::POST),
+            ("/api/local/sessions/end", axum::http::Method::POST),
+            ("/api/pick-folder", axum::http::Method::POST),
+            ("/api/public/access", axum::http::Method::GET),
+            ("/api/public/access/challenge", axum::http::Method::POST),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(api_request_for(
+                    EndpointKind::Public,
+                    path,
+                    method,
+                    Some(&context.remote_token),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+
+        for path in ["/", "/ca.crt", "/index.html"] {
+            let response = app
+                .clone()
+                .oneshot(api_request_for(
+                    EndpointKind::Public,
+                    path,
+                    axum::http::Method::GET,
+                    Some(&context.remote_token),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+
+        let query = form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", &context.state.home.to_string_lossy())
+            .finish();
+        let git = app
+            .oneshot(api_request_for(
+                EndpointKind::Public,
+                &format!("/api/git?{query}"),
+                axum::http::Method::GET,
+                Some(&context.remote_token),
+            ))
+            .await
+            .unwrap();
+        assert_ne!(git.status(), StatusCode::FORBIDDEN);
+        assert_ne!(git.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn public_static_allowlist_contains_remote_assets_only() {
+        assert!(public_static_route_allowed(
+            "/remote",
+            &axum::http::Method::GET
+        ));
+        assert!(public_static_route_allowed(
+            "/assets/index.js",
+            &axum::http::Method::GET
+        ));
+        assert!(public_static_route_allowed(
+            "/favicon.svg",
+            &axum::http::Method::HEAD
+        ));
+        assert!(!public_static_route_allowed("/", &axum::http::Method::GET));
+        assert!(!public_static_route_allowed(
+            "/ca.crt",
+            &axum::http::Method::GET
+        ));
+        assert!(!public_static_route_allowed(
+            "/remote",
+            &axum::http::Method::POST
+        ));
+    }
+
+    #[tokio::test]
+    async fn public_pairing_consumes_the_challenge_and_issues_a_scoped_token() {
+        let context = public_context();
+        let code = context
+            .state
+            .pairing
+            .create_public_challenge()
+            .unwrap()
+            .code;
+        let app = build_router(context.state.clone());
+        let response = app
+            .clone()
+            .oneshot(api_json_request_for(
+                EndpointKind::Public,
+                "/api/pair",
+                axum::http::Method::POST,
+                None,
+                json!({ "code": &code }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let token = value["token"].as_str().unwrap();
+        assert_eq!(token.len(), 64);
+        assert_eq!(
+            context
+                .state
+                .pairing
+                .authorize_for(token, EndpointKind::Public),
+            Some(ClientRole::Remote)
+        );
+        assert_eq!(
+            context
+                .state
+                .pairing
+                .authorize_for(token, EndpointKind::Lan),
+            None
+        );
+
+        let repeated = app
+            .oneshot(api_json_request_for(
+                EndpointKind::Public,
+                "/api/pair",
+                axum::http::Method::POST,
+                None,
+                json!({ "code": &code }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(repeated.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn disabling_public_access_revokes_only_public_tokens_and_notifies_connections() {
+        let context = public_context();
+        context.state.lan.set_enabled(true);
+        let lan_token = context
+            .state
+            .pairing
+            .issue_token_for(ClientRole::Remote, EndpointKind::Lan)
+            .unwrap();
+        context.state.pairing.create_public_challenge().unwrap();
+        let mut public_watch = context.state.public.subscribe();
+        let local_state = AppState {
+            runtime: Arc::clone(&context.state.runtime),
+            endpoint: EndpointKind::Local,
+        };
+        let response = build_router(local_state)
+            .oneshot(api_json_request_for(
+                EndpointKind::Local,
+                "/api/public/access",
+                axum::http::Method::PUT,
+                Some(&context.local_token),
+                json!({
+                    "enabled": false,
+                    "origin": "https://remote.example:3397",
+                    "trustedProxyPeers": ["127.0.0.1/32"],
+                    "trustedProxyHops": 1,
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!context.state.public.is_enabled());
+        assert!(context.state.lan.is_enabled());
+        assert_eq!(
+            context
+                .state
+                .pairing
+                .authorize_for(&context.remote_token, EndpointKind::Public),
+            None
+        );
+        assert_eq!(
+            context
+                .state
+                .pairing
+                .authorize_for(&lan_token, EndpointKind::Lan),
+            Some(ClientRole::Remote)
+        );
+        assert!(context.state.pairing.public_challenge_status().is_none());
+        public_watch.changed().await.unwrap();
+        assert!(!*public_watch.borrow());
+    }
+
+    #[tokio::test]
+    async fn public_upstream_starts_on_loopback_and_closes_with_its_endpoint() {
+        let context = test_context(EndpointKind::Public);
+        context.state.public.set_upstream_port(0);
+        let config = PublicAccessConfig {
+            origin: "https://remote.example:3397".into(),
+            trusted_proxy_peers: vec!["127.0.0.1/32".into()],
+            trusted_proxy_hops: 1,
+        };
+        configure_public_access(&context.state.runtime, config.clone(), true, false)
+            .await
+            .unwrap();
+        let upstream = SocketAddr::from(([127, 0, 0, 1], context.state.public.upstream_port()));
+        assert!(tokio::net::TcpStream::connect(upstream).await.is_ok());
+
+        let challenge = context.state.pairing.public_challenge_status().unwrap();
+        let public_token = context
+            .state
+            .pairing
+            .verify_public_challenge(&challenge.code, "198.51.100.20".parse().unwrap())
+            .unwrap();
+        let lan_token = context
+            .state
+            .pairing
+            .issue_token_for(ClientRole::Remote, EndpointKind::Lan)
+            .unwrap();
+        let mut public_watch = context.state.public.subscribe();
+
+        configure_public_access(&context.state.runtime, config, false, false)
+            .await
+            .unwrap();
+        assert!(!context.state.public.is_enabled());
+        let slot = context.state.public.slot().await;
+        assert!(slot.handle.is_none());
+        assert!(slot.task.is_none());
+        drop(slot);
+        assert_eq!(
+            context
+                .state
+                .pairing
+                .authorize_for(&public_token, EndpointKind::Public),
+            None
+        );
+        assert_eq!(
+            context
+                .state
+                .pairing
+                .authorize_for(&lan_token, EndpointKind::Lan),
+            Some(ClientRole::Remote)
+        );
+        public_watch.changed().await.unwrap();
+        assert!(!*public_watch.borrow());
+    }
+
+    #[tokio::test]
+    async fn public_websocket_attaches_to_an_existing_pty_and_closes_on_disable() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+
+        let context = test_context(EndpointKind::Public);
+        context.state.public.set_upstream_port(0);
+        let session = context
+            .state
+            .sessions
+            .create(context.state.home.clone())
+            .unwrap();
+        let session_id = session.id();
+        let config = PublicAccessConfig {
+            origin: "https://remote.example:3397".into(),
+            trusted_proxy_peers: vec!["127.0.0.1/32".into()],
+            trusted_proxy_hops: 1,
+        };
+        configure_public_access(&context.state.runtime, config.clone(), true, false)
+            .await
+            .unwrap();
+        let token = context
+            .state
+            .pairing
+            .issue_token_for(ClientRole::Remote, EndpointKind::Public)
+            .unwrap();
+
+        let address = format!("ws://127.0.0.1:{}/ws", context.state.public.upstream_port());
+        let mut request = address.into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("host", "remote.example:3397".parse().unwrap());
+        request
+            .headers_mut()
+            .insert("origin", "https://remote.example:3397".parse().unwrap());
+        request
+            .headers_mut()
+            .insert("x-forwarded-for", "198.51.100.20".parse().unwrap());
+        request
+            .headers_mut()
+            .insert("x-forwarded-proto", "https".parse().unwrap());
+        let (mut socket, handshake) = tokio_tungstenite::connect_async(request).await.unwrap();
+        assert_eq!(handshake.status(), StatusCode::SWITCHING_PROTOCOLS);
+        socket
+            .send(Message::Text(
+                json!({ "type": "auth", "token": &token, "sessionId": session_id })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let ready_frame = tokio::time::timeout(Duration::from_secs(3), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Text(ready_text) = ready_frame else {
+            panic!("expected WebSocket ready message, received {ready_frame:?}");
+        };
+        let ready: Value = serde_json::from_str(&ready_text).unwrap();
+        assert_eq!(ready["sessionId"], session_id);
+        assert_eq!(context.state.sessions.alive_sessions().len(), 1);
+
+        let events_address = format!(
+            "ws://127.0.0.1:{}/ws/events",
+            context.state.public.upstream_port()
+        );
+        let mut events_request = events_address.into_client_request().unwrap();
+        events_request
+            .headers_mut()
+            .insert("host", "remote.example:3397".parse().unwrap());
+        events_request
+            .headers_mut()
+            .insert("origin", "https://remote.example:3397".parse().unwrap());
+        events_request
+            .headers_mut()
+            .insert("x-forwarded-for", "198.51.100.20".parse().unwrap());
+        events_request
+            .headers_mut()
+            .insert("x-forwarded-proto", "https".parse().unwrap());
+        let (mut events_socket, _) = tokio_tungstenite::connect_async(events_request)
+            .await
+            .unwrap();
+        events_socket
+            .send(Message::Text(
+                json!({ "type": "auth", "token": &token })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let events_ready = tokio::time::timeout(Duration::from_secs(3), events_socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Text(events_ready) = events_ready else {
+            panic!("expected session-events ready message, received {events_ready:?}");
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&events_ready).unwrap()["type"],
+            "ready"
+        );
+
+        let marker = "myserver-public-existing-pty";
+        socket
+            .send(Message::Text(
+                json!({
+                    "type": "input",
+                    "data": format!("printf '{marker}\\n'\n"),
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let output_received = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match socket.next().await {
+                    Some(Ok(Message::Binary(data))) => {
+                        if String::from_utf8_lossy(&data).contains(marker) {
+                            break true;
+                        }
+                    }
+                    Some(Ok(Message::Text(_))) => {}
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => break false,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(output_received);
+
+        configure_public_access(&context.state.runtime, config, false, false)
+            .await
+            .unwrap();
+        let close_reason = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match socket.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        let value: Value = serde_json::from_str(&text).unwrap();
+                        if value["type"] == "public_disabled" {
+                            break true;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break false,
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => break false,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(close_reason);
+
+        let events_close_reason = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match events_socket.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        let value: Value = serde_json::from_str(&text).unwrap();
+                        if value["type"] == "public_disabled" {
+                            break true;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break false,
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => break false,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(events_close_reason);
+        session.end();
     }
 
     #[tokio::test]
@@ -2443,13 +3531,18 @@ mod tests {
             runtime: Arc::clone(&context.state.runtime),
             endpoint: EndpointKind::Lan,
         };
+        let lan_remote_token = context
+            .state
+            .pairing
+            .issue_token_for(ClientRole::Remote, EndpointKind::Lan)
+            .unwrap();
         let remote_app = build_router(remote_state);
         let response = remote_app
             .oneshot(api_request_for(
                 EndpointKind::Lan,
                 "/api/remote/sessions",
                 axum::http::Method::GET,
-                Some(&context.remote_token),
+                Some(&lan_remote_token),
             ))
             .await
             .unwrap();
@@ -2572,13 +3665,18 @@ mod tests {
             runtime: Arc::clone(&context.state.runtime),
             endpoint: EndpointKind::Lan,
         };
+        let lan_remote_token = context
+            .state
+            .pairing
+            .issue_token_for(ClientRole::Remote, EndpointKind::Lan)
+            .unwrap();
         let remote_app = build_router(remote_state);
         let response = remote_app
             .oneshot(api_request_for(
                 EndpointKind::Lan,
                 "/api/remote/sessions",
                 axum::http::Method::GET,
-                Some(&context.remote_token),
+                Some(&lan_remote_token),
             ))
             .await
             .unwrap();

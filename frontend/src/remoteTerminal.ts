@@ -4,6 +4,7 @@ export const SESSION_TOKEN_KEY = 'myserver.session-token'
 export const QUICKBALL_ENABLED_KEY = 'myserver.remote-quickball-enabled'
 export const QUICKBALL_POSITION_KEY = 'myserver.remote-quickball-position'
 export const PIN_LENGTH = 5
+export const PUBLIC_CHALLENGE_LENGTH = 12
 
 export type QuickKey = 'up' | 'down' | 'left' | 'right' | 'escape' | 'ctrl-c' | 'ctrl-d' | 'tab' | 'enter'
 export type RemoteDrawerView = 'terminal' | 'git'
@@ -95,7 +96,11 @@ export function shouldUseRemoteDrawer(isPortrait: boolean, kind: DeviceKind): bo
 }
 
 export function sanitizePinInput(value: string): string {
-  return value.replace(/\D/g, '').slice(0, PIN_LENGTH)
+  return sanitizePairingCodeInput(value, PIN_LENGTH)
+}
+
+export function sanitizePairingCodeInput(value: string, length: number): string {
+  return value.replace(/\D/g, '').slice(0, length)
 }
 
 export function remoteSessionProjectPath(session: RemoteSession): string {
@@ -273,6 +278,7 @@ export function remoteMessageEffect(message: Record<string, unknown>, selectedSe
   }
   if (message.type === 'auth_failed') return 'auth-failed' as const
   if (message.type === 'lan_disabled') return 'lan-disabled' as const
+  if (message.type === 'public_disabled') return 'public-disabled' as const
   if (message.type === 'input_rejected' || message.type === 'resize_rejected') return 'rejected' as const
   return 'other' as const
 }

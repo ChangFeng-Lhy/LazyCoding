@@ -27,7 +27,7 @@ use crate::{
         HistoryChunk, SessionEvent, SessionInfo, SessionLifecycleEvent, SessionSnapshot,
         ViewportPriority,
     },
-    state::{AppState, EndpointKind, LanRuntime},
+    state::{AppState, EndpointKind},
 };
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -85,6 +85,20 @@ pub fn request_host_allowed_with_authority(
     authority: Option<&str>,
     state: &AppState,
 ) -> bool {
+    if state.endpoint == EndpointKind::Public {
+        let Some(config) = state.runtime.public.validated_config() else {
+            return false;
+        };
+        let header_host = headers.get(HOST).and_then(|value| value.to_str().ok());
+        return match (header_host, authority) {
+            (Some(header_host), Some(authority)) => {
+                config.authority_matches(header_host) && config.authority_matches(authority)
+            }
+            (Some(header_host), None) => config.authority_matches(header_host),
+            (None, Some(authority)) => config.authority_matches(authority),
+            (None, None) => false,
+        };
+    }
     let Some(host) = request_authority(headers, authority) else {
         return false;
     };
@@ -102,6 +116,13 @@ pub fn origin_matches_host_with_authority(
     authority: Option<&str>,
     state: &AppState,
 ) -> bool {
+    if state.endpoint == EndpointKind::Public {
+        let Some(config) = state.runtime.public.validated_config() else {
+            return false;
+        };
+        return config.origin_matches(origin)
+            && request_host_allowed_with_authority(headers, authority, state);
+    }
     let Some((origin_host, origin_port, scheme)) = parse_origin(origin) else {
         return false;
     };
@@ -167,6 +188,7 @@ fn valid_port(port: u16, state: &AppState) -> bool {
     match state.endpoint {
         EndpointKind::Local => port == state.runtime.local_port || port == state.runtime.dev_port,
         EndpointKind::Lan => port == state.runtime.lan_port,
+        EndpointKind::Public => false,
     }
 }
 
@@ -180,6 +202,7 @@ fn host_is_reachable(host: &str, state: &AppState) -> bool {
     match state.endpoint {
         EndpointKind::Local => ip.is_loopback(),
         EndpointKind::Lan => ip.is_loopback() || is_private_lan_address(ip),
+        EndpointKind::Public => false,
     }
 }
 
@@ -196,7 +219,11 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer: SocketAddr) {
         return;
     };
     let supplied_token = value.get("token").and_then(Value::as_str).unwrap_or("");
-    let Some(role) = state.runtime.pairing.authorize(supplied_token) else {
+    let Some(role) = state
+        .runtime
+        .pairing
+        .authorize_for(supplied_token, state.endpoint)
+    else {
         let _ = close_with(&mut sender, &mut receiver, json!({ "type": "auth_failed" })).await;
         return;
     };
@@ -256,11 +283,16 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer: SocketAddr) {
             .await;
             return;
         };
-        if !cwd.starts_with(&state.runtime.home) || !cwd.is_dir() {
+        let allowed_path = if state.endpoint == EndpointKind::Public {
+            state.runtime.is_remote_project(&cwd)
+        } else {
+            cwd.starts_with(&state.runtime.home)
+        };
+        if !allowed_path || !cwd.is_dir() {
             let _ = close_with(
                 &mut sender,
                 &mut receiver,
-                json!({ "type": "error", "message": "项目目录必须是 HOME 下的现有文件夹" }),
+                json!({ "type": "error", "message": "项目目录必须属于当前可访问的远程项目" }),
             )
             .await;
             return;
@@ -337,21 +369,21 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer: SocketAddr) {
         return;
     }
 
-    let lan_watch = (state.endpoint == EndpointKind::Lan).then(|| state.runtime.lan.subscribe());
+    let access_watch = endpoint_watch(&state);
 
     loop {
         tokio::select! {
-            _lan_disabled = async {
-                if let Some(receiver) = lan_watch.as_ref() {
-                    LanRuntime::wait_until_disabled(receiver.clone()).await;
+            _endpoint_disabled = async {
+                if let Some(receiver) = access_watch.as_ref() {
+                    wait_until_disabled(receiver.clone()).await;
                 } else {
                     std::future::pending::<()>().await;
                 }
-            }, if lan_watch.is_some() => {
+            }, if access_watch.is_some() => {
                 let _ = close_with(
                     &mut sender,
                     &mut receiver,
-                    json!({ "type": "lan_disabled", "message": "电脑已关闭局域网访问" }),
+                    endpoint_disabled_message(state.endpoint),
                 ).await;
                 break;
             }
@@ -448,7 +480,11 @@ async fn handle_session_events(socket: WebSocket, state: AppState) {
     };
     let supplied_token = value.get("token").and_then(Value::as_str).unwrap_or("");
     if value.get("type").and_then(Value::as_str) != Some("auth")
-        || state.runtime.pairing.authorize(supplied_token).is_none()
+        || state
+            .runtime
+            .pairing
+            .authorize_for(supplied_token, state.endpoint)
+            .is_none()
     {
         let _ = close_with(&mut sender, &mut receiver, json!({ "type": "auth_failed" })).await;
         return;
@@ -456,7 +492,7 @@ async fn handle_session_events(socket: WebSocket, state: AppState) {
 
     // 先订阅再取快照，保证快照和后续增量之间不存在空隙；重复到达的旧修订由客户端幂等忽略。
     let (mut updates, snapshot) = state.runtime.sessions.subscribe_and_snapshot();
-    let lan_watch = (state.endpoint == EndpointKind::Lan).then(|| state.runtime.lan.subscribe());
+    let access_watch = endpoint_watch(&state);
     if send_json(&mut sender, json!({ "type": "ready" }))
         .await
         .is_err()
@@ -469,17 +505,17 @@ async fn handle_session_events(socket: WebSocket, state: AppState) {
 
     loop {
         tokio::select! {
-            _lan_disabled = async {
-                if let Some(receiver) = lan_watch.as_ref() {
-                    LanRuntime::wait_until_disabled(receiver.clone()).await;
+            _endpoint_disabled = async {
+                if let Some(receiver) = access_watch.as_ref() {
+                    wait_until_disabled(receiver.clone()).await;
                 } else {
                     std::future::pending::<()>().await;
                 }
-            }, if lan_watch.is_some() => {
+            }, if access_watch.is_some() => {
                 let _ = close_with(
                     &mut sender,
                     &mut receiver,
-                    json!({ "type": "lan_disabled", "message": "电脑已关闭局域网访问" }),
+                    endpoint_disabled_message(state.endpoint),
                 ).await;
                 break;
             }
@@ -622,12 +658,41 @@ fn can_manage_local(role: ClientRole, endpoint: EndpointKind) -> bool {
     role == ClientRole::Local && endpoint == EndpointKind::Local
 }
 
+fn endpoint_watch(state: &AppState) -> Option<tokio::sync::watch::Receiver<bool>> {
+    match state.endpoint {
+        EndpointKind::Local => None,
+        EndpointKind::Lan => Some(state.runtime.lan.subscribe()),
+        EndpointKind::Public => Some(state.runtime.public.subscribe()),
+    }
+}
+
+async fn wait_until_disabled(mut receiver: tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if !*receiver.borrow() || receiver.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn endpoint_disabled_message(endpoint: EndpointKind) -> Value {
+    match endpoint {
+        EndpointKind::Lan => {
+            json!({ "type": "lan_disabled", "message": "电脑已关闭局域网访问" })
+        }
+        EndpointKind::Public => {
+            json!({ "type": "public_disabled", "message": "电脑已关闭公网访问" })
+        }
+        EndpointKind::Local => json!({ "type": "auth_failed" }),
+    }
+}
+
 /// 远程设备可在电脑当前打开的项目里新建终端，但不能自行指定 HOME 下任意目录。
 fn session_creation_allowed(state: &AppState, can_manage_local: bool, cwd: &Path) -> bool {
     if can_manage_local {
         return true;
     }
-    state.endpoint == EndpointKind::Lan && state.runtime.is_remote_project(cwd)
+    matches!(state.endpoint, EndpointKind::Lan | EndpointKind::Public)
+        && state.runtime.is_remote_project(cwd)
 }
 
 async fn send_json(
@@ -684,6 +749,7 @@ mod tests {
 
     use crate::{
         pairing::PairingManager,
+        public_access::PublicAccessConfig,
         session::{SessionManager, ShellSpec},
         state::{OpenProject, Runtime, Transport},
     };
@@ -796,6 +862,87 @@ mod tests {
         assert!(session_creation_allowed(&state, false, &other_project));
         session.end();
         let _ = std::fs::remove_dir_all(&project_root);
+    }
+
+    #[test]
+    fn public_sessions_reuse_the_existing_remote_project_allowlist() {
+        let public = state(EndpointKind::Public);
+        let project = public.runtime.home.join(format!(
+            "myserver-public-project-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed),
+        ));
+        let private_project = project.with_file_name(format!(
+            "{}-private",
+            project.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&private_project).unwrap();
+        public.runtime.replace_open_projects(vec![OpenProject {
+            path: project.clone(),
+            name: "public-project".into(),
+            active: true,
+        }]);
+        assert!(session_creation_allowed(&public, false, &project));
+        assert!(!session_creation_allowed(&public, false, &private_project));
+
+        let session = public.runtime.sessions.create(project.clone()).unwrap();
+        let attached = public.runtime.sessions.get(session.id()).unwrap();
+        assert_eq!(attached.id(), session.id());
+        assert_eq!(public.runtime.sessions.alive_sessions().len(), 1);
+        assert!(public.runtime.is_remote_project(attached.cwd()));
+        session.end();
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&private_project);
+    }
+
+    #[test]
+    fn public_host_and_origin_match_only_the_configured_https_origin() {
+        let public = state(EndpointKind::Public);
+        public
+            .runtime
+            .public
+            .update_config(PublicAccessConfig {
+                origin: "https://remote.example:3397".into(),
+                trusted_proxy_peers: vec!["127.0.0.1/32".into()],
+                trusted_proxy_hops: 1,
+            })
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, "remote.example:3397".parse().unwrap());
+        assert!(origin_matches_host(
+            "https://remote.example:3397",
+            &headers,
+            &public
+        ));
+        assert!(!origin_matches_host(
+            "https://attacker.example:3397",
+            &headers,
+            &public
+        ));
+        assert!(!origin_matches_host(
+            "http://remote.example:3397",
+            &headers,
+            &public
+        ));
+        assert!(!request_host_allowed_with_authority(
+            &headers,
+            Some("remote.example:3398"),
+            &public
+        ));
+    }
+
+    #[tokio::test]
+    async fn public_endpoint_watch_releases_connected_handlers_when_disabled() {
+        let public = state(EndpointKind::Public);
+        public.runtime.public.set_enabled(true);
+        let watcher = endpoint_watch(&public).unwrap();
+        let close_task = tokio::spawn(wait_until_disabled(watcher));
+        public.runtime.public.set_enabled(false);
+        tokio::time::timeout(Duration::from_millis(100), close_task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]

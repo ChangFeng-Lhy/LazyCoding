@@ -5,6 +5,7 @@ import {
   applyRemoteSessionLabel,
   DEVICE_KIND_LABELS,
   PIN_LENGTH,
+  PUBLIC_CHALLENGE_LENGTH,
   QUICKBALL_ENABLED_KEY,
   QUICKBALL_POSITION_KEY,
   SESSION_TOKEN_KEY,
@@ -24,6 +25,7 @@ import {
   remoteProjectsFromSessions,
   remoteSessionProjectPath,
   sanitizePinInput,
+  sanitizePairingCodeInput,
   sendQuickKey,
   shouldUseRemoteDrawer,
   writeQuickballEnabled,
@@ -75,6 +77,19 @@ test('PIN input keeps at most five digits and ignores separators', () => {
   assert.equal(PIN_LENGTH, 5)
   assert.equal(sanitizePinInput(' 04-217 99'), '04217')
   assert.equal(sanitizePinInput('abc'), '')
+})
+
+test('public pairing input accepts twelve digits without changing the LAN PIN limit', () => {
+  assert.equal(PUBLIC_CHALLENGE_LENGTH, 12)
+  assert.equal(sanitizePairingCodeInput('12 34-5678 9012', PUBLIC_CHALLENGE_LENGTH), '123456789012')
+  assert.equal(sanitizePairingCodeInput('12345678901299', PUBLIC_CHALLENGE_LENGTH), '123456789012')
+  assert.equal(sanitizePinInput('123456789012'), '12345')
+
+  const component = readFileSync(new URL('../src/components/RemoteTerminal.vue', import.meta.url), 'utf8')
+  assert.match(component, /fetch\('\/api\/pair\/info'/)
+  assert.match(component, /JSON\.stringify\(isPublicPairing\.value \? \{ code: submittedPin \} : \{ pin: submittedPin \}\)/)
+  assert.match(component, /:maxlength="pairingCodeLength"/)
+  assert.match(component, /writeSessionToken\(sessionStorage, body\.token\)/)
 })
 
 test('normal cursor keys match xterm keyboard data and application cursor mode', () => {

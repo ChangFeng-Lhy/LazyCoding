@@ -363,8 +363,13 @@ fn allowed_path(state: &AppState, raw_path: Option<&str>) -> Result<PathBuf, Ope
         std::io::ErrorKind::NotFound => OpenRepoError::NotFound,
         _ => OpenRepoError::Forbidden("目录无法访问"),
     })?;
-    if !canonical.starts_with(&state.home) {
-        return Err(OpenRepoError::Forbidden("只能访问主目录下的项目"));
+    let allowed = if state.endpoint == crate::state::EndpointKind::Public {
+        state.runtime.is_remote_project(&canonical)
+    } else {
+        canonical.starts_with(&state.home)
+    };
+    if !allowed {
+        return Err(OpenRepoError::Forbidden("只能访问已授权或当前打开的项目目录"));
     }
     if !canonical.is_dir() {
         return Err(OpenRepoError::NotFound);
@@ -390,7 +395,12 @@ fn open_repo(state: &AppState, raw_path: Option<&str>) -> Result<Repo, OpenRepoE
     let root_text = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let root = dunce::canonicalize(root_text)
         .map_err(|error| OpenRepoError::Internal(format!("无法解析仓库根目录：{error}")))?;
-    if !root.starts_with(&state.home) {
+    let allowed_root = if state.endpoint == crate::state::EndpointKind::Public {
+        state.runtime.is_remote_project(&root)
+    } else {
+        root.starts_with(&state.home)
+    };
+    if !allowed_root {
         return Err(OpenRepoError::Forbidden("仓库根目录不在允许范围内"));
     }
     let head = run_git(&root, &["rev-parse", "--verify", "HEAD"])

@@ -963,6 +963,7 @@ dependencies = [
  "sha2",
  "time",
  "tokio",
+ "tokio-tungstenite",
  "tower",
  "tower-http",
  "url",

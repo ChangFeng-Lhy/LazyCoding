@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
 };
 
@@ -15,6 +15,7 @@ use tokio::{
     task::JoinHandle,
 };
 
+use crate::public_access::{PublicAccessConfig, ValidatedPublicAccess};
 use crate::{pairing::PairingManager, session::SessionManager, tls::TlsMaterial};
 
 pub const LAN_PORT: u16 = 3443;
@@ -23,6 +24,7 @@ pub const LAN_PORT: u16 = 3443;
 pub enum EndpointKind {
     Local,
     Lan,
+    Public,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +55,7 @@ pub struct Runtime {
     pub local_transport: Transport,
     pub lan_transport: Transport,
     pub lan: Arc<LanRuntime>,
+    pub public: Arc<PublicRuntime>,
     pub local_port: u16,
     pub dev_port: u16,
     pub lan_port: u16,
@@ -163,17 +166,6 @@ impl LanRuntime {
     pub async fn slot(&self) -> tokio::sync::MutexGuard<'_, LanServerSlot> {
         self.slot.lock().await
     }
-
-    pub async fn wait_until_disabled(mut receiver: watch::Receiver<bool>) {
-        loop {
-            if !*receiver.borrow() {
-                return;
-            }
-            if receiver.changed().await.is_err() {
-                return;
-            }
-        }
-    }
 }
 
 impl Runtime {
@@ -198,6 +190,13 @@ impl Runtime {
             local_transport,
             lan_transport,
             lan: Arc::new(LanRuntime::new(false)),
+            public: Arc::new(PublicRuntime::new(
+                std::env::var("MYSERVER_PUBLIC_UPSTREAM_PORT")
+                    .ok()
+                    .and_then(|value| value.parse::<u16>().ok())
+                    .filter(|port| *port != 0)
+                    .unwrap_or(3444),
+            )),
             local_port,
             dev_port,
             // 测试或并行实例可通过环境变量避开固定 3443 端口；正常启动仍使用 LAN_PORT。
@@ -214,7 +213,7 @@ impl Runtime {
     pub fn transport_for(&self, endpoint: EndpointKind) -> Transport {
         match endpoint {
             EndpointKind::Local => self.local_transport,
-            EndpointKind::Lan => self.lan_transport,
+            EndpointKind::Lan | EndpointKind::Public => self.lan_transport,
         }
     }
 
@@ -288,5 +287,98 @@ impl Runtime {
                 .then_with(|| left.ip.cmp(&right.ip))
         });
         devices
+    }
+}
+
+pub struct PublicRuntime {
+    enabled: AtomicBool,
+    enabled_tx: watch::Sender<bool>,
+    slot: Mutex<PublicServerSlot>,
+    config: RwLock<PublicAccessConfig>,
+    validated: RwLock<Option<ValidatedPublicAccess>>,
+    upstream_port: AtomicU16,
+}
+
+#[derive(Default)]
+pub struct PublicServerSlot {
+    pub handle: Option<Handle<SocketAddr>>,
+    pub task: Option<JoinHandle<()>>,
+}
+
+impl PublicRuntime {
+    fn new(upstream_port: u16) -> Self {
+        let (enabled_tx, _) = watch::channel(false);
+        Self {
+            enabled: AtomicBool::new(false),
+            enabled_tx,
+            slot: Mutex::new(PublicServerSlot::default()),
+            config: RwLock::new(PublicAccessConfig::default()),
+            validated: RwLock::new(None),
+            upstream_port: AtomicU16::new(upstream_port),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    pub fn upstream_port(&self) -> u16 {
+        self.upstream_port.load(Ordering::Acquire)
+    }
+
+    pub fn set_upstream_port(&self, port: u16) {
+        self.upstream_port.store(port, Ordering::Release);
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+        self.enabled_tx.send_replace(enabled);
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
+        self.enabled_tx.subscribe()
+    }
+
+    pub async fn slot(&self) -> tokio::sync::MutexGuard<'_, PublicServerSlot> {
+        self.slot.lock().await
+    }
+
+    pub fn saved_config(&self) -> PublicAccessConfig {
+        self.config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn load_config(&self, config: PublicAccessConfig) {
+        let validated = config.validate().ok();
+        *self
+            .config
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config;
+        *self
+            .validated
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = validated;
+    }
+
+    pub fn update_config(&self, config: PublicAccessConfig) -> Result<(), String> {
+        let validated = config.validate()?;
+        *self
+            .config
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config;
+        *self
+            .validated
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(validated);
+        Ok(())
+    }
+
+    pub fn validated_config(&self) -> Option<ValidatedPublicAccess> {
+        self.validated
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 }

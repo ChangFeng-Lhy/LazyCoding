@@ -19,7 +19,9 @@ import {
   remoteProjectsFromSessions,
   remoteSessionProjectPath,
   parseTerminalSize,
-  sanitizePinInput,
+  PUBLIC_CHALLENGE_LENGTH,
+  PIN_LENGTH,
+  sanitizePairingCodeInput,
   sendQuickKey,
   shouldUseRemoteDrawer,
   writeQuickballEnabled,
@@ -65,6 +67,9 @@ const deviceLabel = deviceKindLabel(deviceKind)
 const isTouchDevice = window.matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0
 const sessionToken = ref(readSessionToken(sessionStorage))
 const pinInput = ref('')
+const pairingCodeLength = ref(PIN_LENGTH)
+const pairingInfoLoading = ref(true)
+const isPublicPairing = computed(() => pairingCodeLength.value === PUBLIC_CHALLENGE_LENGTH)
 const secureTransport = location.protocol === 'https:'
 const isPortrait = ref(window.matchMedia('(orientation: portrait)').matches)
 const usesLeftDrawer = computed(() => shouldUseRemoteDrawer(isPortrait.value, deviceKind))
@@ -206,7 +211,9 @@ function handleRemoteUnauthorized() {
   pairingState.value = 'error'
   sessionToken.value = ''
   clearSessionToken(sessionStorage)
-  setRemoteError('会话令牌已失效，请重新输入五位数字 PIN。')
+  setRemoteError(isPublicPairing.value
+    ? '会话令牌已失效，请重新输入 12 位一次性配对码。'
+    : '会话令牌已失效，请重新输入五位数字 PIN。')
   closeSocket()
 }
 
@@ -271,6 +278,19 @@ function closeEventsSocket() {
   const previous = eventsSocket
   eventsSocket = undefined
   if (previous && previous.readyState < WebSocket.CLOSING) previous.close()
+}
+
+function handleRemoteAccessDisabled(message: string) {
+  pairingState.value = 'unpaired'
+  connectionState.value = 'ended'
+  creatingSession.value = false
+  pendingConnection = undefined
+  attachedSessionId.value = null
+  sessionToken.value = ''
+  clearSessionToken(sessionStorage)
+  closeSocket()
+  closeEventsSocket()
+  setRemoteError(message)
 }
 
 function reconcileRemoteSessionCollection() {
@@ -401,15 +421,11 @@ function openEventsSocket() {
       return
     }
     if (incoming.type === 'lan_disabled') {
-      pairingState.value = 'unpaired'
-      connectionState.value = 'ended'
-      creatingSession.value = false
-      pendingConnection = undefined
-      attachedSessionId.value = null
-      sessionToken.value = ''
-      clearSessionToken(sessionStorage)
-      setRemoteError('电脑已关闭局域网访问，连接已中断。')
-      closeSocket()
+      handleRemoteAccessDisabled('电脑已关闭局域网访问，连接已中断。')
+      return
+    }
+    if (incoming.type === 'public_disabled') {
+      handleRemoteAccessDisabled('电脑已关闭公网访问，连接已中断。')
     }
   }
   activeSocket.onerror = () => {
@@ -424,7 +440,31 @@ function openEventsSocket() {
 }
 
 function onPinInput(event: Event) {
-  pinInput.value = sanitizePinInput((event.currentTarget as HTMLInputElement).value)
+  pinInput.value = sanitizePairingCodeInput(
+    (event.currentTarget as HTMLInputElement).value,
+    pairingCodeLength.value,
+  )
+}
+
+async function loadPairingInfo() {
+  try {
+    const response = await fetch('/api/pair/info', { cache: 'no-store' })
+    if (!response.ok) return
+    const body = await response.json() as { codeLength?: unknown }
+    if (body.codeLength === PIN_LENGTH || body.codeLength === PUBLIC_CHALLENGE_LENGTH) {
+      pairingCodeLength.value = body.codeLength
+      pinInput.value = sanitizePairingCodeInput(pinInput.value, body.codeLength)
+      if (body.codeLength === PUBLIC_CHALLENGE_LENGTH) {
+        message.value = '输入电脑本机工作台显示的 12 位一次性配对码。'
+      } else {
+        message.value = '输入电脑本机工作台顶部显示的五位数字 PIN。'
+      }
+    }
+  } catch {
+    // 页面仍可使用局域网的默认五位 PIN 流程。
+  } finally {
+    pairingInfoLoading.value = false
+  }
 }
 
 function defaultSessionMessage() {
@@ -509,24 +549,28 @@ async function loadSessions(token = sessionToken.value, options: { silent?: bool
 }
 
 async function pair() {
-  const submittedPin = sanitizePinInput(pinInput.value)
-  if (submittedPin.length !== 5) {
+  const submittedPin = sanitizePairingCodeInput(pinInput.value, pairingCodeLength.value)
+  if (submittedPin.length !== pairingCodeLength.value) {
     pairingState.value = 'error'
-    setRemoteError('请输入电脑本机工作台顶部显示的五位数字 PIN。')
+    setRemoteError(isPublicPairing.value
+      ? '请输入完整的 12 位一次性配对码。'
+      : '请输入电脑本机工作台顶部显示的五位数字 PIN。')
     return
   }
   pairingState.value = 'checking'
-  message.value = '正在验证 PIN…'
+  message.value = '正在验证配对码…'
   try {
     const response = await fetch('/api/pair', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pin: submittedPin }),
+      body: JSON.stringify(isPublicPairing.value ? { code: submittedPin } : { pin: submittedPin }),
     })
     const body = await response.json().catch(() => null) as { token?: string; error?: string; retryAfterSeconds?: number } | null
     if (response.status === 401) {
       pairingState.value = 'error'
-      setRemoteError('PIN 不正确，请检查电脑本机工作台顶部显示的五位数字。')
+      setRemoteError(isPublicPairing.value
+        ? '配对码无效或已过期，请在本机工作台重新生成。'
+        : 'PIN 不正确，请检查电脑本机工作台顶部显示的五位数字。')
       return
     }
     if (response.status === 429) {
@@ -760,20 +804,18 @@ function openConnection(target: PendingConnection, authMessage: Record<string, u
       pendingConnection = undefined
       sessionToken.value = ''
       clearSessionToken(sessionStorage)
-      setRemoteError('会话令牌已失效，请重新输入五位数字 PIN。')
+      setRemoteError(isPublicPairing.value
+        ? '会话令牌已失效，请重新输入 12 位一次性配对码。'
+        : '会话令牌已失效，请重新输入五位数字 PIN。')
       closeSocket()
       return
     }
     if (effect === 'lan-disabled') {
-      pairingState.value = 'unpaired'
-      connectionState.value = 'ended'
-      creatingSession.value = false
-      pendingConnection = undefined
-      attachedSessionId.value = null
-      sessionToken.value = ''
-      clearSessionToken(sessionStorage)
-      setRemoteError('电脑已关闭局域网访问，连接已中断。')
-      closeSocket()
+      handleRemoteAccessDisabled('电脑已关闭局域网访问，连接已中断。')
+      return
+    }
+    if (effect === 'public-disabled') {
+      handleRemoteAccessDisabled('电脑已关闭公网访问，连接已中断。')
       return
     }
     if (effect === 'rejected') {
@@ -992,6 +1034,12 @@ function updateOrientation(event: MediaQueryListEvent | MediaQueryList) {
 }
 
 onMounted(() => {
+  void loadPairingInfo().then(() => {
+    if (terminalDisposed || !sessionToken.value) return
+    pairingState.value = 'checking'
+    message.value = '正在验证会话令牌…'
+    void loadSessions()
+  })
   orientationMedia = window.matchMedia('(orientation: portrait)')
   isPortrait.value = orientationMedia.matches
   orientationMedia.addEventListener('change', updateOrientation)
@@ -1037,11 +1085,6 @@ onMounted(() => {
   }, 10_000)
   updateVisualViewport()
 
-  if (sessionToken.value) {
-    pairingState.value = 'checking'
-    message.value = '正在验证会话令牌…'
-    void loadSessions()
-  }
 })
 
 onBeforeUnmount(() => {
@@ -1270,11 +1313,13 @@ onBeforeUnmount(() => {
     <section v-if="pairingState !== 'paired'" class="remote-pairing">
       <div class="remote-pairing-copy">
         <h1>{{ isPortrait ? '连上电脑里的终端' : '连接电脑上的终端' }}</h1>
-        <p v-if="isPortrait">输入电脑本机工作台顶部显示的五位数字 PIN。PIN 只用于换取本次服务有效的会话令牌。</p>
+        <p v-if="isPublicPairing">输入本机工作台显示的 12 位一次性配对码。配对码 5 分钟后失效。</p>
+        <p v-else-if="isPortrait">输入电脑本机工作台顶部显示的五位数字 PIN。PIN 只用于换取本次服务有效的会话令牌。</p>
         <p v-else>五位数字 PIN 显示在电脑本机工作台顶部或设置页中。</p>
       </div>
-      <form class="remote-pair-form" @submit.prevent="pair">
-        <label for="remote-pin-input">五位数字 PIN</label>
+      <p v-if="pairingInfoLoading" class="remote-pair-loading" role="status">正在读取配对方式…</p>
+      <form v-else class="remote-pair-form" @submit.prevent="pair">
+        <label for="remote-pin-input">{{ isPublicPairing ? '12 位一次性配对码' : '五位数字 PIN' }}</label>
         <input
           id="remote-pin-input"
           :value="pinInput"
@@ -1282,17 +1327,20 @@ onBeforeUnmount(() => {
           autocapitalize="off"
           spellcheck="false"
           inputmode="numeric"
-          maxlength="5"
+          :maxlength="pairingCodeLength"
           type="text"
-          placeholder="输入 5 位数字"
+          :placeholder="isPublicPairing ? '输入 12 位数字' : '输入 5 位数字'"
           @input="onPinInput"
         />
         <button type="submit" :disabled="pairingState === 'checking'">{{ pairingState === 'checking' ? '正在验证…' : '连接电脑' }}</button>
       </form>
       <p v-if="pairingState === 'error' && message" class="remote-pair-error">{{ message }}</p>
-      <div v-if="secureTransport" class="remote-trust-note">
+      <div v-if="secureTransport && !isPublicPairing" class="remote-trust-note">
         <span>浏览器提示证书不受信任时，可先继续一次并下载本地 CA 证书；安装信任后即可无警告连接。</span>
         <a href="/ca.crt" download>下载 CA 证书</a>
+      </div>
+      <div v-else-if="secureTransport" class="remote-trust-note">
+        <span>公网连接使用 HTTPS 和 WSS。浏览器证书必须由受信任 CA 签发并匹配当前公网地址。</span>
       </div>
       <div v-else class="remote-trust-note remote-plaintext-note">
         <span>当前使用明文 HTTP / WS。PIN、会话令牌和终端内容不会加密，仅应在可信局域网使用。</span>

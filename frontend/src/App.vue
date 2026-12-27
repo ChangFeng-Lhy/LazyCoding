@@ -170,6 +170,15 @@ type RemoteServiceInfo = {
   homeLabel?: string
   pin?: string
 }
+type PublicAccessInfo = {
+  enabled: boolean
+  origin: string
+  trustedProxyPeers: string[]
+  trustedProxyHops: number
+  upstream: string
+  pairingChallenge?: string
+  challengeExpiresInSeconds?: number
+}
 type TermMenu = { x: number; y: number; path: string; key: string }
 type RenameTarget = { path: string; key: string }
 type TermDrag = { path: string; key: string; from: number; insertion: number }
@@ -296,6 +305,13 @@ const sessionError = ref('')
 const remoteServiceInfo = ref<RemoteServiceInfo | null>(null)
 const lanSwitching = ref(false)
 const lanError = ref('')
+const publicAccessInfo = ref<PublicAccessInfo | null>(null)
+const publicOriginDraft = ref('')
+const publicProxyPeersDraft = ref('')
+const publicProxyHopsDraft = ref('1')
+const publicConfigDirty = ref(false)
+const publicSwitching = ref(false)
+const publicAccessError = ref('')
 const settingsView = ref<'settings' | 'lan-connect'>('settings')
 const selectedRemoteUrl = ref('')
 const remoteQrDataUrl = ref('')
@@ -1444,6 +1460,7 @@ function openSettings() {
   clearRemoteCopyFeedback()
   settings.value = true
   void loadRemoteServiceInfo()
+  void loadPublicAccessInfo()
 }
 
 async function loadRemoteServiceInfo() {
@@ -1456,6 +1473,25 @@ async function loadRemoteServiceInfo() {
   }
 }
 
+async function loadPublicAccessInfo() {
+  try {
+    const response = await fetch('/api/public/access', {
+      headers: authHeaders(),
+      cache: 'no-store',
+    })
+    if (!response.ok) return
+    const info = await response.json() as PublicAccessInfo
+    publicAccessInfo.value = info
+    if (!publicConfigDirty.value) {
+      publicOriginDraft.value = info.origin
+      publicProxyPeersDraft.value = info.trustedProxyPeers.join('\n')
+      publicProxyHopsDraft.value = String(info.trustedProxyHops || 1)
+    }
+  } catch {
+    // 保留上次读取到的设置状态。
+  }
+}
+
 function stopSettingsPolling() {
   clearInterval(settingsPollTimer)
   settingsPollTimer = undefined
@@ -1465,11 +1501,15 @@ watch(settings, open => {
   stopSettingsPolling()
   if (!open) {
     settingsView.value = 'settings'
+    publicConfigDirty.value = false
     clearRemoteCopyFeedback()
     return
   }
   settingsPollTimer = window.setInterval(() => {
-    if (!document.hidden) void loadRemoteServiceInfo()
+    if (!document.hidden) {
+      void loadRemoteServiceInfo()
+      void loadPublicAccessInfo()
+    }
   }, 3_000)
 })
 
@@ -1565,6 +1605,97 @@ async function toggleLanAccess() {
     lanError.value = (error as Error).message || '无法更新局域网访问设置'
   } finally {
     lanSwitching.value = false
+  }
+}
+
+async function verifyPublicHttpsOrigin(value: string) {
+  let origin: URL
+  try {
+    origin = new URL(value)
+  } catch {
+    throw new Error('请输入有效的 HTTPS 公网地址。')
+  }
+  if (origin.protocol !== 'https:' || origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash) {
+    throw new Error('公网地址只能包含 HTTPS、主机名和端口。')
+  }
+
+  const controller = new AbortController()
+  const timeout = window.setTimeout(() => controller.abort(), 5_000)
+  try {
+    await fetch(`${origin.origin}/remote`, {
+      mode: 'no-cors',
+      credentials: 'omit',
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+  } catch {
+    throw new Error('无法验证公网 HTTPS 地址，请检查网络和证书后重试。')
+  } finally {
+    window.clearTimeout(timeout)
+  }
+}
+
+async function updatePublicAccess(enabled = publicAccessInfo.value?.enabled ?? false) {
+  if (!publicAccessInfo.value || publicSwitching.value) return
+  publicSwitching.value = true
+  publicAccessError.value = ''
+  const trustedProxyPeers = publicProxyPeersDraft.value
+    .split(/[\s,;]+/)
+    .map(value => value.trim())
+    .filter(Boolean)
+  try {
+    const origin = publicOriginDraft.value.trim()
+    if (enabled) await verifyPublicHttpsOrigin(origin)
+    const response = await fetch('/api/public/access', {
+      method: 'PUT',
+      headers: authHeaders(authToken.value, true),
+      body: JSON.stringify({
+        enabled,
+        origin,
+        trustedProxyPeers,
+        trustedProxyHops: Number(publicProxyHopsDraft.value),
+      }),
+      cache: 'no-store',
+    })
+    const body = await response.json().catch(() => null) as (PublicAccessInfo & { error?: string }) | null
+    if (!response.ok || !body) {
+      throw new Error(body?.error || `无法更新公网访问设置（HTTP ${response.status}）`)
+    }
+    publicAccessInfo.value = body
+    publicOriginDraft.value = body.origin
+    publicProxyPeersDraft.value = body.trustedProxyPeers.join('\n')
+    publicProxyHopsDraft.value = String(body.trustedProxyHops || 1)
+    publicConfigDirty.value = false
+  } catch (error) {
+    publicAccessError.value = error instanceof Error && error.message
+      ? error.message
+      : '无法更新公网访问设置'
+  } finally {
+    publicSwitching.value = false
+  }
+}
+
+async function rotatePublicChallenge() {
+  if (publicSwitching.value) return
+  publicSwitching.value = true
+  publicAccessError.value = ''
+  try {
+    const response = await fetch('/api/public/access/challenge', {
+      method: 'POST',
+      headers: authHeaders(),
+      cache: 'no-store',
+    })
+    const body = await response.json().catch(() => null) as (PublicAccessInfo & { error?: string }) | null
+    if (!response.ok || !body) {
+      throw new Error(body?.error || `无法生成配对码（HTTP ${response.status}）`)
+    }
+    publicAccessInfo.value = body
+  } catch (error) {
+    publicAccessError.value = error instanceof Error && error.message
+      ? error.message
+      : '无法生成配对码'
+  } finally {
+    publicSwitching.value = false
   }
 }
 
@@ -2926,6 +3057,91 @@ refreshTimer = window.setInterval(() => {
           </Transition>
 
           <p v-if="lanError" class="lan-access-error" role="alert">{{ lanError }}</p>
+
+          <section class="public-access-section" aria-labelledby="public-access-label">
+            <div class="setting-row public-access-row">
+              <div class="setting-copy">
+                <span id="public-access-label" class="setting-label">公网远程访问</span>
+              </div>
+              <div class="lan-switch-wrap">
+                <span v-if="publicSwitching" class="lan-switch-status" aria-live="polite">正在更新</span>
+                <button
+                  type="button"
+                  class="setting-switch"
+                  :class="{ on: publicAccessInfo?.enabled }"
+                  role="switch"
+                  :aria-checked="publicAccessInfo?.enabled === true"
+                  aria-labelledby="public-access-label"
+                  :disabled="publicSwitching || !publicAccessInfo"
+                  @click="updatePublicAccess(!publicAccessInfo?.enabled)"
+                ><span aria-hidden="true"></span></button>
+              </div>
+            </div>
+
+            <div class="public-access-panel">
+              <p class="public-access-copy">通过现有 HTTPS 反向代理访问。公网入口关闭时，代理 upstream 不接受连接。</p>
+              <label class="public-access-field" for="public-origin-input">
+                <span>公网 HTTPS origin</span>
+                <input
+                  id="public-origin-input"
+                  :value="publicOriginDraft"
+                  type="url"
+                  inputmode="url"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="https://服务器地址:3397"
+                  @input="publicOriginDraft = ($event.target as HTMLInputElement).value; publicConfigDirty = true"
+                />
+              </label>
+              <label class="public-access-field" for="public-proxy-peers">
+                <span>可信反向代理来源 CIDR</span>
+                <textarea
+                  id="public-proxy-peers"
+                  :value="publicProxyPeersDraft"
+                  rows="2"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="127.0.0.1/32"
+                  @input="publicProxyPeersDraft = ($event.target as HTMLTextAreaElement).value; publicConfigDirty = true"
+                ></textarea>
+              </label>
+              <label class="public-access-field public-proxy-hops" for="public-proxy-hops">
+                <span>可信代理 hop 数</span>
+                <input
+                  id="public-proxy-hops"
+                  :value="publicProxyHopsDraft"
+                  type="number"
+                  min="1"
+                  max="8"
+                  step="1"
+                  inputmode="numeric"
+                  @input="publicProxyHopsDraft = ($event.target as HTMLInputElement).value; publicConfigDirty = true"
+                />
+              </label>
+              <p class="public-access-upstream">反代 upstream <code>{{ publicAccessInfo?.upstream || '127.0.0.1:3444' }}</code>，只绑定 loopback。代理需转发 /remote、静态资源、/api、/ws 和 /ws/events，保留外部 Host 并透传 WebSocket Upgrade。</p>
+              <p class="public-access-upstream">代理需覆盖 X-Forwarded-For，并将 X-Forwarded-Proto 设为 https。</p>
+              <div v-if="publicAccessInfo?.enabled" class="public-access-challenge">
+                <div>
+                  <span>一次性配对码</span>
+                  <code>{{ publicAccessInfo.pairingChallenge || '已过期，请重新生成' }}</code>
+                  <small v-if="publicAccessInfo.challengeExpiresInSeconds">剩余 {{ publicAccessInfo.challengeExpiresInSeconds }} 秒</small>
+                </div>
+                <button type="button" :disabled="publicSwitching" @click="rotatePublicChallenge">重新生成</button>
+              </div>
+              <div v-if="publicAccessInfo?.enabled" class="public-access-link">
+                <span>远程页面</span>
+                <a :href="`${publicAccessInfo.origin}/remote`" target="_blank" rel="noopener noreferrer">{{ publicAccessInfo.origin }}/remote</a>
+              </div>
+              <p v-if="publicAccessError" class="lan-access-error" role="alert">{{ publicAccessError }}</p>
+              <button
+                v-if="publicAccessInfo?.enabled && publicConfigDirty"
+                class="public-access-apply"
+                type="button"
+                :disabled="publicSwitching"
+                @click="updatePublicAccess(true)"
+              >应用公网设置</button>
+            </div>
+          </section>
 
           <div class="setting-row">
             <div class="setting-copy"><span id="flat-changes-label" class="setting-label">平铺显示更改</span></div>
