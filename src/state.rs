@@ -14,11 +14,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::{
-    pairing::PairingManager,
-    session::SessionManager,
-    tls::TlsMaterial,
-};
+use crate::{pairing::PairingManager, session::SessionManager, tls::TlsMaterial};
 
 pub const LAN_PORT: u16 = 3443;
 

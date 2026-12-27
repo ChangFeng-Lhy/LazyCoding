@@ -105,7 +105,9 @@ impl PairingManager {
     }
 
     pub fn authorize(&self, token: &str) -> Option<ClientRole> {
-        lock(&self.inner.tokens).get(token).map(|record| record.role)
+        lock(&self.inner.tokens)
+            .get(token)
+            .map(|record| record.role)
     }
 
     pub fn verify_pin(
@@ -133,8 +135,12 @@ impl PairingManager {
             .as_deref()
             .is_some_and(|pin| constant_time_eq(pin.as_bytes(), self.inner.pin.as_bytes()));
         if !matches {
-            let retry_after = lock(&self.inner.limits)
-                .record_failure(peer_ip, now, MAX_FAILURES_PER_IP, MAX_GLOBAL_FAILURES);
+            let retry_after = lock(&self.inner.limits).record_failure(
+                peer_ip,
+                now,
+                MAX_FAILURES_PER_IP,
+                MAX_GLOBAL_FAILURES,
+            );
             return Err(match retry_after {
                 Some(retry_after_secs) => PairError::Locked { retry_after_secs },
                 None => PairError::InvalidPin,
@@ -148,13 +154,15 @@ impl PairingManager {
     pub fn revoke_remote_tokens(&self) {
         lock(&self.inner.tokens).retain(|_, record| record.role == ClientRole::Local);
     }
-
 }
 
 impl PairingLimits {
     fn retry_after(&mut self, peer_ip: IpAddr, now: Instant) -> Option<u64> {
         self.cleanup(now);
-        let ip_block = self.by_ip.get(&peer_ip).and_then(|state| state.blocked_until);
+        let ip_block = self
+            .by_ip
+            .get(&peer_ip)
+            .and_then(|state| state.blocked_until);
         let blocked_until = match (ip_block, self.global.blocked_until) {
             (Some(left), Some(right)) => Some(left.max(right)),
             (Some(value), None) | (None, Some(value)) => Some(value),
@@ -327,12 +335,22 @@ mod tests {
             Err(PairError::Locked { .. })
         ));
         assert!(matches!(
-            manager.verify_pin_at("12345", ClientRole::Remote, peer, now + Duration::from_secs(30)),
+            manager.verify_pin_at(
+                "12345",
+                ClientRole::Remote,
+                peer,
+                now + Duration::from_secs(30)
+            ),
             Err(PairError::Locked { .. })
         ));
         assert!(
             manager
-                .verify_pin_at("12345", ClientRole::Remote, peer, now + Duration::from_secs(61))
+                .verify_pin_at(
+                    "12345",
+                    ClientRole::Remote,
+                    peer,
+                    now + Duration::from_secs(61)
+                )
                 .is_ok()
         );
     }

@@ -36,9 +36,9 @@ use clap::Parser;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::process::Command;
+use tower_http::services::{ServeDir, ServeFile};
 #[cfg(target_os = "linux")]
 use url::Url;
-use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{
     pairing::{ClientRole, PairError, PairingManager, generate_pin},
@@ -130,12 +130,7 @@ async fn main() -> Result<()> {
     if saved_settings.lan_enabled {
         if let Err(error) = start_lan_server(&runtime).await {
             eprintln!("无法恢复局域网 HTTPS 监听：{error:#}");
-            let _ = save_settings(
-                &config_dir,
-                &SavedSettings {
-                    lan_enabled: false,
-                },
-            );
+            let _ = save_settings(&config_dir, &SavedSettings { lan_enabled: false });
         }
     }
 
@@ -157,8 +152,8 @@ async fn main() -> Result<()> {
         .await
         .context("无法加载本机 HTTPS 证书")?;
     let local_handle = Handle::new();
-    let local_server = axum_server::from_tcp_rustls(local_listener, local_tls)?
-        .handle(local_handle.clone());
+    let local_server =
+        axum_server::from_tcp_rustls(local_listener, local_tls)?.handle(local_handle.clone());
 
     tokio::select! {
         result = local_server.serve(app.into_make_service_with_connect_info::<SocketAddr>()) => result?,
@@ -179,7 +174,10 @@ fn build_router(state: AppState) -> Router {
         .route_service("/remote", ServeFile::new(web_root.join("index.html")))
         .route("/api/pair", post(pair))
         .route("/api/remote/info", get(remote_info))
-        .route("/api/remote/settings", get(remote_settings).put(update_remote_settings))
+        .route(
+            "/api/remote/settings",
+            get(remote_settings).put(update_remote_settings),
+        )
         .route("/api/remote/sessions", get(remote_sessions))
         .route("/api/pick-folder", post(pick_folder))
         .route("/api/git", get(git::git_status))
@@ -199,8 +197,7 @@ fn lan_addresses() -> Vec<(String, IpAddr)> {
         .into_iter()
         .filter_map(|interface| {
             let ip = interface.ip();
-            (!ip.is_loopback() && ws::is_private_lan_address(ip))
-                .then_some((interface.name, ip))
+            (!ip.is_loopback() && ws::is_private_lan_address(ip)).then_some((interface.name, ip))
         })
         .collect();
     addresses.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
@@ -317,7 +314,10 @@ async fn update_remote_settings(
         return Err(api_error(StatusCode::UNAUTHORIZED, "令牌无效"));
     }
     if state.endpoint != EndpointKind::Local {
-        return Err(api_error(StatusCode::FORBIDDEN, "只能在电脑本机设置局域网访问"));
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "只能在电脑本机设置局域网访问",
+        ));
     }
 
     let result = if request.enabled {
@@ -410,8 +410,7 @@ async fn request_guard(
         };
         let local_only = path == "/api/remote/settings" || !path.starts_with("/api/remote/");
         if local_only && (role != ClientRole::Local || state.endpoint != EndpointKind::Local) {
-            return api_error(StatusCode::FORBIDDEN, "此操作只能由本机工作台执行")
-                .into_response();
+            return api_error(StatusCode::FORBIDDEN, "此操作只能由本机工作台执行").into_response();
         }
     }
     next.run(request).await
@@ -1433,11 +1432,7 @@ mod tests {
         }
     }
 
-    fn api_request(
-        path: &str,
-        method: axum::http::Method,
-        token: Option<&str>,
-    ) -> Request<Body> {
+    fn api_request(path: &str, method: axum::http::Method, token: Option<&str>) -> Request<Body> {
         api_request_for(EndpointKind::Local, path, method, token)
     }
 
@@ -1546,9 +1541,9 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(r#"{"pin":"12 345"}"#))
             .unwrap();
-        request
-            .extensions_mut()
-            .insert(ConnectInfo("192.168.1.20:54321".parse::<SocketAddr>().unwrap()));
+        request.extensions_mut().insert(ConnectInfo(
+            "192.168.1.20:54321".parse::<SocketAddr>().unwrap(),
+        ));
         let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -1585,7 +1580,12 @@ mod tests {
         assert_eq!(value["transport"], "HTTPS / WSS");
         assert_eq!(value["port"], LAN_PORT);
         assert_eq!(value["certificateUrl"], "/ca.crt");
-        assert!(value["certificateFingerprint"].as_str().unwrap().contains(':'));
+        assert!(
+            value["certificateFingerprint"]
+                .as_str()
+                .unwrap()
+                .contains(':')
+        );
     }
 
     #[tokio::test]

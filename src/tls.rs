@@ -113,7 +113,10 @@ pub fn config_dir() -> Result<PathBuf> {
             return Ok(PathBuf::from(local).join("myserver"));
         }
         if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-            return Ok(PathBuf::from(home).join("AppData").join("Local").join("myserver"));
+            return Ok(PathBuf::from(home)
+                .join("AppData")
+                .join("Local")
+                .join("myserver"));
         }
     } else if cfg!(target_os = "macos") {
         if let Some(home) = std::env::var_os("HOME") {
@@ -143,7 +146,9 @@ fn create_ca(cert_path: &Path, key_path: &Path) -> Result<(String, String)> {
     params
         .distinguished_name
         .push(DnType::CommonName, "myserver Local Root CA");
-    params.distinguished_name.push(DnType::OrganizationName, "myserver");
+    params
+        .distinguished_name
+        .push(DnType::OrganizationName, "myserver");
     params.not_before = now - TimeDuration::days(1);
     params.not_after = now + TimeDuration::days(3650);
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -176,7 +181,10 @@ fn subject_alt_names(lan_ips: &[IpAddr]) -> Result<Vec<SanType>> {
         SanType::IpAddress(IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1])),
     ];
     for ip in lan_ips {
-        if !names.iter().any(|name| matches!(name, SanType::IpAddress(existing) if existing == ip)) {
+        if !names
+            .iter()
+            .any(|name| matches!(name, SanType::IpAddress(existing) if existing == ip))
+        {
             names.push(SanType::IpAddress(*ip));
         }
     }
@@ -200,8 +208,7 @@ fn certificate_fingerprint(cert_pem: &str) -> Result<String> {
 
 fn create_private_dir(path: &Path) -> Result<()> {
     if !path.exists() {
-        fs::create_dir_all(path)
-            .with_context(|| format!("无法创建配置目录 {}", path.display()))?;
+        fs::create_dir_all(path).with_context(|| format!("无法创建配置目录 {}", path.display()))?;
     }
     #[cfg(unix)]
     {
@@ -253,19 +260,18 @@ mod tests {
 
     #[test]
     fn creates_reusable_local_ca_and_leaf_with_lan_sans() {
-        let root = std::env::temp_dir().join(format!(
-            "myserver-tls-test-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("myserver-tls-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
 
-        let material = TlsMaterial::load_or_create(&root, &["192.168.1.25".parse().unwrap()]).unwrap();
+        let material =
+            TlsMaterial::load_or_create(&root, &["192.168.1.25".parse().unwrap()]).unwrap();
         let first_ca = fs::read_to_string(&material.ca_cert_path).unwrap();
         assert!(material.ca_fingerprint.split(':').count() == 32);
         assert!(material.cert_path.is_file());
         assert!(material.key_path.is_file());
 
-        let second = TlsMaterial::load_or_create(&root, &["192.168.1.26".parse().unwrap()]).unwrap();
+        let second =
+            TlsMaterial::load_or_create(&root, &["192.168.1.26".parse().unwrap()]).unwrap();
         assert_eq!(fs::read_to_string(&second.ca_cert_path).unwrap(), first_ca);
         assert!(second.ca_fingerprint == material.ca_fingerprint);
 

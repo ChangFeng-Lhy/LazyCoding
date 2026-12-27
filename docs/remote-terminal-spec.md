@@ -136,7 +136,7 @@
 - HTTPS API 使用 Bearer 会话令牌，WebSocket 在首条认证消息中验证同一令牌。会话清单 API 不可匿名读出目录或 session ID。
 - 每次启动使用密码学随机数生成完整 `00000–99999` 的五位数字 PIN。PIN 只在 `POST /api/pair` 的 HTTPS 请求正文中提交一次，成功后签发 256 位随机会话令牌；PIN 不写入 URL、Cookie、持久化存储或日志。
 - 同一来源 IP 连续输错 5 次后锁定配对 60 秒；全局失败达到上限时短暂暂停新增配对。浏览器只把会话令牌存入当前标签页 `sessionStorage`，PIN 不持久化。
-- 所有请求校验 Host 与 HTTPS Origin。WebSocket 必须带同源 HTTPS Origin；HTTP API 同时要求有效 Host 与 Bearer 令牌。拒绝 `null`、外部域名、HTTP Origin、错误端口和无效格式。
+- 所有请求校验 Host；WebSocket 必须带同源 HTTPS Origin，HTTP API 同时对任何出现的 Origin 做同源校验并要求有效 Bearer 令牌。拒绝 `null`、外部域名、HTTP Origin、错误端口和无效格式。
 - 所有 `/api/*` 路由统一验证会话令牌。设置、Git、timeline、commit 和目录选择还要求本机回环监听与本机角色；LAN 远程令牌只能调用远程会话清单和附加通路。
 - 服务日志记录拒绝原因和连接状态时，不记录 PIN、会话令牌、终端输入或输出。
 

@@ -68,9 +68,8 @@ pub fn request_host_allowed_with_authority(
     let Some(host) = request_authority(headers, authority) else {
         return false;
     };
-    parse_authority(host).is_some_and(|(host, port)| {
-        valid_port(port, state) && host_is_reachable(&host, state)
-    })
+    parse_authority(host)
+        .is_some_and(|(host, port)| valid_port(port, state) && host_is_reachable(&host, state))
 }
 
 pub fn origin_matches_host(origin: &str, headers: &HeaderMap, state: &AppState) -> bool {
@@ -146,9 +145,7 @@ fn normalize_host(host: &str) -> Option<String> {
 
 fn valid_port(port: u16, state: &AppState) -> bool {
     match state.endpoint {
-        EndpointKind::Local => {
-            port == state.runtime.local_port || port == state.runtime.dev_port
-        }
+        EndpointKind::Local => port == state.runtime.local_port || port == state.runtime.dev_port,
         EndpointKind::Lan => port == state.runtime.lan_port,
     }
 }
@@ -188,7 +185,12 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         return;
     }
 
-    let client_name = role.display_name();
+    let can_manage_local = can_manage_local(role, state.endpoint);
+    let client_name = if can_manage_local {
+        ClientRole::Local.display_name()
+    } else {
+        ClientRole::Remote.display_name()
+    };
     let requested_id = value.get("sessionId").and_then(Value::as_u64);
     let create_request_id = value.get("createRequestId").and_then(Value::as_str);
     if create_request_id.is_some_and(|id| {
@@ -216,7 +218,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         };
         session
     } else {
-        if role != ClientRole::Local {
+        if !can_manage_local {
             let _ = close_with(
                 &mut sender,
                 json!({ "type": "session_missing", "message": "请先从在线终端列表选择会话" }),
@@ -246,10 +248,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
             return;
         }
         let result = if let Some(request_id) = create_request_id {
-            state
-                .runtime
-                .sessions
-                .create_for_request(request_id, cwd)
+            state.runtime.sessions.create_for_request(request_id, cwd)
         } else {
             state.runtime.sessions.create(cwd).map(Some)
         };
@@ -297,8 +296,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         return;
     }
 
-    let lan_watch = (state.endpoint == EndpointKind::Lan)
-        .then(|| state.runtime.lan.subscribe());
+    let lan_watch = (state.endpoint == EndpointKind::Lan).then(|| state.runtime.lan.subscribe());
     let mut last_client_activity = Instant::now();
     let mut control_heartbeat = tokio::time::interval(CONTROL_HEARTBEAT_CHECK);
     control_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -366,7 +364,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         }
                         Some("release_control") => session.release_control(connection_id),
                         Some("heartbeat") => {}
-                        Some("end") if role == ClientRole::Local => {
+                        Some("end") if can_manage_local => {
                             state.runtime.sessions.end(session.id());
                             let _ = close_with(&mut sender, json!({ "type": "ended" })).await;
                             break;
@@ -419,6 +417,10 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     session.release_control(connection_id);
 }
 
+fn can_manage_local(role: ClientRole, endpoint: EndpointKind) -> bool {
+    role == ClientRole::Local && endpoint == EndpointKind::Local
+}
+
 fn control_lease_expired(last_activity: Instant, now: Instant) -> bool {
     now.saturating_duration_since(last_activity) >= CONTROL_IDLE_TIMEOUT
 }
@@ -469,7 +471,10 @@ async fn close_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
 
     use crate::{
         pairing::PairingManager,
@@ -502,6 +507,35 @@ mod tests {
             PathBuf::from("frontend/dist"),
         ));
         AppState { runtime, endpoint }
+    }
+
+    #[test]
+    fn http2_authority_is_accepted_without_a_host_header() {
+        let local = state(EndpointKind::Local);
+        assert!(request_host_allowed_with_authority(
+            &HeaderMap::new(),
+            Some("127.0.0.1:3000"),
+            &local
+        ));
+        let lan = state(EndpointKind::Lan);
+        assert!(request_host_allowed_with_authority(
+            &HeaderMap::new(),
+            Some("192.168.1.2:3443"),
+            &lan
+        ));
+        assert!(!request_host_allowed_with_authority(
+            &HeaderMap::new(),
+            Some("example.com:3443"),
+            &lan
+        ));
+    }
+
+    #[test]
+    fn local_capabilities_require_both_a_local_token_and_the_local_listener() {
+        assert!(can_manage_local(ClientRole::Local, EndpointKind::Local));
+        assert!(!can_manage_local(ClientRole::Local, EndpointKind::Lan));
+        assert!(!can_manage_local(ClientRole::Remote, EndpointKind::Local));
+        assert!(!can_manage_local(ClientRole::Remote, EndpointKind::Lan));
     }
 
     #[test]
@@ -559,14 +593,8 @@ mod tests {
     #[test]
     fn control_lease_times_out_after_45_seconds_without_client_activity() {
         let now = Instant::now();
-        assert!(!control_lease_expired(
-            now,
-            now + Duration::from_secs(44)
-        ));
-        assert!(control_lease_expired(
-            now,
-            now + Duration::from_secs(45)
-        ));
+        assert!(!control_lease_expired(now, now + Duration::from_secs(44)));
+        assert!(control_lease_expired(now, now + Duration::from_secs(45)));
     }
 
     #[test]
