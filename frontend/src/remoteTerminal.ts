@@ -22,6 +22,8 @@ export type RemoteSession = {
   directory: string
   projectPath?: string
   status: 'online'
+  revision?: number
+  createRequestId?: string
 }
 export type DeviceDetectionInput = {
   userAgent?: string

@@ -1,0 +1,1000 @@
+{
+  "startedAt": "2026-12-27T10:03:04.801Z",
+  "environment": {
+    "workspace": "/home/lihy/code/rust/myserver",
+    "localPort": 33467,
+    "lanPort": 45445,
+    "browserPath": "/home/lihy/.local/bin/chromium"
+  },
+  "timings": {
+    "remoteCreateToLocalVisibleMs": 26,
+    "renameToRemoteVisibleMs": 210,
+    "reconnectConvergenceMs": 67,
+    "offlineCreateToLocal1VisibleMs": 470,
+    "endToAllClientsMs": 76
+  },
+  "browserMessages": {
+    "localTab1": [
+      {
+        "at": "2026-12-27T10:03:05.358Z",
+        "requestId": "1194510.38",
+        "message": {
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:05.383Z",
+        "requestId": "1194510.42",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 1,
+          "session": {
+            "createRequestId": "1798365785238-294c2",
+            "directory": "myserver",
+            "id": 1,
+            "label": "终端 #1",
+            "projectPath": "/home/lihy/code/rust/myserver",
+            "revision": 1,
+            "status": "online"
+          },
+          "sessionId": 1,
+          "size": {
+            "cols": 100,
+            "rows": 32
+          },
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:05.400Z",
+        "requestId": "1194510.38",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 0,
+          "sessions": [],
+          "type": "session_snapshot"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:05.400Z",
+        "requestId": "1194510.38",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 1,
+          "session": {
+            "createRequestId": "1798365785238-294c2",
+            "directory": "myserver",
+            "id": 1,
+            "label": "终端 #1",
+            "projectPath": "/home/lihy/code/rust/myserver",
+            "revision": 1,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:05.549Z",
+        "requestId": "1194510.38",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 2,
+          "session": {
+            "createRequestId": "1798365785238-294c2",
+            "directory": "myserver",
+            "id": 1,
+            "label": "本机终端",
+            "projectPath": "/home/lihy/code/rust/myserver",
+            "revision": 2,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:06.622Z",
+        "requestId": "1194510.38",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 3,
+          "session": {
+            "createRequestId": "366d64ca-0fcf-4d3b-87d2-044171b21928",
+            "directory": "myserver",
+            "id": 2,
+            "label": "终端 #2",
+            "projectPath": "/home/lihy/code/rust/myserver",
+            "revision": 3,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:06.861Z",
+        "requestId": "1194510.38",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 3,
+          "sessions": [
+            {
+              "createRequestId": "1798365785238-294c2",
+              "directory": "myserver",
+              "id": 1,
+              "label": "本机终端",
+              "projectPath": "/home/lihy/code/rust/myserver",
+              "revision": 2,
+              "status": "online"
+            },
+            {
+              "createRequestId": "366d64ca-0fcf-4d3b-87d2-044171b21928",
+              "directory": "myserver",
+              "id": 2,
+              "label": "终端 #2",
+              "projectPath": "/home/lihy/code/rust/myserver",
+              "revision": 3,
+              "status": "online"
+            }
+          ],
+          "type": "session_snapshot"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:06.913Z",
+        "requestId": "1194510.38",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 3,
+          "sessions": [
+            {
+              "createRequestId": "1798365785238-294c2",
+              "directory": "myserver",
+              "id": 1,
+              "label": "本机终端",
+              "projectPath": "/home/lihy/code/rust/myserver",
+              "revision": 2,
+              "status": "online"
+            },
+            {
+              "createRequestId": "366d64ca-0fcf-4d3b-87d2-044171b21928",
+              "directory": "myserver",
+              "id": 2,
+              "label": "终端 #2",
+              "projectPath": "/home/lihy/code/rust/myserver",
+              "revision": 3,
+              "status": "online"
+            }
+          ],
+          "type": "session_snapshot"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:07.061Z",
+        "requestId": "1194510.38",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 4,
+          "session": {
+            "createRequestId": "366d64ca-0fcf-4d3b-87d2-044171b21928",
+            "directory": "myserver",
+            "id": 2,
+            "label": "手机终端",
+            "projectPath": "/home/lihy/code/rust/myserver",
+            "revision": 4,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:07.582Z",
+        "requestId": "1194510.38",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 5,
+          "session": {
+            "createRequestId": "f80325e5-0a12-49da-8aa8-68d550435fba",
+            "directory": "myserver",
+            "id": 3,
+            "label": "终端 #3",
+            "projectPath": "/home/lihy/code/rust/myserver",
+            "revision": 5,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:07.802Z",
+        "requestId": "1194510.38",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 6,
+          "session": {
+            "createRequestId": "f80325e5-0a12-49da-8aa8-68d550435fba",
+            "directory": "myserver",
+            "id": 3,
+            "label": "离线补齐",
+            "projectPath": "/home/lihy/code/rust/myserver",
+            "revision": 6,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:07.828Z",
+        "requestId": "1194510.92",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 4,
+          "session": {
+            "createRequestId": "366d64ca-0fcf-4d3b-87d2-044171b21928",
+            "directory": "myserver",
+            "id": 2,
+            "label": "手机终端",
+            "projectPath": "/home/lihy/code/rust/myserver",
+            "revision": 4,
+            "status": "online"
+          },
+          "sessionId": 2,
+          "size": {
+            "cols": 101,
+            "rows": 17
+          },
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:07.830Z",
+        "requestId": "1194510.38",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 7,
+          "sessionId": 2,
+          "type": "session_removed"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:08.120Z",
+        "requestId": "1194510.38",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 8,
+          "sessionId": 3,
+          "type": "session_removed"
+        }
+      }
+    ],
+    "localTab2": [
+      {
+        "at": "2026-12-27T10:03:06.064Z",
+        "requestId": "1194530.38",
+        "message": {
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:06.081Z",
+        "requestId": "1194530.42",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 2,
+          "session": {
+            "createRequestId": "1798365785238-294c2",
+            "directory": "myserver",
+            "id": 1,
+            "label": "本机终端",
+            "projectPath": "/home/lihy/code/rust/myserver",
+            "revision": 2,
+            "status": "online"
+          },
+          "sessionId": 1,
+          "size": {
+            "cols": 30,
+            "rows": 9
+          },
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:06.109Z",
+        "requestId": "1194530.38",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 2,
+          "sessions": [
+            {
+              "createRequestId": "1798365785238-294c2",
+              "directory": "myserver",
+              "id": 1,
+              "label": "本机终端",
+              "projectPath": "/home/lihy/code/rust/myserver",
+              "revision": 2,
+              "status": "online"
+            }
+          ],
+          "type": "session_snapshot"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:06.622Z",
+        "requestId": "1194530.38",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 3,
+          "session": {
+            "createRequestId": "366d64ca-0fcf-4d3b-87d2-044171b21928",
+            "directory": "myserver",
+            "id": 2,
+            "label": "终端 #2",
+            "projectPath": "/home/lihy/code/rust/myserver",
+            "revision": 3,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:07.062Z",
+        "requestId": "1194530.38",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 4,
+          "session": {
+            "createRequestId": "366d64ca-0fcf-4d3b-87d2-044171b21928",
+            "directory": "myserver",
+            "id": 2,
+            "label": "手机终端",
+            "projectPath": "/home/lihy/code/rust/myserver",
+            "revision": 4,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:07.988Z",
+        "requestId": "1194530.73",
+        "message": {
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:08.034Z",
+        "requestId": "1194530.73",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 7,
+          "sessions": [
+            {
+              "createRequestId": "1798365785238-294c2",
+              "directory": "myserver",
+              "id": 1,
+              "label": "本机终端",
+              "projectPath": "/home/lihy/code/rust/myserver",
+              "revision": 2,
+              "status": "online"
+            },
+            {
+              "createRequestId": "f80325e5-0a12-49da-8aa8-68d550435fba",
+              "directory": "myserver",
+              "id": 3,
+              "label": "离线补齐",
+              "projectPath": "/home/lihy/code/rust/myserver",
+              "revision": 6,
+              "status": "online"
+            }
+          ],
+          "type": "session_snapshot"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:08.118Z",
+        "requestId": "1194530.73",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 8,
+          "sessionId": 3,
+          "type": "session_removed"
+        }
+      }
+    ],
+    "remote": [
+      {
+        "at": "2026-12-27T10:03:06.601Z",
+        "requestId": "1194661.40",
+        "message": {
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:06.624Z",
+        "requestId": "1194661.42",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 3,
+          "session": {
+            "createRequestId": "366d64ca-0fcf-4d3b-87d2-044171b21928",
+            "directory": "myserver",
+            "id": 2,
+            "label": "终端 #2",
+            "projectPath": "/home/lihy/code/rust/myserver",
+            "revision": 3,
+            "status": "online"
+          },
+          "sessionId": 2,
+          "size": {
+            "cols": 100,
+            "rows": 32
+          },
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:06.645Z",
+        "requestId": "1194661.40",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 2,
+          "sessions": [
+            {
+              "createRequestId": "1798365785238-294c2",
+              "directory": "myserver",
+              "id": 1,
+              "label": "本机终端",
+              "projectPath": "/home/lihy/code/rust/myserver",
+              "revision": 2,
+              "status": "online"
+            }
+          ],
+          "type": "session_snapshot"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:06.645Z",
+        "requestId": "1194661.40",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 3,
+          "session": {
+            "createRequestId": "366d64ca-0fcf-4d3b-87d2-044171b21928",
+            "directory": "myserver",
+            "id": 2,
+            "label": "终端 #2",
+            "projectPath": "/home/lihy/code/rust/myserver",
+            "revision": 3,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:06.648Z",
+        "requestId": "1194661.44",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 3,
+          "session": {
+            "createRequestId": "366d64ca-0fcf-4d3b-87d2-044171b21928",
+            "directory": "myserver",
+            "id": 2,
+            "label": "终端 #2",
+            "projectPath": "/home/lihy/code/rust/myserver",
+            "revision": 3,
+            "status": "online"
+          },
+          "sessionId": 2,
+          "size": {
+            "cols": 101,
+            "rows": 17
+          },
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:07.060Z",
+        "requestId": "1194661.40",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 4,
+          "session": {
+            "createRequestId": "366d64ca-0fcf-4d3b-87d2-044171b21928",
+            "directory": "myserver",
+            "id": 2,
+            "label": "手机终端",
+            "projectPath": "/home/lihy/code/rust/myserver",
+            "revision": 4,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:07.583Z",
+        "requestId": "1194661.45",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 5,
+          "session": {
+            "createRequestId": "f80325e5-0a12-49da-8aa8-68d550435fba",
+            "directory": "myserver",
+            "id": 3,
+            "label": "终端 #3",
+            "projectPath": "/home/lihy/code/rust/myserver",
+            "revision": 5,
+            "status": "online"
+          },
+          "sessionId": 3,
+          "size": {
+            "cols": 100,
+            "rows": 32
+          },
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:07.584Z",
+        "requestId": "1194661.40",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 5,
+          "session": {
+            "createRequestId": "f80325e5-0a12-49da-8aa8-68d550435fba",
+            "directory": "myserver",
+            "id": 3,
+            "label": "终端 #3",
+            "projectPath": "/home/lihy/code/rust/myserver",
+            "revision": 5,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:07.803Z",
+        "requestId": "1194661.40",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 6,
+          "session": {
+            "createRequestId": "f80325e5-0a12-49da-8aa8-68d550435fba",
+            "directory": "myserver",
+            "id": 3,
+            "label": "离线补齐",
+            "projectPath": "/home/lihy/code/rust/myserver",
+            "revision": 6,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:07.822Z",
+        "requestId": "1194661.40",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 7,
+          "sessionId": 2,
+          "type": "session_removed"
+        }
+      },
+      {
+        "at": "2026-12-27T10:03:08.119Z",
+        "requestId": "1194661.40",
+        "message": {
+          "epoch": "83dd2ad14be04e2e",
+          "revision": 8,
+          "sessionId": 3,
+          "type": "session_removed"
+        }
+      }
+    ],
+    "tab2WebSocketLifecycle": [
+      {
+        "method": "Network.webSocketCreated",
+        "at": "2026-12-27T10:03:06.009Z",
+        "url": "ws://127.0.0.1:33467/ws/events",
+        "requestId": "1194530.38"
+      },
+      {
+        "method": "Network.webSocketCreated",
+        "at": "2026-12-27T10:03:06.010Z",
+        "url": "ws://127.0.0.1:33467/ws",
+        "requestId": "1194530.42"
+      },
+      {
+        "method": "Network.webSocketWillSendHandshakeRequest",
+        "at": "2026-12-27T10:03:06.011Z",
+        "requestId": "1194530.38"
+      },
+      {
+        "method": "Network.webSocketHandshakeResponseReceived",
+        "at": "2026-12-27T10:03:06.011Z",
+        "requestId": "1194530.38"
+      },
+      {
+        "method": "Network.webSocketFrameSent",
+        "at": "2026-12-27T10:03:06.011Z",
+        "requestId": "1194530.38"
+      },
+      {
+        "method": "Network.webSocketWillSendHandshakeRequest",
+        "at": "2026-12-27T10:03:06.018Z",
+        "requestId": "1194530.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T10:03:06.064Z",
+        "requestId": "1194530.38"
+      },
+      {
+        "method": "Network.webSocketHandshakeResponseReceived",
+        "at": "2026-12-27T10:03:06.064Z",
+        "requestId": "1194530.42"
+      },
+      {
+        "method": "Network.webSocketFrameSent",
+        "at": "2026-12-27T10:03:06.064Z",
+        "requestId": "1194530.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T10:03:06.081Z",
+        "requestId": "1194530.42"
+      },
+      {
+        "method": "Network.webSocketFrameSent",
+        "at": "2026-12-27T10:03:06.081Z",
+        "requestId": "1194530.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T10:03:06.108Z",
+        "requestId": "1194530.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T10:03:06.108Z",
+        "requestId": "1194530.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T10:03:06.108Z",
+        "requestId": "1194530.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T10:03:06.108Z",
+        "requestId": "1194530.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T10:03:06.108Z",
+        "requestId": "1194530.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T10:03:06.108Z",
+        "requestId": "1194530.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T10:03:06.109Z",
+        "requestId": "1194530.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T10:03:06.109Z",
+        "requestId": "1194530.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T10:03:06.109Z",
+        "requestId": "1194530.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T10:03:06.109Z",
+        "requestId": "1194530.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T10:03:06.109Z",
+        "requestId": "1194530.38"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T10:03:06.622Z",
+        "requestId": "1194530.38"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T10:03:07.062Z",
+        "requestId": "1194530.38"
+      },
+      {
+        "method": "Network.webSocketClosed",
+        "at": "2026-12-27T10:03:07.075Z",
+        "requestId": "1194530.38"
+      },
+      {
+        "method": "Network.webSocketCreated",
+        "at": "2026-12-27T10:03:07.962Z",
+        "url": "ws://127.0.0.1:33467/ws/events",
+        "requestId": "1194530.73"
+      },
+      {
+        "method": "Network.webSocketWillSendHandshakeRequest",
+        "at": "2026-12-27T10:03:07.971Z",
+        "requestId": "1194530.73"
+      },
+      {
+        "method": "Network.webSocketHandshakeResponseReceived",
+        "at": "2026-12-27T10:03:07.986Z",
+        "requestId": "1194530.73"
+      },
+      {
+        "method": "Network.webSocketFrameSent",
+        "at": "2026-12-27T10:03:07.987Z",
+        "requestId": "1194530.73"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T10:03:07.988Z",
+        "requestId": "1194530.73"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T10:03:08.034Z",
+        "requestId": "1194530.73"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T10:03:08.118Z",
+        "requestId": "1194530.73"
+      }
+    ]
+  },
+  "snapshots": {
+    "initial": {
+      "epoch": "83dd2ad14be04e2e",
+      "projects": [
+        {
+          "active": true,
+          "name": "myserver",
+          "path": "/home/lihy/code/rust/myserver"
+        }
+      ],
+      "revision": 2,
+      "sessions": [
+        {
+          "createRequestId": "1798365785238-294c2",
+          "directory": "myserver",
+          "id": 1,
+          "label": "本机终端",
+          "projectPath": "/home/lihy/code/rust/myserver",
+          "revision": 2,
+          "status": "online"
+        }
+      ]
+    },
+    "afterRemoteCreate": {
+      "epoch": "83dd2ad14be04e2e",
+      "projects": [
+        {
+          "active": true,
+          "name": "myserver",
+          "path": "/home/lihy/code/rust/myserver"
+        }
+      ],
+      "revision": 3,
+      "sessions": [
+        {
+          "createRequestId": "1798365785238-294c2",
+          "directory": "myserver",
+          "id": 1,
+          "label": "本机终端",
+          "projectPath": "/home/lihy/code/rust/myserver",
+          "revision": 2,
+          "status": "online"
+        },
+        {
+          "createRequestId": "366d64ca-0fcf-4d3b-87d2-044171b21928",
+          "directory": "myserver",
+          "id": 2,
+          "label": "终端 #2",
+          "projectPath": "/home/lihy/code/rust/myserver",
+          "revision": 3,
+          "status": "online"
+        }
+      ]
+    },
+    "afterRename": {
+      "epoch": "83dd2ad14be04e2e",
+      "projects": [
+        {
+          "active": true,
+          "name": "myserver",
+          "path": "/home/lihy/code/rust/myserver"
+        }
+      ],
+      "revision": 4,
+      "sessions": [
+        {
+          "createRequestId": "1798365785238-294c2",
+          "directory": "myserver",
+          "id": 1,
+          "label": "本机终端",
+          "projectPath": "/home/lihy/code/rust/myserver",
+          "revision": 2,
+          "status": "online"
+        },
+        {
+          "createRequestId": "366d64ca-0fcf-4d3b-87d2-044171b21928",
+          "directory": "myserver",
+          "id": 2,
+          "label": "手机终端",
+          "projectPath": "/home/lihy/code/rust/myserver",
+          "revision": 4,
+          "status": "online"
+        }
+      ]
+    },
+    "afterReconnect": {
+      "epoch": "83dd2ad14be04e2e",
+      "projects": [
+        {
+          "active": true,
+          "name": "myserver",
+          "path": "/home/lihy/code/rust/myserver"
+        }
+      ],
+      "revision": 7,
+      "sessions": [
+        {
+          "createRequestId": "1798365785238-294c2",
+          "directory": "myserver",
+          "id": 1,
+          "label": "本机终端",
+          "projectPath": "/home/lihy/code/rust/myserver",
+          "revision": 2,
+          "status": "online"
+        },
+        {
+          "createRequestId": "f80325e5-0a12-49da-8aa8-68d550435fba",
+          "directory": "myserver",
+          "id": 3,
+          "label": "离线补齐",
+          "projectPath": "/home/lihy/code/rust/myserver",
+          "revision": 6,
+          "status": "online"
+        }
+      ]
+    },
+    "final": {
+      "epoch": "83dd2ad14be04e2e",
+      "projects": [
+        {
+          "active": true,
+          "name": "myserver",
+          "path": "/home/lihy/code/rust/myserver"
+        }
+      ],
+      "revision": 8,
+      "sessions": [
+        {
+          "createRequestId": "1798365785238-294c2",
+          "directory": "myserver",
+          "id": 1,
+          "label": "本机终端",
+          "projectPath": "/home/lihy/code/rust/myserver",
+          "revision": 2,
+          "status": "online"
+        }
+      ]
+    }
+  },
+  "checks": {
+    "secondLocalTabReusesServerSession": true,
+    "phoneCreateVisibleWithoutRefresh": {
+      "selectedTermKey": "local-1",
+      "localTab1Terms": [
+        {
+          "key": "local-1",
+          "label": "本机终端",
+          "ariaLabel": "本机终端，运行中，第 1 个终端"
+        },
+        {
+          "key": "server-session-2",
+          "label": "终端 #2",
+          "ariaLabel": "终端 #2，等待连接，第 2 个终端"
+        }
+      ],
+      "localTab2Terms": [
+        {
+          "key": "local-1",
+          "label": "本机终端",
+          "ariaLabel": "本机终端，运行中，第 1 个终端"
+        },
+        {
+          "key": "server-session-2",
+          "label": "终端 #2",
+          "ariaLabel": "终端 #2，等待连接，第 2 个终端"
+        }
+      ],
+      "remoteOptions": [
+        {
+          "value": "",
+          "label": "选择终端",
+          "disabled": true
+        },
+        {
+          "value": "1",
+          "label": "本机终端",
+          "disabled": false
+        },
+        {
+          "value": "2",
+          "label": "终端 #2",
+          "disabled": false
+        },
+        {
+          "value": "__new",
+          "label": "＋ 新建终端",
+          "disabled": false
+        }
+      ],
+      "sessionId": 2
+    },
+    "duplicateCreateRequestConvergesToSameServerId": {
+      "requestId": "366d64ca-0fcf-4d3b-87d2-044171b21928",
+      "sessionId": 2
+    },
+    "renameVisibleAcrossTabsAndPhone": true,
+    "reconnectFillsAddsAndRemovals": {
+      "tab2Before": [
+        {
+          "key": "local-1",
+          "label": "本机终端",
+          "ariaLabel": "本机终端，运行中，第 1 个终端"
+        },
+        {
+          "key": "server-session-2",
+          "label": "手机终端",
+          "ariaLabel": "手机终端，等待连接，第 2 个终端"
+        }
+      ],
+      "tab2After": [
+        {
+          "key": "local-1",
+          "label": "本机终端",
+          "ariaLabel": "本机终端，运行中，第 1 个终端"
+        },
+        {
+          "key": "server-session-3",
+          "label": "离线补齐",
+          "ariaLabel": "离线补齐，等待连接，第 2 个终端"
+        }
+      ],
+      "tab1After": [
+        {
+          "key": "local-1",
+          "label": "本机终端",
+          "ariaLabel": "本机终端，运行中，第 1 个终端"
+        },
+        {
+          "key": "server-session-3",
+          "label": "离线补齐",
+          "ariaLabel": "离线补齐，等待连接，第 2 个终端"
+        }
+      ],
+      "serverIds": [
+        1,
+        3
+      ]
+    },
+    "endVisibleAcrossAllClients": true,
+    "lifecycleFramesObserved": true
+  },
+  "finishedAt": "2026-12-27T10:03:08.129Z"
+}

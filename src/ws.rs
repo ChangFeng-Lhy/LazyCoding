@@ -314,12 +314,16 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer: SocketAddr) {
     };
     let (backlog, mut last_seq, mut events) = session.attach();
     let (cols, rows) = session.viewport_size();
+    let session_info = state.runtime.sessions.info(session.id());
     if send_json(
         &mut sender,
         json!({
             "type": "ready",
+            "epoch": state.runtime.sessions.epoch(),
             "sessionId": session.id(),
             "size": { "cols": cols, "rows": rows },
+            "revision": session_info.as_ref().map(|info| info.revision),
+            "session": session_info.as_ref().map(|info| session_payload(info, &state.runtime.home)),
         }),
     )
     .await
@@ -596,11 +600,7 @@ fn session_payload(session: &SessionInfo, home: &Path) -> Value {
 
 fn session_directory(path: &Path, home: &Path) -> String {
     if path == home {
-        return if cfg!(windows) {
-            "$HOME".to_string()
-        } else {
-            "$HOME".to_string()
-        };
+        return "$HOME".to_string();
     }
     path.strip_prefix(home)
         .ok()

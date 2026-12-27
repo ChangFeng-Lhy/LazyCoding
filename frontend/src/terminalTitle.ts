@@ -24,6 +24,7 @@ export type PersistedTermTitle = {
   label: string
   id?: number
   createRequestId?: string
+  serverRevision?: number
   fallbackLabel?: string
   autoLabel?: string
   pinned?: boolean

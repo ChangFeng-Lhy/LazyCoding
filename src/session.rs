@@ -69,14 +69,6 @@ pub enum SessionLifecycleEvent {
     Removed { revision: u64, session_id: u64 },
 }
 
-impl SessionLifecycleEvent {
-    pub fn revision(&self) -> u64 {
-        match self {
-            Self::Upsert { revision, .. } | Self::Removed { revision, .. } => *revision,
-        }
-    }
-}
-
 /// 多个客户端共享同一个 PTY。本机连接存在时，以本机连接的最小行列数为准，
 /// 防止手机等远端接入反向压缩本机 Codex CLI 的显示高度和宽度；没有本机连接时，
 /// 才由所有远端连接中的最小行列数决定共享 PTY 尺寸。
@@ -487,11 +479,7 @@ impl SessionManager {
             }
         }
 
-        let spawned = self.spawn_and_register(cwd, Some(request_id.to_string()))?;
-        if spawned.is_none() {
-            return Ok(None);
-        }
-        Ok(spawned)
+        self.spawn_and_register(cwd, Some(request_id.to_string()))
     }
 
     fn spawn_and_register(
@@ -530,6 +518,7 @@ impl SessionManager {
         }
 
         let revision = registry.next_revision();
+        let registered_request_id = create_request_id.clone();
         registry.sessions.insert(
             id,
             SessionEntry {
@@ -546,7 +535,7 @@ impl SessionManager {
             label: session.label(),
             cwd: session.cwd().to_path_buf(),
             revision,
-            create_request_id: create_request_id_from_entry(&registry, id),
+            create_request_id: registered_request_id,
         };
         let _ = self.lifecycle.events.send(SessionLifecycleEvent::Upsert {
             revision,
@@ -576,6 +565,7 @@ impl SessionManager {
         sessions
     }
 
+    #[cfg(test)]
     pub fn subscribe_lifecycle(&self) -> broadcast::Receiver<SessionLifecycleEvent> {
         self.lifecycle.events.subscribe()
     }
@@ -586,6 +576,18 @@ impl SessionManager {
     ) -> (broadcast::Receiver<SessionLifecycleEvent>, SessionSnapshot) {
         let events = self.lifecycle.events.subscribe();
         (events, self.snapshot())
+    }
+
+    pub fn info(&self, id: u64) -> Option<SessionInfo> {
+        let registry = lock(&self.lifecycle.registry);
+        let entry = registry.sessions.get(&id)?;
+        entry.session.is_alive().then(|| SessionInfo {
+            id,
+            label: entry.session.label(),
+            cwd: entry.session.cwd().to_path_buf(),
+            revision: entry.revision,
+            create_request_id: entry.create_request_id.clone(),
+        })
     }
 
     pub fn snapshot(&self) -> SessionSnapshot {
@@ -689,13 +691,6 @@ fn remove_session_from_lifecycle(lifecycle: &SessionLifecycle, id: u64) {
     });
 }
 
-fn create_request_id_from_entry(registry: &SessionRegistry, id: u64) -> Option<String> {
-    registry
-        .sessions
-        .get(&id)
-        .and_then(|entry| entry.create_request_id.clone())
-}
-
 fn process_epoch() -> String {
     let mut bytes = [0u8; 8];
     if getrandom::fill(&mut bytes).is_ok() {
@@ -743,6 +738,77 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn duplicate_create_requests_only_publish_one_upsert() {
+        let manager = SessionManager::new(ShellSpec {
+            program: "/bin/sh".into(),
+            home: std::env::temp_dir(),
+        });
+        let mut events = manager.subscribe_lifecycle();
+        let first = manager
+            .create_for_request("same-request", std::env::temp_dir())
+            .unwrap()
+            .unwrap();
+        let second = manager
+            .create_for_request("same-request", std::env::temp_dir())
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.id(), second.id());
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            SessionLifecycleEvent::Upsert { revision: 1, .. }
+        ));
+        assert!(events.try_recv().is_err());
+        let snapshot = manager.snapshot();
+        assert_eq!(snapshot.revision, 1);
+        assert_eq!(snapshot.sessions.len(), 1);
+        assert_eq!(snapshot.sessions[0].create_request_id.as_deref(), Some("same-request"));
+        manager.end(first.id());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn natural_shell_exit_removes_the_session_and_broadcasts_removal() {
+        let manager = SessionManager::new(ShellSpec {
+            program: "/bin/sh".into(),
+            home: std::env::temp_dir(),
+        });
+        let mut events = manager.subscribe_lifecycle();
+        let session = manager.create(std::env::temp_dir()).unwrap();
+        let id = session.id();
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            SessionLifecycleEvent::Upsert { revision: 1, .. }
+        ));
+
+        // 不经过 SessionManager::end，直接让 shell 自己退出，验证读线程的退出回调路径。
+        session.write(b"exit\n").unwrap();
+        let started = std::time::Instant::now();
+        loop {
+            match events.try_recv() {
+                Ok(SessionLifecycleEvent::Removed {
+                    revision,
+                    session_id,
+                }) => {
+                    assert_eq!(session_id, id);
+                    assert_eq!(revision, 2);
+                    break;
+                }
+                Err(broadcast::error::TryRecvError::Empty) => {
+                    assert!(
+                        started.elapsed() < std::time::Duration::from_secs(3),
+                        "自然退出的会话未广播移除事件"
+                    );
+                    thread::sleep(std::time::Duration::from_millis(10));
+                }
+                other => panic!("unexpected lifecycle event: {other:?}"),
+            }
+        }
+        assert!(manager.get(id).is_none());
+        assert!(manager.snapshot().sessions.is_empty());
     }
 
     #[test]

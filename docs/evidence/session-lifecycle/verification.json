@@ -1,0 +1,66 @@
+{
+  "generatedAt": "2026-12-27T10:03:30.185170+00:00",
+  "commands": [
+    {
+      "command": "cargo test",
+      "status": "passed",
+      "tests": 57
+    },
+    {
+      "command": "npm --prefix frontend test",
+      "status": "passed",
+      "tests": 93
+    },
+    {
+      "command": "npm --prefix frontend run build",
+      "status": "passed"
+    },
+    {
+      "command": "MYSERVER_E2E_SKIP_BUILD=1 MYSERVER_E2E_OUTPUT=docs/evidence/session-lifecycle/e2e-result.json npm --prefix frontend run test:e2e",
+      "status": "passed"
+    }
+  ],
+  "e2e": {
+    "resultFile": "docs/evidence/session-lifecycle/e2e-result.json",
+    "timings": {
+      "remoteCreateToLocalVisibleMs": 26,
+      "renameToRemoteVisibleMs": 210,
+      "reconnectConvergenceMs": 67,
+      "offlineCreateToLocal1VisibleMs": 470,
+      "endToAllClientsMs": 76
+    },
+    "checks": {
+      "phoneCreateVisibleWithoutRefresh": true,
+      "noAutoSwitchOnRemoteCreate": true,
+      "renameVisibleAcrossTabsAndPhone": true,
+      "reconnectFillsAddsAndRemovals": true,
+      "duplicateCreateRequestConvergesToSameServerId": {
+        "requestId": "366d64ca-0fcf-4d3b-87d2-044171b21928",
+        "sessionId": 2
+      },
+      "endVisibleAcrossAllClients": true,
+      "lifecycleFramesObserved": true
+    },
+    "browserFrameCounts": {
+      "localTab1": {
+        "ready": 3,
+        "session_snapshot": 3,
+        "session_upsert": 6,
+        "session_removed": 2
+      },
+      "localTab2": {
+        "ready": 3,
+        "session_snapshot": 2,
+        "session_upsert": 2,
+        "session_removed": 1
+      },
+      "remote": {
+        "ready": 4,
+        "session_snapshot": 1,
+        "session_upsert": 4,
+        "session_removed": 2
+      }
+    }
+  },
+  "scopeNote": "Chromium E2E uses an Android phone user agent and LAN listener; it does not claim physical iOS Safari or Android Chrome device validation."
+}

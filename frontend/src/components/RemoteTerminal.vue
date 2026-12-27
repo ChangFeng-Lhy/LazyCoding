@@ -5,7 +5,6 @@ import { Terminal } from '@xterm/xterm'
 import { createBurstScheduler, type BurstScheduler } from '../burstScheduler'
 import RemoteSourceControl from './RemoteSourceControl.vue'
 import {
-  applyRemoteSessionLabel,
   clearSessionToken,
   createRemoteAuthMessage,
   createRemoteCreateMessage,
@@ -33,6 +32,15 @@ import {
   type RemoteSession,
   type TerminalSize,
 } from '../remoteTerminal'
+import {
+  applySessionRemoved,
+  applySessionSnapshot,
+  applySessionUpsert,
+  createSessionLifecycleState,
+  parseSessionLifecycleMessage,
+  sessionLifecycleRecords,
+  type SessionLifecycleState,
+} from '../sessionLifecycle'
 import { BRAND_MARK, BRAND_MARK_COLORS, BRAND_MARK_VIEWBOX } from '../brandMark'
 import { ensureTerminalFontLoaded, TERMINAL_FONT_FAMILY } from '../terminalFont'
 
@@ -67,7 +75,8 @@ const quickballOpen = ref(false)
 const drawerOpen = ref(false)
 const drawerView = ref<RemoteDrawerView>('terminal')
 const projects = ref<RemoteProject[]>([])
-const sessions = ref<RemoteSession[]>([])
+const remoteSessionLifecycle = ref<SessionLifecycleState>(createSessionLifecycleState())
+const sessions = computed<RemoteSession[]>(() => sessionLifecycleRecords(remoteSessionLifecycle.value) as RemoteSession[])
 const selectedProjectPath = ref('')
 const selectedSessionId = ref<number | null>(null)
 const attachedSessionId = ref<number | null>(null)
@@ -102,6 +111,8 @@ const resizeScheduler: BurstScheduler = createBurstScheduler(120)
 let socket: WebSocket | undefined
 let eventsSocket: WebSocket | undefined
 let eventsReconnectTimer: number | undefined
+let eventsReconnectAttempt = 0
+let eventsResyncPending = false
 let heartbeatTimer: number | undefined
 let visualViewport: VisualViewport | null = null
 let orientationMedia: MediaQueryList | undefined
@@ -256,17 +267,81 @@ function closeEventsSocket() {
     window.clearTimeout(eventsReconnectTimer)
     eventsReconnectTimer = undefined
   }
+  eventsResyncPending = false
   const previous = eventsSocket
   eventsSocket = undefined
   if (previous && previous.readyState < WebSocket.CLOSING) previous.close()
 }
 
+function reconcileRemoteSessionCollection() {
+  if (selectedSessionId.value !== null
+    && !projectSessions.value.some(session => session.id === selectedSessionId.value)) {
+    selectedSessionId.value = null
+  }
+  if (attachedSessionId.value !== null
+    && !sessions.value.some(session => session.id === attachedSessionId.value)) {
+    connectionState.value = 'ended'
+    creatingSession.value = false
+    pendingConnection = undefined
+    terminal.options.disableStdin = true
+    attachedSessionId.value = null
+    closeSocket()
+    setRemoteError('这个终端已结束。请选择其他终端或新建终端。')
+  }
+}
+
+function requestRemoteSessionResync() {
+  if (pairingState.value !== 'paired' || !sessionToken.value || eventsResyncPending) return
+  eventsResyncPending = true
+  if (eventsSocket?.readyState === WebSocket.OPEN) {
+    eventsSocket.send(JSON.stringify({ type: 'resync' }))
+  } else {
+    void loadSessions(sessionToken.value, { silent: true })
+  }
+}
+
+function applyRemoteSessionLifecycle(message: ReturnType<typeof parseSessionLifecycleMessage>) {
+  if (!message) return
+  let result
+  if (message.type === 'session_snapshot') {
+    result = applySessionSnapshot(remoteSessionLifecycle.value, message)
+    eventsResyncPending = false
+  } else if (message.type === 'session_upsert') {
+    result = applySessionUpsert(remoteSessionLifecycle.value, message)
+  } else {
+    result = applySessionRemoved(remoteSessionLifecycle.value, message)
+  }
+  remoteSessionLifecycle.value = result.state
+  reconcileRemoteSessionCollection()
+  if (result.needsResync) requestRemoteSessionResync()
+  if (message.type === 'session_upsert'
+    && !projects.value.some(project => project.path === remoteSessionProjectPath(message.session))) {
+    void loadSessions(sessionToken.value, { silent: true })
+  }
+}
+
 function scheduleEventsReconnect() {
   if (eventsReconnectTimer !== undefined || pairingState.value !== 'paired' || !sessionToken.value) return
+  const delay = Math.min(5000, 250 * (2 ** Math.min(eventsReconnectAttempt, 4)))
+  eventsReconnectAttempt += 1
   eventsReconnectTimer = window.setTimeout(() => {
     eventsReconnectTimer = undefined
     openEventsSocket()
-  }, 1500)
+  }, delay)
+}
+
+function resumeEventsSync() {
+  if (pairingState.value !== 'paired' || !sessionToken.value || document.hidden) return
+  if (eventsSocket?.readyState === WebSocket.OPEN) {
+    requestRemoteSessionResync()
+    return
+  }
+  if (eventsReconnectTimer !== undefined) {
+    window.clearTimeout(eventsReconnectTimer)
+    eventsReconnectTimer = undefined
+  }
+  eventsReconnectAttempt = 0
+  openEventsSocket()
 }
 
 function openEventsSocket() {
@@ -287,31 +362,42 @@ function openEventsSocket() {
       return
     }
     if (incoming.type === 'ready') {
-      // 事件连接建立后重新取一次列表，补齐连接建立前发生的名称变化。
+      eventsReconnectAttempt = 0
+      // 重新连接后顺带刷新项目列表；会话集合由紧随其后的版本化快照修复。
       void loadSessions(sessionToken.value, { silent: true })
       return
     }
+    if (incoming.type === 'heartbeat') return
+    if (incoming.type === 'session_sync_required') {
+      requestRemoteSessionResync()
+      return
+    }
+    const lifecycle = parseSessionLifecycleMessage(incoming)
+    if (lifecycle) {
+      applyRemoteSessionLifecycle(lifecycle)
+      return
+    }
+    // 兼容旧服务端的单字段改名事件；新服务端统一发送 session_upsert。
     if (incoming.type === 'session_renamed') {
       const sessionId = incoming.sessionId
       const label = incoming.label
       if (typeof sessionId !== 'number' || typeof label !== 'string') return
-      const nextSessions = applyRemoteSessionLabel(sessions.value, sessionId, label)
-      if (nextSessions !== sessions.value) sessions.value = nextSessions
-      else if (!sessions.value.some(session => session.id === sessionId)) {
+      const current = remoteSessionLifecycle.value.sessions[sessionId]
+      if (current) {
+        remoteSessionLifecycle.value = {
+          ...remoteSessionLifecycle.value,
+          sessions: {
+            ...remoteSessionLifecycle.value.sessions,
+            [sessionId]: { ...current, label },
+          },
+        }
+      } else {
         void loadSessions(sessionToken.value, { silent: true })
       }
       return
     }
-    if (incoming.type === 'session_sync_required') {
-      void loadSessions(sessionToken.value, { silent: true })
-      return
-    }
     if (incoming.type === 'auth_failed') {
-      pairingState.value = 'error'
-      sessionToken.value = ''
-      clearSessionToken(sessionStorage)
-      setRemoteError('会话令牌已失效，请重新输入五位数字 PIN。')
-      closeSocket()
+      handleRemoteUnauthorized()
       return
     }
     if (incoming.type === 'lan_disabled') {
@@ -332,6 +418,7 @@ function openEventsSocket() {
   activeSocket.onclose = () => {
     if (eventsSocket !== activeSocket) return
     eventsSocket = undefined
+    eventsResyncPending = false
     scheduleEventsReconnect()
   }
 }
@@ -351,24 +438,47 @@ async function loadSessions(token = sessionToken.value, options: { silent?: bool
   try {
     const response = await fetch('/api/remote/sessions', { headers: apiHeaders(token), cache: 'no-store' })
     if (response.status === 401) {
-      pairingState.value = 'error'
-      sessionToken.value = ''
-      clearSessionToken(sessionStorage)
-      setRemoteError('会话令牌已失效，请重新输入五位数字 PIN。')
+      handleRemoteUnauthorized()
       return false
     }
     if (!response.ok) {
       setRemoteError(`服务返回错误（HTTP ${response.status}）。`)
       return false
     }
-    const result = await response.json() as { projects?: RemoteProject[]; sessions?: RemoteSession[] }
+    const result = await response.json() as {
+      epoch?: unknown
+      revision?: unknown
+      projects?: RemoteProject[]
+      sessions?: RemoteSession[]
+    }
     const nextSessions = Array.isArray(result.sessions) ? result.sessions : []
+    const snapshot = parseSessionLifecycleMessage({
+      type: 'session_snapshot',
+      epoch: result.epoch,
+      revision: result.revision,
+      sessions: nextSessions,
+    })
+    if (snapshot?.type === 'session_snapshot') {
+      remoteSessionLifecycle.value = applySessionSnapshot(remoteSessionLifecycle.value, snapshot).state
+      eventsResyncPending = false
+    } else {
+      const legacyRevision = Math.max(1, remoteSessionLifecycle.value.revision)
+      remoteSessionLifecycle.value = {
+        ...createSessionLifecycleState(),
+        epoch: remoteSessionLifecycle.value.epoch || 'legacy',
+        revision: legacyRevision,
+        baselineRevision: legacyRevision,
+        sessions: Object.fromEntries(nextSessions.map(session => [
+          session.id,
+          { ...session, revision: session.revision ?? legacyRevision },
+        ])),
+      }
+    }
     const nextProjects = Array.isArray(result.projects) && result.projects.length
       ? result.projects
-      : remoteProjectsFromSessions(nextSessions)
+      : remoteProjectsFromSessions(sessions.value)
     const previousProjectPath = selectedProjectPath.value
 
-    sessions.value = nextSessions
     projects.value = nextProjects
     if (!nextProjects.some(project => project.path === selectedProjectPath.value)) {
       selectedProjectPath.value = nextProjects.find(project => project.active)?.path ?? nextProjects[0]?.path ?? ''
@@ -383,18 +493,7 @@ async function loadSessions(token = sessionToken.value, options: { silent?: bool
       terminal.options.disableStdin = true
       terminal.reset()
     }
-    if (selectedSessionId.value !== null && !projectSessions.value.some(session => session.id === selectedSessionId.value)) {
-      selectedSessionId.value = null
-    }
-    if (attachedSessionId.value !== null && !sessions.value.some(session => session.id === attachedSessionId.value)) {
-      connectionState.value = 'ended'
-      creatingSession.value = false
-      pendingConnection = undefined
-      terminal.options.disableStdin = true
-      attachedSessionId.value = null
-      closeSocket()
-      setRemoteError('这个终端已结束。请选择其他终端或新建终端。')
-    }
+    reconcileRemoteSessionCollection()
     pairingState.value = 'paired'
     openEventsSocket()
     if (!options.silent && connectionState.value === 'idle') message.value = defaultSessionMessage()
@@ -582,6 +681,13 @@ function openConnection(target: PendingConnection, authMessage: Record<string, u
     }
     const effect = remoteMessageEffect(incoming, target.kind === 'attach' ? target.sessionId : null)
     if (effect === 'ready') {
+      const readyLifecycle = parseSessionLifecycleMessage({
+        type: 'session_upsert',
+        epoch: incoming.epoch,
+        revision: incoming.revision,
+        session: incoming.session,
+      })
+      if (readyLifecycle) applyRemoteSessionLifecycle(readyLifecycle)
       const readySessionId = typeof incoming.sessionId === 'number' ? incoming.sessionId : Number.NaN
       if (!Number.isSafeInteger(readySessionId)) {
         connectionState.value = 'ended'
@@ -599,16 +705,6 @@ function openConnection(target: PendingConnection, authMessage: Record<string, u
       }
       if (target.kind === 'create') {
         selectedSessionId.value = readySessionId
-        const project = projects.value.find(item => item.path === target.cwd)
-        if (!sessions.value.some(session => session.id === readySessionId)) {
-          sessions.value = [...sessions.value, {
-            id: readySessionId,
-            label: `终端 #${readySessionId}`,
-            directory: project?.name ?? target.cwd,
-            projectPath: target.cwd,
-            status: 'online',
-          }]
-        }
       }
       creatingSession.value = false
       pendingConnection = undefined
@@ -926,6 +1022,9 @@ onMounted(() => {
   window.addEventListener('resize', updateVisualViewport)
   document.addEventListener('pointerdown', handleDocumentPointer)
   document.addEventListener('keydown', handleEscape, true)
+  document.addEventListener('visibilitychange', resumeEventsSync)
+  window.addEventListener('focus', resumeEventsSync)
+  window.addEventListener('online', resumeEventsSync)
   window.addEventListener('pagehide', handlePageHide)
   heartbeatTimer = window.setInterval(() => {
     if (socket?.readyState === WebSocket.OPEN) {
@@ -933,6 +1032,7 @@ onMounted(() => {
     }
     if (eventsSocket?.readyState === WebSocket.OPEN) {
       eventsSocket.send(JSON.stringify({ type: 'heartbeat' }))
+      requestRemoteSessionResync()
     }
   }, 10_000)
   updateVisualViewport()
@@ -955,6 +1055,9 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', updateVisualViewport)
   document.removeEventListener('pointerdown', handleDocumentPointer)
   document.removeEventListener('keydown', handleEscape, true)
+  document.removeEventListener('visibilitychange', resumeEventsSync)
+  window.removeEventListener('focus', resumeEventsSync)
+  window.removeEventListener('online', resumeEventsSync)
   window.removeEventListener('pagehide', handlePageHide)
   clearRemoteNotice()
   resizeScheduler.cancel()

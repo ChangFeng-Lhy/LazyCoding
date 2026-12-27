@@ -2025,6 +2025,7 @@ mod tests {
             ("/api/remote/sessions", axum::http::Method::GET),
             ("/api/remote/settings", axum::http::Method::GET),
             ("/api/local/sessions/name", axum::http::Method::POST),
+            ("/api/local/sessions/end", axum::http::Method::POST),
             ("/api/pick-folder", axum::http::Method::POST),
             ("/api/git", axum::http::Method::GET),
             ("/api/git/diff", axum::http::Method::GET),
@@ -2389,8 +2390,11 @@ mod tests {
             .await
             .unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
+        assert!(value["epoch"].as_str().is_some_and(|epoch| !epoch.is_empty()));
+        assert!(value["revision"].as_u64().unwrap() >= 1);
         assert_eq!(value["sessions"].as_array().unwrap().len(), 1);
         assert_eq!(value["sessions"][0]["id"], session_id);
+        assert!(value["sessions"][0]["revision"].as_u64().unwrap() >= 1);
         assert_eq!(value["sessions"][0]["directory"], home_label());
         assert_eq!(
             value["sessions"][0]["projectPath"],
@@ -2470,6 +2474,63 @@ mod tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
         session.end();
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn local_end_api_is_idempotent_and_remote_tokens_are_forbidden() {
+        let context = test_context(EndpointKind::Local);
+        let session = context
+            .state
+            .sessions
+            .create(context.state.home.clone())
+            .unwrap();
+        let session_id = session.id();
+
+        let remote_token_attempt = build_router(context.state.clone())
+            .oneshot(api_json_request_for(
+                EndpointKind::Local,
+                "/api/local/sessions/end",
+                axum::http::Method::POST,
+                Some(&context.remote_token),
+                json!({ "sessionId": session_id }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(remote_token_attempt.status(), StatusCode::FORBIDDEN);
+
+        let app = build_router(context.state.clone());
+        let response = app
+            .clone()
+            .oneshot(api_json_request_for(
+                EndpointKind::Local,
+                "/api/local/sessions/end",
+                axum::http::Method::POST,
+                Some(&context.local_token),
+                json!({ "sessionId": session_id }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["sessionId"], session_id);
+        assert_eq!(value["ended"], true);
+
+        // 第二次结束返回 404，且不会生成新的生命周期修订或幽灵会话。
+        let missing = app
+            .oneshot(api_json_request_for(
+                EndpointKind::Local,
+                "/api/local/sessions/end",
+                axum::http::Method::POST,
+                Some(&context.local_token),
+                json!({ "sessionId": session_id }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

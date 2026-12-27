@@ -69,9 +69,12 @@ cargo run --release
 - 点击“结束终端”会终止当前 shell；再次连接会创建新终端。
 - 同一 PTY 的所有已配对连接都可以直接输入；本机工作台附加时共享 PTY 始终采用本机视口，远端接入不会压缩本机 Codex CLI 的高度或宽度。仅在没有本机连接时，才由远端连接中的最小行列数决定共享尺寸。
 - 远程页可在电脑当前打开的项目文件夹中新建终端；失效 session 需要重新选择或新建，不会在未知目录静默启动 shell。结束终端仍只允许在电脑本机工作台执行。
+- 服务端 `SessionManager` 是在线会话集合的唯一事实源：创建、显式结束、PTY 自然退出和改名都在同一把生命周期锁下分配 `epoch + revision`，并向 `/ws/events` 发布 `session_snapshot`、`session_upsert`、`session_removed`。`/api/remote/sessions` 返回同一版本的完整快照。
+- 本机工作台和远程页都通过服务端 session ID 幂等合并；`createRequestId` 把本地创建占位项绑定到同一服务端会话。事件重复、乱序、结束后的迟到 upsert 不会生成重复项或幽灵项；检测到修订号缺口、重连或服务重启（epoch 变化）时立即用快照修复，可见页面另有每 10 秒一次的安全快照。
+- 远程在电脑当前项目创建终端后，本机已有标签页无需刷新即可在列表看到它；当前实现不自动切换、不聚焦、不弹提示，也不重排已有终端顺序（这些产品偏好见 `docs/evidence/session-lifecycle/README.md` 待确认项）。
 - 提交图可按本地分支、远程分支和 tag 多选过滤，也支持“仅第一父提交”；选择按仓库保存在浏览器中，HEAD 变化会自动刷新。
 - 终端会自动采用程序通过 OSC 0/2 发送的标题（例如 Codex 当前任务状态）；手动重命名后固定显示，可在终端右键菜单中恢复自动标题。
-- 终端名称由服务端统一保存；本机自动标题和手动重命名会实时同步到远程页，远程终端下拉框显示与本机工作台相同的名称。
+- 终端名称由服务端统一保存并通过版本化事件实时同步；本机自动标题、手动重命名、其他本机标签页和远程页最终显示同一个名称。
 - 右侧终端列表可拖动排序，顺序按项目保存；聚焦终端行后可用 Alt+↑/↓ 微调位置。
 - 右侧“终端列表”与“新建终端”区之间可拖动分隔条调整高度，双击恢复默认；列表超出可用高度时内部滚动。
 - 设置中可调整终端字体大小（12–28 px），终端正文和右侧终端名称会同步更新，设置保存在当前浏览器。
@@ -79,5 +82,16 @@ cargo run --release
 - 配对成功后，远程浏览器只在当前标签页的 `sessionStorage` 中保存随机会话令牌，不保存 PIN；本机工作台自动获取本机会话令牌。
 - 手机横屏与电脑远程页沿用顶部项目/终端栏；手机竖屏和平板使用左侧抽屉及独立移动布局。
 - 服务会校验 Host、同源 Origin 和会话令牌，不接受外部域名或跨源页面连接。
+
+## 验证
+
+```sh
+cargo test
+npm --prefix frontend test
+npm --prefix frontend run build
+MYSERVER_E2E_SKIP_BUILD=1 MYSERVER_E2E_OUTPUT=docs/evidence/session-lifecycle/e2e-result.json npm --prefix frontend run test:e2e
+```
+
+`test:e2e` 会启动隔离的 Rust 服务、两个本机 Chromium 标签页和一个 LAN `/remote` 页面，覆盖远程创建、本机重命名/结束、重复创建请求、事件 WebSocket 断开重连和跨标签页收敛。复现证据与候选原型数据见 `docs/evidence/session-lifecycle/`。
 
 进入 shell 后即可正常执行 `codex`、`git status`、`cd` 等命令。

@@ -88,6 +88,20 @@ import {
   writeSessionToken,
   type TerminalSize,
 } from './remoteTerminal'
+import {
+  applySessionRemoved,
+  applySessionSnapshot,
+  applySessionUpsert,
+  createSessionLifecycleState,
+  parseSessionLifecycleMessage,
+  sessionLifecycleRecords,
+  type SessionLifecycleState,
+} from './sessionLifecycle'
+import {
+  hasLocalSessionPlanChanges,
+  planLocalSessionSync,
+  type MergeableLocalTerm,
+} from './localSessionMerge'
 
 type SavedProject = { path: string; name: string; terms?: PersistedTermTitle[] }
 type Project = {
@@ -121,6 +135,7 @@ type Term = {
   path: string
   id?: number
   createRequestId?: string
+  serverRevision?: number
   terminal?: Terminal
   fit?: FitAddon
   socket?: WebSocket
@@ -313,6 +328,7 @@ const terms = ref<Record<string, Term[]>>(Object.fromEntries(savedProjects.map(p
       path: project.path,
       id: term.id,
       createRequestId: term.createRequestId ?? (term.id === undefined ? termKey() : undefined),
+      serverRevision: term.serverRevision,
       status: 'idle' as const,
     }
   }),
@@ -372,7 +388,24 @@ let requestCounter = 0
 let termDragScrollFrame: number | undefined
 let termDragPointerY = 0
 let projectSyncTimer: number | undefined
-const sessionNameSyncTimers = new Map<number, number>()
+type SessionNameSyncState = {
+  desired: string
+  lastSent: string
+  inFlight: boolean
+  retry: number
+  timer?: number
+}
+const SESSION_NAME_RETRY_DELAYS = [300, 1000, 3000]
+const sessionNameSyncStates = new Map<number, SessionNameSyncState>()
+let localSessionLifecycle: SessionLifecycleState = createSessionLifecycleState()
+let localSessionCollectionReady = false
+let localSessionEventsSocket: WebSocket | undefined
+let localSessionEventsReconnectTimer: number | undefined
+let localSessionEventsReconnectAttempt = 0
+let localSessionResyncTimer: number | undefined
+let localSessionResyncPending = false
+let localSessionResyncFallbackTimer: number | undefined
+let localSessionReacquiring = false
 let settingsPollTimer: number | undefined
 let remoteUrlCopiedTimer: number | undefined
 const gitRequests = new Map<string, RequestRecord>()
@@ -490,6 +523,8 @@ async function initializeSession() {
   }
 
   save()
+  openLocalSessionEventsSocket()
+  void refreshLocalSessionSnapshot()
   for (const list of Object.values(terms.value)) {
     for (const term of list) {
       if (term.id !== undefined) syncSessionName(term.id, term.label, 0)
@@ -519,6 +554,7 @@ function persist() {
       label: term.label,
       id: term.id,
       createRequestId: term.createRequestId,
+      serverRevision: term.serverRevision,
       fallbackLabel: term.fallbackLabel,
       autoLabel: term.autoLabel,
       pinned: term.pinned,
@@ -551,28 +587,329 @@ function scheduleProjectSync() {
   }, 180)
 }
 
-function syncSessionName(sessionId: number, label: string, delay = 180) {
-  const previousTimer = sessionNameSyncTimers.get(sessionId)
-  if (previousTimer !== undefined) window.clearTimeout(previousTimer)
-  const normalized = sanitizeTerminalTitle(label)
-  if (!sessionId || !normalized) {
-    sessionNameSyncTimers.delete(sessionId)
+function cancelSessionNameSync(sessionId: number) {
+  const state = sessionNameSyncStates.get(sessionId)
+  if (!state) return
+  if (state.timer !== undefined) window.clearTimeout(state.timer)
+  sessionNameSyncStates.delete(sessionId)
+}
+
+function scheduleSessionNameSync(sessionId: number, state: SessionNameSyncState, delay: number) {
+  if (state.timer !== undefined) window.clearTimeout(state.timer)
+  state.timer = window.setTimeout(() => {
+    state.timer = undefined
+    void flushSessionNameSync(sessionId)
+  }, delay)
+}
+
+async function flushSessionNameSync(sessionId: number) {
+  const state = sessionNameSyncStates.get(sessionId)
+  if (!state || state.inFlight || state.lastSent === state.desired) return
+  if (!sessionReady.value || !authToken.value) {
+    scheduleSessionNameSync(sessionId, state, SESSION_NAME_RETRY_DELAYS[0]!)
     return
   }
-  const timer = window.setTimeout(() => {
-    sessionNameSyncTimers.delete(sessionId)
-    if (!sessionReady.value || !authToken.value) return
-    void fetch('/api/local/sessions/name', {
+  const label = state.desired
+  state.inFlight = true
+  try {
+    const response = await fetch('/api/local/sessions/name', {
       method: 'POST',
       headers: authHeaders(authToken.value, true),
-      body: JSON.stringify({ sessionId, label: normalized }),
-    }).then(response => {
-      if (!response.ok) return
-    }).catch(() => {
-      // 名称同步失败不阻断终端；下次连接或重命名仍会重新尝试。
+      body: JSON.stringify({ sessionId, label }),
     })
+    if (response.status === 404) {
+      cancelSessionNameSync(sessionId)
+      return
+    }
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    state.lastSent = label
+    state.retry = 0
+  } catch {
+    if (sessionNameSyncStates.get(sessionId) !== state) return
+    const retryIndex = Math.min(state.retry, SESSION_NAME_RETRY_DELAYS.length - 1)
+    state.retry += 1
+    scheduleSessionNameSync(sessionId, state, SESSION_NAME_RETRY_DELAYS[retryIndex]!)
+  } finally {
+    state.inFlight = false
+    if (sessionNameSyncStates.get(sessionId) === state
+      && state.lastSent !== state.desired
+      && state.timer === undefined) {
+      scheduleSessionNameSync(sessionId, state, 0)
+    }
+  }
+}
+
+function syncSessionName(sessionId: number, label: string, delay = 180) {
+  const normalized = sanitizeTerminalTitle(label)
+  if (!sessionId || !normalized) {
+    cancelSessionNameSync(sessionId)
+    return
+  }
+  let state = sessionNameSyncStates.get(sessionId)
+  if (!state) {
+    state = { desired: normalized, lastSent: '', inFlight: false, retry: 0 }
+    sessionNameSyncStates.set(sessionId, state)
+  }
+  state.desired = normalized
+  if (state.inFlight || state.lastSent === normalized) return
+  scheduleSessionNameSync(sessionId, state, delay)
+}
+
+function reconcileLocalSessionTerms() {
+  if (!localSessionCollectionReady) return
+  const mergeableTerms: Record<string, MergeableLocalTerm[]> = Object.fromEntries(
+    Object.entries(terms.value).map(([path, list]) => [
+      path,
+      list.map(term => ({
+        key: term.key,
+        path: term.path,
+        label: term.label,
+        ...(term.id !== undefined ? { id: term.id } : {}),
+        ...(term.createRequestId ? { createRequestId: term.createRequestId } : {}),
+        ...(term.serverRevision !== undefined ? { serverRevision: term.serverRevision } : {}),
+      })),
+    ]),
+  )
+  const plan = planLocalSessionSync(
+    mergeableTerms,
+    projects.value.map(project => project.path),
+    sessionLifecycleRecords(localSessionLifecycle),
+    localSessionCollectionReady,
+    localSessionLifecycle.revision,
+  )
+  if (!hasLocalSessionPlanChanges(plan)) return
+
+  let changed = false
+  for (const removal of plan.removals) {
+    const term = (terms.value[removal.path] ?? []).find(item => item.key === removal.key)
+    if (!term) continue
+    removeTerm(term, false)
+    changed = true
+  }
+  for (const bind of plan.binds) {
+    const term = (terms.value[bind.path] ?? []).find(item => item.key === bind.key)
+    if (!term || term.id === bind.sessionId) continue
+    term.id = bind.sessionId
+    if (bind.createRequestId) term.createRequestId = bind.createRequestId
+    if (bind.revision !== undefined) term.serverRevision = bind.revision
+    changed = true
+  }
+  for (const update of plan.updates) {
+    const term = (terms.value[update.path] ?? []).find(item => item.key === update.key)
+    if (!term || term.label === update.label) continue
+    term.label = update.label
+    if (update.revision !== undefined) term.serverRevision = update.revision
+    // 另一标签页或服务端确认的新名字优先，避免本机迟到的 shell 标题事件把它覆盖。
+    term.pinned = true
+    changed = true
+  }
+  for (const addition of plan.additions) {
+    const list = terms.value[addition.path] ??= []
+    const session = addition.session
+    list.push({
+      key: addition.key,
+      label: session.label,
+      fallbackLabel: session.label,
+      autoLabel: '',
+      pinned: false,
+      path: addition.path,
+      id: session.id,
+      createRequestId: session.createRequestId,
+      serverRevision: session.revision,
+      status: 'idle',
+    })
+    changed = true
+  }
+  if (changed) saveSoon()
+}
+
+function clearLocalSessionResyncFallback() {
+  if (localSessionResyncFallbackTimer !== undefined) {
+    window.clearTimeout(localSessionResyncFallbackTimer)
+    localSessionResyncFallbackTimer = undefined
+  }
+}
+
+function requestLocalSessionResync() {
+  if (!sessionReady.value || !authToken.value || localSessionResyncPending) return
+  localSessionResyncPending = true
+  if (localSessionEventsSocket?.readyState === WebSocket.OPEN) {
+    localSessionEventsSocket.send(JSON.stringify({ type: 'resync' }))
+  } else {
+    void refreshLocalSessionSnapshot()
+  }
+  clearLocalSessionResyncFallback()
+  localSessionResyncFallbackTimer = window.setTimeout(() => {
+    localSessionResyncFallbackTimer = undefined
+    if (!localSessionResyncPending) return
+    localSessionResyncPending = false
+    void refreshLocalSessionSnapshot()
+  }, 1500)
+}
+
+function applyLocalSessionLifecycleMessage(message: ReturnType<typeof parseSessionLifecycleMessage>) {
+  if (!message) return
+  let result
+  if (message.type === 'session_snapshot') {
+    result = applySessionSnapshot(localSessionLifecycle, message)
+    localSessionCollectionReady = true
+    localSessionResyncPending = false
+    clearLocalSessionResyncFallback()
+  } else if (message.type === 'session_upsert') {
+    result = applySessionUpsert(localSessionLifecycle, message)
+  } else {
+    result = applySessionRemoved(localSessionLifecycle, message)
+  }
+  localSessionLifecycle = result.state
+  reconcileLocalSessionTerms()
+  if (result.needsResync) requestLocalSessionResync()
+}
+
+async function refreshLocalSessionSnapshot() {
+  if (!sessionReady.value || !authToken.value) return false
+  try {
+    const response = await fetch('/api/remote/sessions', {
+      headers: authHeaders(authToken.value),
+      cache: 'no-store',
+    })
+    if (response.status === 401) {
+      if (!localSessionReacquiring) {
+        localSessionReacquiring = true
+        closeLocalSessionEventsSocket()
+        sessionReady.value = false
+        authToken.value = ''
+        clearSessionToken(sessionStorage)
+        try { await initializeSession() } finally { localSessionReacquiring = false }
+      }
+      return false
+    }
+    if (!response.ok) return false
+    const body = await response.json() as {
+      epoch?: unknown
+      revision?: unknown
+      sessions?: unknown
+    }
+    const message = parseSessionLifecycleMessage({
+      type: 'session_snapshot',
+      epoch: body.epoch,
+      revision: body.revision,
+      sessions: Array.isArray(body.sessions) ? body.sessions : [],
+    })
+    if (!message || message.type !== 'session_snapshot') return false
+    localSessionCollectionReady = true
+    localSessionResyncPending = false
+    clearLocalSessionResyncFallback()
+    localSessionLifecycle = applySessionSnapshot(localSessionLifecycle, message).state
+    reconcileLocalSessionTerms()
+    return true
+  } catch {
+    localSessionResyncPending = false
+    return false
+  }
+}
+
+function closeLocalSessionEventsSocket() {
+  if (localSessionEventsReconnectTimer !== undefined) {
+    window.clearTimeout(localSessionEventsReconnectTimer)
+    localSessionEventsReconnectTimer = undefined
+  }
+  const previous = localSessionEventsSocket
+  localSessionEventsSocket = undefined
+  if (previous && previous.readyState < WebSocket.CLOSING) previous.close()
+}
+
+function scheduleLocalSessionEventsReconnect() {
+  if (localSessionEventsReconnectTimer !== undefined
+    || !sessionReady.value
+    || !authToken.value) return
+  const delay = Math.min(5000, 250 * (2 ** Math.min(localSessionEventsReconnectAttempt, 4)))
+  localSessionEventsReconnectAttempt += 1
+  localSessionEventsReconnectTimer = window.setTimeout(() => {
+    localSessionEventsReconnectTimer = undefined
+    openLocalSessionEventsSocket()
   }, delay)
-  sessionNameSyncTimers.set(sessionId, timer)
+}
+
+async function reacquireLocalSessionAccess() {
+  if (localSessionReacquiring) return
+  localSessionReacquiring = true
+  closeLocalSessionEventsSocket()
+  sessionReady.value = false
+  authToken.value = ''
+  clearSessionToken(sessionStorage)
+  try {
+    await initializeSession()
+  } finally {
+    localSessionReacquiring = false
+  }
+}
+
+function openLocalSessionEventsSocket() {
+  if (!sessionReady.value || !authToken.value) return
+  if (localSessionEventsSocket
+    && (localSessionEventsSocket.readyState === WebSocket.CONNECTING
+      || localSessionEventsSocket.readyState === WebSocket.OPEN)) return
+
+  const activeSocket = new WebSocket(
+    `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/events`,
+  )
+  localSessionEventsSocket = activeSocket
+  activeSocket.onopen = () => {
+    if (localSessionEventsSocket !== activeSocket) return
+    activeSocket.send(JSON.stringify({
+      type: 'auth',
+      token: authToken.value,
+      deviceKind: clientDeviceKind,
+    }))
+  }
+  activeSocket.onmessage = event => {
+    if (localSessionEventsSocket !== activeSocket || typeof event.data !== 'string') return
+    let incoming: unknown
+    try {
+      incoming = JSON.parse(event.data)
+    } catch {
+      return
+    }
+    if (!incoming || typeof incoming !== 'object') return
+    const record = incoming as Record<string, unknown>
+    if (record.type === 'ready') {
+      localSessionEventsReconnectAttempt = 0
+      return
+    }
+    if (record.type === 'heartbeat') return
+    if (record.type === 'auth_failed') {
+      void reacquireLocalSessionAccess()
+      return
+    }
+    if (record.type === 'session_sync_required') {
+      requestLocalSessionResync()
+      return
+    }
+    const message = parseSessionLifecycleMessage(incoming)
+    if (message) applyLocalSessionLifecycleMessage(message)
+  }
+  activeSocket.onerror = () => {
+    if (localSessionEventsSocket === activeSocket) activeSocket.close()
+  }
+  activeSocket.onclose = () => {
+    if (localSessionEventsSocket !== activeSocket) return
+    localSessionEventsSocket = undefined
+    scheduleLocalSessionEventsReconnect()
+  }
+}
+
+function resumeLocalSessionSync() {
+  if (!sessionReady.value || !authToken.value || document.hidden) return
+  if (localSessionEventsSocket?.readyState === WebSocket.OPEN) {
+    requestLocalSessionResync()
+    return
+  }
+  if (localSessionEventsReconnectTimer !== undefined) {
+    window.clearTimeout(localSessionEventsReconnectTimer)
+    localSessionEventsReconnectTimer = undefined
+  }
+  localSessionEventsReconnectAttempt = 0
+  openLocalSessionEventsSocket()
 }
 
 function save() {
@@ -1400,7 +1737,10 @@ function applyTerminalTheme() {
 }
 
 function terminalStatusText(status: Term['status']) {
-  return status === 'connected' ? '运行中' : status === 'connecting' ? '正在连接' : '已结束'
+  if (status === 'connected') return '运行中'
+  if (status === 'connecting') return '正在连接'
+  if (status === 'idle') return '等待连接'
+  return '已结束'
 }
 
 function termKey() {
@@ -1685,7 +2025,19 @@ function connect(term: Term) {
     if (typeof event.data === 'string') {
       const message = JSON.parse(event.data)
       if (message.type === 'ready') {
+        if (message.session && typeof message.revision === 'number' && Number.isSafeInteger(message.revision)) {
+          const lifecycle = parseSessionLifecycleMessage({
+            type: 'session_upsert',
+            epoch: message.epoch,
+            revision: message.revision,
+            session: message.session,
+          })
+          if (lifecycle) applyLocalSessionLifecycleMessage(lifecycle)
+        }
         term.id = message.sessionId
+        if (typeof message.revision === 'number' && Number.isSafeInteger(message.revision)) {
+          term.serverRevision = Math.max(term.serverRevision ?? 0, message.revision)
+        }
         term.status = 'connected'
         const size = parseTerminalSize(message.size)
         if (size) term.sessionSize = size
@@ -1838,8 +2190,26 @@ function fitVisibleTerminals() {
   fitTerminal(selectedSplitTerm.value)
 }
 
+async function requestServerSessionEnd(sessionId: number) {
+  if (!sessionReady.value || !authToken.value) return false
+  try {
+    const response = await fetch('/api/local/sessions/end', {
+      method: 'POST',
+      headers: authHeaders(authToken.value, true),
+      body: JSON.stringify({ sessionId }),
+    })
+    return response.ok || response.status === 404
+  } catch {
+    return false
+  }
+}
+
 function dispose(term: Term, end: boolean) {
-  if (end) send(term, { type: 'end' })
+  if (end) {
+    if (term.id !== undefined) void requestServerSessionEnd(term.id)
+    else send(term, { type: 'end' })
+    if (term.id !== undefined) cancelSessionNameSync(term.id)
+  }
   term.observer?.disconnect()
   term.fitScheduler?.cancel()
   term.fitScheduler = undefined
@@ -1855,6 +2225,7 @@ function removeTerm(term: Term, end: boolean) {
   const path = term.path
   const list = terms.value[path] ?? []
   if (!list.some(item => item.key === term.key)) return
+  if (term.id !== undefined) cancelSessionNameSync(term.id)
   const splitKey = splitTermKeys.value[path]
   dispose(term, end)
   term.status = 'ended'
@@ -1872,8 +2243,17 @@ function removeTerm(term: Term, end: boolean) {
   save()
 }
 
-function endTerm(term: Term) {
-  removeTerm(term, true)
+async function endTerm(term: Term) {
+  if (term.id === undefined) {
+    removeTerm(term, false)
+    return
+  }
+  const ended = await requestServerSessionEnd(term.id)
+  if (ended) {
+    removeTerm(term, false)
+    return
+  }
+  alert('无法结束终端，请检查本机服务连接后重试。')
 }
 
 function openTermMenu(event: MouseEvent, term: Term) {
@@ -1911,7 +2291,7 @@ async function pasteMenuTerm() {
 function terminateMenuTerm() {
   const term = contextTerm.value
   closeTermMenu()
-  if (term) endTerm(term)
+  if (term) void endTerm(term)
 }
 
 async function splitMenuTerm() {
@@ -2136,7 +2516,12 @@ function refreshWhenVisible() {
     save()
     return
   }
+  resumeLocalSessionSync()
   refreshActive(false)
+}
+
+function handleBrowserOnline() {
+  resumeLocalSessionSync()
 }
 
 function saveBeforeLeave() {
@@ -2227,15 +2612,21 @@ function cleanup() {
   clearInterval(refreshTimer)
   clearInterval(headProbeTimer)
   clearInterval(heartbeatTimer)
+  clearInterval(localSessionResyncTimer)
+  clearLocalSessionResyncFallback()
   stopSettingsPolling()
+  closeLocalSessionEventsSocket()
   window.clearTimeout(remoteUrlCopiedTimer)
   window.clearTimeout(projectSyncTimer)
-  for (const timer of sessionNameSyncTimers.values()) window.clearTimeout(timer)
-  sessionNameSyncTimers.clear()
+  for (const state of sessionNameSyncStates.values()) {
+    if (state.timer !== undefined) window.clearTimeout(state.timer)
+  }
+  sessionNameSyncStates.clear()
   stopTermDragAutoScroll()
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('focus', refreshWhenVisible)
   window.removeEventListener('pagehide', saveBeforeLeave)
+  window.removeEventListener('online', handleBrowserOnline)
   document.removeEventListener('visibilitychange', refreshWhenVisible)
   for (const record of gitRequests.values()) record.controller.abort()
   for (const record of timelineRequests.values()) record.controller.abort()
@@ -2258,8 +2649,12 @@ onMounted(async () => {
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('focus', refreshWhenVisible)
   window.addEventListener('pagehide', saveBeforeLeave)
+  window.addEventListener('online', handleBrowserOnline)
   document.addEventListener('visibilitychange', refreshWhenVisible)
   headProbeTimer = window.setInterval(probeActiveHead, 2_000)
+  localSessionResyncTimer = window.setInterval(() => {
+    if (sessionReady.value && !document.hidden) requestLocalSessionResync()
+  }, 10_000)
   heartbeatTimer = window.setInterval(() => {
     for (const list of Object.values(terms.value)) {
       for (const term of list) {

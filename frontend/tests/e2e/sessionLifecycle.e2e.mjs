@@ -1,0 +1,656 @@
+import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import net from 'node:net'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const scriptDir = dirname(fileURLToPath(import.meta.url))
+const frontendDir = resolve(scriptDir, '../..')
+const workspace = resolve(frontendDir, '..')
+const outputPath = process.env.MYSERVER_E2E_OUTPUT
+  ? resolve(workspace, process.env.MYSERVER_E2E_OUTPUT)
+  : ''
+const skipBuild = ['1', 'true', 'yes'].includes((process.env.MYSERVER_E2E_SKIP_BUILD || '').toLowerCase())
+const sleep = ms => new Promise(resolvePromise => setTimeout(resolvePromise, ms))
+
+function freePort() {
+  return new Promise((resolvePort, reject) => {
+    const server = net.createServer()
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address()
+      const port = typeof address === 'object' && address ? address.port : 0
+      server.close(error => error ? reject(error) : resolvePort(port))
+    })
+  })
+}
+
+function commandPath() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    '/home/lihy/.local/bin/chromium',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome',
+  ].filter(Boolean)
+  for (const candidate of candidates) {
+    if (candidate.startsWith('/') && existsSync(candidate)) return candidate
+    const result = spawnSync('which', [candidate], { encoding: 'utf8' })
+    if (result.status === 0 && result.stdout.trim()) return result.stdout.trim()
+  }
+  throw new Error('未找到 Chromium；可通过 CHROME_PATH 指定浏览器路径。')
+}
+
+function run(command, args, options) {
+  const result = spawnSync(command, args, { stdio: 'inherit', ...options })
+  if (result.status !== 0) throw new Error(`${command} ${args.join(' ')} 失败`)
+}
+
+function waitForServer(proc) {
+  return new Promise((resolvePin, reject) => {
+    let buffer = ''
+    const timer = setTimeout(() => reject(new Error(`服务启动超时\n${buffer}`)), 15_000)
+    proc.stdout.setEncoding('utf8')
+    proc.stderr.setEncoding('utf8')
+    proc.stdout.on('data', chunk => {
+      buffer += chunk
+      const match = buffer.match(/配对 PIN：(\d{5})/)
+      if (match) {
+        clearTimeout(timer)
+        resolvePin(match[1])
+      }
+    })
+    proc.stderr.on('data', chunk => { buffer += chunk })
+    proc.once('exit', code => {
+      clearTimeout(timer)
+      reject(new Error(`服务提前退出（${code}）\n${buffer}`))
+    })
+  })
+}
+
+async function waitHttp(url, timeout = 15_000) {
+  const started = Date.now()
+  while (Date.now() - started < timeout) {
+    try {
+      const response = await fetch(url)
+      if (response.ok || response.status === 404) return
+    } catch {}
+    await sleep(100)
+  }
+  throw new Error(`等待 ${url} 超时`)
+}
+
+class CDP {
+  constructor(webSocketUrl) {
+    this.webSocketUrl = webSocketUrl
+    this.nextId = 0
+    this.pending = new Map()
+    this.events = []
+    this.socket = new WebSocket(webSocketUrl)
+  }
+
+  async connect() {
+    await new Promise((resolveOpen, reject) => {
+      this.socket.addEventListener('open', resolveOpen, { once: true })
+      this.socket.addEventListener('error', reject, { once: true })
+    })
+    this.socket.addEventListener('message', event => {
+      const message = JSON.parse(event.data)
+      if (message.id) {
+        const pending = this.pending.get(message.id)
+        if (!pending) return
+        this.pending.delete(message.id)
+        if (message.error) pending.reject(new Error(JSON.stringify(message.error)))
+        else pending.resolve(message.result)
+        return
+      }
+      message.receivedAt = Date.now()
+      this.events.push(message)
+    })
+  }
+
+  send(method, params = {}) {
+    const id = ++this.nextId
+    return new Promise((resolveSend, reject) => {
+      this.pending.set(id, { resolve: resolveSend, reject })
+      this.socket.send(JSON.stringify({ id, method, params }))
+    })
+  }
+
+  close() {
+    this.socket.close()
+  }
+}
+
+async function newPage(debugPort, url, options = {}) {
+  const response = await fetch(`http://127.0.0.1:${debugPort}/json/new`, { method: 'PUT' })
+  const target = await response.json()
+  const cdp = new CDP(target.webSocketDebuggerUrl)
+  await cdp.connect()
+  await Promise.all([
+    cdp.send('Page.enable'),
+    cdp.send('Runtime.enable'),
+    cdp.send('Network.enable'),
+  ])
+  if (options.userAgent) {
+    await cdp.send('Emulation.setUserAgentOverride', {
+      userAgent: options.userAgent,
+      acceptLanguage: 'zh-CN',
+      platform: 'Android',
+    })
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 900,
+      height: 600,
+      deviceScaleFactor: 1,
+      mobile: false,
+    })
+  }
+  for (const script of options.initScripts || []) {
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: script })
+  }
+  const page = { target, cdp }
+  await cdp.send('Page.navigate', { url })
+  await waitFor(page, `location.href === ${JSON.stringify(url)} && document.readyState === 'complete'`)
+  return page
+}
+
+async function evaluate(page, expression) {
+  const result = await page.cdp.send('Runtime.evaluate', {
+    expression,
+    awaitPromise: true,
+    returnByValue: true,
+    userGesture: true,
+  })
+  if (result.exceptionDetails) {
+    throw new Error(`${result.exceptionDetails.text}\n${JSON.stringify(result.exceptionDetails.exception)}`)
+  }
+  return result.result.value
+}
+
+async function waitFor(page, expression, timeout = 15_000) {
+  const started = Date.now()
+  while (Date.now() - started < timeout) {
+    const value = await evaluate(page, expression).catch(() => false)
+    if (value) return value
+    await sleep(20)
+  }
+  const diagnostic = await evaluate(page, `document.body?.innerText || ''`).catch(() => '')
+  throw new Error(`等待条件超时：${expression}\n页面文本：${diagnostic.slice(0, 1200)}`)
+}
+
+const trackWebSocketsScript = `(() => {
+  const NativeWebSocket = window.WebSocket
+  if (!NativeWebSocket || NativeWebSocket.__myserverTracked) return
+  const tracked = new Proxy(NativeWebSocket, {
+    construct(target, args) {
+      const socket = Reflect.construct(target, args, target)
+      ;(window.__trackedWebSockets ||= []).push(socket)
+      return socket
+    },
+  })
+  Object.defineProperty(tracked, '__myserverTracked', { value: true })
+  window.WebSocket = tracked
+})()`
+
+function readLocalTermsExpression() {
+  return `Array.from(document.querySelectorAll('.term-item')).map(item => ({
+    key: item.getAttribute('data-term-key'),
+    label: item.querySelector('.term-title')?.getAttribute('title') || item.textContent,
+    ariaLabel: item.getAttribute('aria-label'),
+  }))`
+}
+
+function readRemoteOptionsExpression() {
+  return `Array.from(document.querySelectorAll('#remote-session-select option')).map(option => ({
+    value: option.value,
+    label: option.textContent?.trim() || '',
+    disabled: option.disabled,
+  }))`
+}
+
+async function apiSnapshot(page) {
+  return evaluate(page, `fetch('/api/remote/sessions', {
+    headers: { Authorization: 'Bearer ' + sessionStorage.getItem('myserver.session-token') },
+    cache: 'no-store',
+  }).then(response => response.json())`)
+}
+
+function assertSnapshotShape(snapshot, label) {
+  assert.ok(typeof snapshot.epoch === 'string' && snapshot.epoch.length > 0, `${label}: 缺少 epoch`)
+  assert.ok(Number.isSafeInteger(snapshot.revision) && snapshot.revision >= 0, `${label}: 缺少 revision`)
+  assert.ok(Array.isArray(snapshot.sessions), `${label}: 缺少 sessions`)
+  const ids = snapshot.sessions.map(session => session.id)
+  assert.equal(new Set(ids).size, ids.length, `${label}: 同一服务端会话 ID 不能重复`)
+  for (const session of snapshot.sessions) {
+    assert.ok(Number.isSafeInteger(session.revision) && session.revision >= 1, `${label}: 会话缺少 revision`)
+  }
+}
+
+async function localRename(page, termKey, label) {
+  const startedAt = Date.now()
+  await evaluate(page, `(() => {
+    const item = document.querySelector(${JSON.stringify(`[data-term-key="${termKey}"]`)})
+    if (!item) throw new Error('未找到要重命名的终端')
+    const rect = item.getBoundingClientRect()
+    item.dispatchEvent(new MouseEvent('contextmenu', {
+      bubbles: true, cancelable: true, button: 2,
+      clientX: rect.left + 20, clientY: rect.top + 10,
+    }))
+    return true
+  })()`)
+  await waitFor(page, `!!document.querySelector('.terminal-context-menu')`)
+  await evaluate(page, `(() => {
+    const button = Array.from(document.querySelectorAll('.terminal-context-menu button'))
+      .find(item => item.textContent?.includes('重命名'))
+    if (!button) throw new Error('未找到重命名菜单项')
+    button.click()
+    return true
+  })()`)
+  await waitFor(page, `!!document.querySelector('.term-rename-input')`)
+  await evaluate(page, `(() => {
+    const input = document.querySelector('.term-rename-input')
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+    setter.call(input, ${JSON.stringify(label)})
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    input.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Enter', code: 'Enter', bubbles: true, cancelable: true,
+    }))
+    return true
+  })()`)
+  return startedAt
+}
+
+async function localSelectAndEnd(page, termKey) {
+  const startedAt = Date.now()
+  await evaluate(page, `(() => {
+    const item = document.querySelector(${JSON.stringify(`[data-term-key="${termKey}"]`)})
+    if (!item) throw new Error('未找到要结束的终端')
+    item.click()
+    return true
+  })()`)
+  await waitFor(page, `!!document.querySelector('.end-action')`)
+  await evaluate(page, `document.querySelector('.end-action').click()`)
+  return startedAt
+}
+
+async function remoteCreate(page) {
+  const startedAt = await evaluate(page, `(() => {
+    const select = document.querySelector('#remote-session-select')
+    if (!select) throw new Error('远程终端选择器不存在')
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set
+    setter.call(select, '__new')
+    const at = Date.now()
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+    return at
+  })()`)
+  return startedAt
+}
+
+function parseLifecycleFrames(page) {
+  return page.cdp.events
+    .filter(event => event.method === 'Network.webSocketFrameReceived')
+    .map(event => {
+      const payload = event.params?.response?.payloadData || ''
+      let message
+      try { message = JSON.parse(payload) } catch { return null }
+      if (!message?.type?.startsWith('session_') && message?.type !== 'ready') return null
+      return {
+        at: new Date(event.receivedAt ?? Date.now()).toISOString(),
+        requestId: event.params.requestId,
+        message,
+      }
+    })
+    .filter(Boolean)
+}
+
+function parseSentCreateRequest(page) {
+  for (const event of [...page.cdp.events].reverse()) {
+    if (event.method !== 'Network.webSocketFrameSent') continue
+    const payload = event.params?.response?.payloadData || ''
+    try {
+      const message = JSON.parse(payload)
+      if (message.type === 'auth' && typeof message.createRequestId === 'string') return message
+    } catch {}
+  }
+  return null
+}
+
+const browserPath = commandPath()
+if (!skipBuild) {
+  run('cargo', ['build'], { cwd: workspace })
+  run('npm', ['run', 'build'], { cwd: frontendDir })
+}
+assert.ok(existsSync(join(workspace, 'target/debug/myserver')), '请先构建 Rust 服务')
+assert.ok(existsSync(join(frontendDir, 'dist/index.html')), '请先构建前端')
+
+const localPort = await freePort()
+const lanPort = await freePort()
+const debugPort = await freePort()
+const configDir = await mkdtemp(join(tmpdir(), 'myserver-e2e-config-'))
+const profileDir = await mkdtemp(join(tmpdir(), 'myserver-e2e-chrome-'))
+const result = {
+  startedAt: new Date().toISOString(),
+  environment: { workspace, localPort, lanPort, browserPath },
+  timings: {},
+  browserMessages: {},
+  snapshots: {},
+  checks: {},
+}
+
+let server
+let chrome
+try {
+  server = spawn(join(workspace, 'target/debug/myserver'), [
+    '--http',
+    '--listen', `127.0.0.1:${localPort}`,
+    '--web-root', join(frontendDir, 'dist'),
+  ], {
+    cwd: workspace,
+    env: {
+      ...process.env,
+      MYSERVER_CONFIG_DIR: configDir,
+      MYSERVER_LAN_PORT: String(lanPort),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const pin = await waitForServer(server)
+  await waitHttp(`http://127.0.0.1:${localPort}/`)
+
+  chrome = spawn(browserPath, [
+    '--headless=new',
+    '--no-sandbox',
+    '--disable-gpu',
+    '--disable-dev-shm-usage',
+    `--remote-debugging-port=${debugPort}`,
+    `--user-data-dir=${profileDir}`,
+    'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'pipe'] })
+  await waitHttp(`http://127.0.0.1:${debugPort}/json/version`)
+
+  const localSeed = `(() => {
+    if (location.origin !== ${JSON.stringify(`http://127.0.0.1:${localPort}`)} || location.pathname !== '/') return
+    if (sessionStorage.getItem('__e2e_seeded')) return
+    sessionStorage.setItem('__e2e_seeded', '1')
+    localStorage.setItem('myserver.projects', JSON.stringify([{
+      path: ${JSON.stringify(workspace)},
+      name: 'myserver',
+      terms: [{
+        key: 'local-1',
+        label: '本机终端',
+        fallbackLabel: '终端 1',
+        autoLabel: '',
+        pinned: true,
+      }],
+    }]))
+    localStorage.setItem('myserver.active-path', ${JSON.stringify(workspace)})
+  })()`
+
+  const localTab1 = await newPage(
+    debugPort,
+    `http://127.0.0.1:${localPort}/`,
+    { initScripts: [trackWebSocketsScript, localSeed] },
+  )
+  await waitFor(localTab1, `document.querySelectorAll('.term-item').length === 1`)
+  await waitFor(localTab1, `!!sessionStorage.getItem('myserver.session-token')`)
+  await waitFor(localTab1, `document.querySelector('.local-state')?.textContent?.includes('PIN')`)
+  await waitFor(localTab1, `document.querySelector('.terminal-status')?.textContent?.includes('PTY 已就绪')`)
+  await sleep(250)
+
+  const localToken = await evaluate(localTab1, `sessionStorage.getItem('myserver.session-token')`)
+  await evaluate(localTab1, `(async () => {
+    await fetch('/api/local/projects', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + sessionStorage.getItem('myserver.session-token'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projects: [{ path: ${JSON.stringify(workspace)} }], activePath: ${JSON.stringify(workspace)} }),
+    })
+    const response = await fetch('/api/remote/settings', {
+      method: 'PUT',
+      headers: { Authorization: 'Bearer ' + sessionStorage.getItem('myserver.session-token'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true }),
+    })
+    if (!response.ok) throw new Error('无法开启测试 LAN 服务')
+    return response.json()
+  })()`)
+  await waitHttp(`http://127.0.0.1:${lanPort}/remote`)
+  const initialSnapshot = await apiSnapshot(localTab1)
+  assertSnapshotShape(initialSnapshot, 'initial')
+  assert.equal(initialSnapshot.sessions.length, 1)
+  assert.ok(initialSnapshot.epoch)
+  assert.ok(initialSnapshot.revision >= 1)
+  result.snapshots.initial = initialSnapshot
+
+  const localTab2 = await newPage(
+    debugPort,
+    `http://127.0.0.1:${localPort}/`,
+    { initScripts: [trackWebSocketsScript] },
+  )
+  await waitFor(localTab2, `document.querySelectorAll('.term-item').length === 1`)
+  await waitFor(localTab2, `!!sessionStorage.getItem('myserver.session-token')`)
+  await sleep(250)
+  const afterSecondTab = await apiSnapshot(localTab1)
+  assertSnapshotShape(afterSecondTab, 'afterSecondTab')
+  assert.equal(afterSecondTab.sessions.length, 1, '第二个本机标签页不能创建重复会话')
+  result.checks.secondLocalTabReusesServerSession = true
+
+  const phoneUserAgent = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0 Mobile Safari/537.36'
+  const remote = await newPage(
+    debugPort,
+    `http://127.0.0.1:${lanPort}/remote`,
+    { userAgent: phoneUserAgent, initScripts: [trackWebSocketsScript] },
+  )
+  await waitFor(remote, `!!document.querySelector('#remote-pin-input')`)
+  await evaluate(remote, `(() => {
+    const input = document.querySelector('#remote-pin-input')
+    input.value = ${JSON.stringify(pin)}
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    document.querySelector('.remote-pair-form').requestSubmit()
+    return true
+  })()`)
+  await waitFor(remote, `document.querySelector('.remote-pair-state')?.textContent?.includes('已配对')`)
+  await waitFor(remote, `!!document.querySelector('#remote-session-select')`)
+  await waitFor(remote, `${readRemoteOptionsExpression()}.some(option => option.value === '1')`)
+
+  const createStartedAt = await remoteCreate(remote)
+  await waitFor(localTab1, `document.querySelectorAll('.term-item').length === 2`)
+  await waitFor(localTab2, `document.querySelectorAll('.term-item').length === 2`)
+  const createVisibleAt = Date.now()
+  const afterRemoteCreate = await apiSnapshot(localTab1)
+  assertSnapshotShape(afterRemoteCreate, 'afterRemoteCreate')
+  const remoteCreated = afterRemoteCreate.sessions.find(session => session.id !== 1)
+  assert.ok(remoteCreated, '远程创建后服务端应出现第二个会话')
+  result.timings.remoteCreateToLocalVisibleMs = createVisibleAt - createStartedAt
+  result.snapshots.afterRemoteCreate = afterRemoteCreate
+  const selectedAfterRemoteCreate = await evaluate(localTab1, `document.querySelector('.term-item.selected')?.getAttribute('data-term-key') || ''`)
+  assert.equal(selectedAfterRemoteCreate, 'local-1', '远程创建不应擅自切换本机选中终端')
+  result.checks.phoneCreateVisibleWithoutRefresh = {
+    selectedTermKey: selectedAfterRemoteCreate,
+    localTab1Terms: await evaluate(localTab1, readLocalTermsExpression()),
+    localTab2Terms: await evaluate(localTab2, readLocalTermsExpression()),
+    remoteOptions: await evaluate(remote, readRemoteOptionsExpression()),
+    sessionId: remoteCreated.id,
+  }
+
+  const sentCreate = parseSentCreateRequest(remote)
+  assert.ok(sentCreate?.createRequestId, '远程 UI 创建必须发送 createRequestId')
+  assert.equal(sentCreate.deviceKind, 'phone')
+  const duplicateReady = await evaluate(remote, `new Promise((resolveReady, rejectReady) => {
+    const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws')
+    ws.onopen = () => ws.send(JSON.stringify({
+      type: 'auth',
+      token: sessionStorage.getItem('myserver.session-token'),
+      cwd: ${JSON.stringify(workspace)},
+      createRequestId: ${JSON.stringify(sentCreate.createRequestId)},
+      deviceKind: 'phone',
+    }))
+    ws.onmessage = event => {
+      if (typeof event.data !== 'string') return
+      const message = JSON.parse(event.data)
+      if (message.type === 'ready') {
+        ws.onmessage = null
+        setTimeout(() => ws.close(), 0)
+        resolveReady(message)
+      }
+    }
+    ws.onerror = () => rejectReady(new Error('duplicate create request ws failed'))
+  })`)
+  assert.equal(duplicateReady.sessionId, remoteCreated.id, '相同 createRequestId 必须复用同一个服务端会话')
+  await sleep(200)
+  assert.equal((await apiSnapshot(localTab1)).sessions.length, 2)
+  assert.equal(await evaluate(localTab1, `document.querySelectorAll('.term-item').length`), 2)
+  const optionsAfterDuplicate = await evaluate(remote, readRemoteOptionsExpression())
+  assert.equal(
+    optionsAfterDuplicate.filter(option => option.value === String(remoteCreated.id)).length,
+    1,
+    '重复 createRequestId 不能在选择框中产生重复会话',
+  )
+  result.checks.duplicateCreateRequestConvergesToSameServerId = {
+    requestId: sentCreate.createRequestId,
+    sessionId: duplicateReady.sessionId,
+  }
+
+  const remoteTermKey = `server-session-${remoteCreated.id}`
+  const renamedLabel = '手机终端'
+  await localTab1.cdp.send('Page.bringToFront')
+  const renameStartedAt = await localRename(localTab1, remoteTermKey, renamedLabel)
+  await waitFor(localTab1, `${readLocalTermsExpression()}.some(term => term.label === ${JSON.stringify(renamedLabel)})`)
+  await waitFor(localTab2, `${readLocalTermsExpression()}.some(term => term.label === ${JSON.stringify(renamedLabel)})`)
+  await waitFor(remote, `${readRemoteOptionsExpression()}.some(option => option.label === ${JSON.stringify(renamedLabel)})`)
+  const renameVisibleAt = Date.now()
+  const afterRename = await apiSnapshot(localTab1)
+  assertSnapshotShape(afterRename, 'afterRename')
+  assert.equal(afterRename.sessions.find(session => session.id === remoteCreated.id)?.label, renamedLabel)
+  result.timings.renameToRemoteVisibleMs = renameVisibleAt - renameStartedAt
+  result.snapshots.afterRename = afterRename
+  result.checks.renameVisibleAcrossTabsAndPhone = true
+
+  // 让本机标签页 2 的 /ws/events 真正断开；此时它保留旧集合。
+  await localTab2.cdp.send('Network.emulateNetworkConditions', {
+    offline: true,
+    latency: 0,
+    downloadThroughput: 0,
+    uploadThroughput: 0,
+    connectionType: 'none',
+  })
+  const closedTab2EventSockets = await evaluate(localTab2, `(() => {
+    const sockets = (window.__trackedWebSockets || []).filter(socket => socket.url.endsWith('/ws/events'))
+    for (const socket of sockets) socket.close()
+    return sockets.length
+  })()`)
+  assert.ok(closedTab2EventSockets >= 1, '标签页 2 应存在事件 WebSocket')
+  await sleep(500)
+
+  // 标签页 2 离线期间：远程创建并改名一个新会话，同时结束原远程会话。
+  const offlineCreateStartedAt = await remoteCreate(remote)
+  await waitFor(localTab1, `document.querySelectorAll('.term-item').length === 3`)
+  const afterOfflineCreate = await apiSnapshot(localTab1)
+  assertSnapshotShape(afterOfflineCreate, 'afterOfflineCreate')
+  const offlineCreated = afterOfflineCreate.sessions.find(session => session.id !== 1 && session.id !== remoteCreated.id)
+  assert.ok(offlineCreated, '离线期间创建的新会话应存在于服务端')
+  await waitFor(remote, `${readRemoteOptionsExpression()}.some(option => option.value === ${JSON.stringify(String(offlineCreated.id))})`)
+  const offlineTermKey = `server-session-${offlineCreated.id}`
+  await localRename(localTab1, offlineTermKey, '离线补齐')
+  await waitFor(localTab1, `${readLocalTermsExpression()}.some(term => term.label === '离线补齐')`)
+  await waitFor(remote, `${readRemoteOptionsExpression()}.some(option => option.label === '离线补齐')`)
+
+  const endOldStartedAt = await localSelectAndEnd(localTab1, remoteTermKey)
+  await waitFor(localTab1, `!document.querySelector(${JSON.stringify(`[data-term-key="${remoteTermKey}"]`)})`)
+  await waitFor(remote, `!${readRemoteOptionsExpression()}.some(option => option.value === ${JSON.stringify(String(remoteCreated.id))})`)
+  await sleep(100)
+  const staleTab2BeforeReconnect = await evaluate(localTab2, readLocalTermsExpression())
+  assert.equal(staleTab2BeforeReconnect.length, 2, '离线标签页在重连前应保留旧集合')
+  assert.ok(staleTab2BeforeReconnect.some(term => term.key === remoteTermKey), '离线标签页尚未收到结束事件')
+
+  await localTab2.cdp.send('Network.emulateNetworkConditions', {
+    offline: false,
+    latency: 0,
+    downloadThroughput: -1,
+    uploadThroughput: -1,
+    connectionType: 'wifi',
+  })
+  await localTab2.cdp.send('Page.bringToFront')
+  const reconnectStartedAt = await evaluate(localTab2, `(() => {
+    document.dispatchEvent(new Event('visibilitychange'))
+    window.dispatchEvent(new Event('online'))
+    return Date.now()
+  })()`)
+  await waitFor(
+    localTab2,
+    `document.querySelector(${JSON.stringify(`[data-term-key="${offlineTermKey}"]`)}) && !document.querySelector(${JSON.stringify(`[data-term-key="${remoteTermKey}"]`)}) && ${readLocalTermsExpression()}.some(term => term.label === '离线补齐')`,
+    15_000,
+  )
+  const reconnectConvergedAt = Date.now()
+  const afterReconnect = await apiSnapshot(localTab1)
+  assertSnapshotShape(afterReconnect, 'afterReconnect')
+  const tab1AfterReconnect = await evaluate(localTab1, readLocalTermsExpression())
+  const tab2AfterReconnect = await evaluate(localTab2, readLocalTermsExpression())
+  const identity = terms => terms.map(term => `${term.key}:${term.label}`).sort()
+  assert.deepEqual(identity(tab2AfterReconnect), identity(tab1AfterReconnect), '两个本机标签页最终应投影到同一会话集合')
+  result.timings.reconnectConvergenceMs = reconnectConvergedAt - reconnectStartedAt
+  result.timings.offlineCreateToLocal1VisibleMs = Date.now() - offlineCreateStartedAt
+  result.snapshots.afterReconnect = afterReconnect
+  result.checks.reconnectFillsAddsAndRemovals = {
+    tab2Before: staleTab2BeforeReconnect,
+    tab2After: tab2AfterReconnect,
+    tab1After: tab1AfterReconnect,
+    serverIds: afterReconnect.sessions.map(session => session.id),
+  }
+
+  // 最终结束新会话，验证结束操作同步到剩余本机标签页和手机。
+  const endOfflineCreatedAt = await localSelectAndEnd(localTab1, offlineTermKey)
+  await waitFor(localTab1, `document.querySelectorAll('.term-item').length === 1`)
+  await waitFor(localTab2, `document.querySelectorAll('.term-item').length === 1`)
+  await waitFor(remote, `!${readRemoteOptionsExpression()}.some(option => option.value === ${JSON.stringify(String(offlineCreated.id))})`)
+  const finalEndVisibleAt = Date.now()
+  const finalSnapshot = await apiSnapshot(localTab1)
+  assertSnapshotShape(finalSnapshot, 'final')
+  assert.deepEqual(finalSnapshot.sessions.map(session => session.id), [1])
+  assert.equal(await evaluate(localTab1, `document.querySelectorAll('.term-item').length`), 1)
+  assert.equal(await evaluate(localTab2, `document.querySelectorAll('.term-item').length`), 1)
+  result.timings.endToAllClientsMs = finalEndVisibleAt - endOfflineCreatedAt
+  result.snapshots.final = finalSnapshot
+  result.checks.endVisibleAcrossAllClients = true
+
+  result.browserMessages = {
+    localTab1: parseLifecycleFrames(localTab1),
+    localTab2: parseLifecycleFrames(localTab2),
+    remote: parseLifecycleFrames(remote),
+    tab2WebSocketLifecycle: localTab2.cdp.events
+      .filter(event => event.method?.startsWith('Network.webSocket'))
+      .map(event => ({
+        method: event.method,
+        at: new Date(event.receivedAt).toISOString(),
+        url: event.params?.url,
+        requestId: event.params?.requestId,
+      })),
+  }
+  for (const [name, frames] of Object.entries({
+    localTab1: result.browserMessages.localTab1,
+    localTab2: result.browserMessages.localTab2,
+    remote: result.browserMessages.remote,
+  })) {
+    const types = new Set(frames.map(frame => frame.message.type))
+    assert.ok(types.has('session_snapshot'), `${name} 未收到 session_snapshot`)
+    assert.ok(types.has('session_upsert'), `${name} 未收到 session_upsert`)
+    assert.ok(types.has('session_removed'), `${name} 未收到 session_removed`)
+    assert.ok(frames.some(frame => typeof frame.message.revision === 'number'), `${name} 事件缺少 revision`)
+  }
+  assert.ok(
+    result.browserMessages.localTab1.some(frame => frame.message.type === 'session_snapshot' && frame.message.epoch),
+    '快照缺少 epoch',
+  )
+  result.checks.lifecycleFramesObserved = true
+  result.finishedAt = new Date().toISOString()
+
+  const json = JSON.stringify(result, null, 2)
+  if (outputPath) await writeFile(outputPath, json + '\n', 'utf8')
+  console.log(json)
+} finally {
+  try { chrome?.kill('SIGTERM') } catch {}
+  try { server?.kill('SIGTERM') } catch {}
+  await sleep(250)
+  await rm(profileDir, { recursive: true, force: true }).catch(() => {})
+  await rm(configDir, { recursive: true, force: true }).catch(() => {})
+}

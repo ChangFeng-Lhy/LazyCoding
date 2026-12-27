@@ -8,6 +8,7 @@
     "build": "vue-tsc -b && vite build",
     "preview": "vite preview",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
+    "test:e2e": "node tests/e2e/sessionLifecycle.e2e.mjs",
     "test:graph": "node --experimental-strip-types --test tests/gitGraph.test.mjs"
   },
   "dependencies": {
