@@ -22,6 +22,9 @@ const MAX_SIDE_BYTES: u64 = 512 * 1024;
 const BINARY_PROBE_BYTES: usize = 8 * 1024;
 /// 后台 Git 查询的最长等待时间，避免网络盘或异常仓库永久占住请求。
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Git 允许使用 4 位以上的缩写哈希；SHA-256 仓库的完整哈希长度是 64 位。
+const MIN_COMMIT_HASH_LEN: usize = 4;
+const MAX_COMMIT_HASH_LEN: usize = 64;
 
 #[derive(serde::Deserialize)]
 pub struct RepoQuery {
@@ -105,19 +108,21 @@ fn git_program() -> std::ffi::OsString {
     #[cfg(windows)]
     {
         if let Some(path) = std::env::var_os("PATH") {
-            for entry in path.to_string_lossy().split(';') {
-                let entry = entry.trim().trim_matches('"');
-                if entry.is_empty() {
+            for entry in std::env::split_paths(&path) {
+                if entry.as_os_str().is_empty() {
                     continue;
                 }
-                let candidate = Path::new(entry).join("git.exe");
+                let candidate = entry.join("git.exe");
                 if candidate.is_file() {
                     return candidate.into_os_string();
                 }
             }
         }
         if let Some(program_files) = std::env::var_os("ProgramFiles") {
-            let candidate = PathBuf::from(program_files).join(r"Git\cmd\git.exe");
+            let candidate = PathBuf::from(program_files)
+                .join("Git")
+                .join("cmd")
+                .join("git.exe");
             if candidate.is_file() {
                 return candidate.into_os_string();
             }
@@ -125,7 +130,9 @@ fn git_program() -> std::ffi::OsString {
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
             let candidate = PathBuf::from(local_app_data)
                 .join("Programs")
-                .join(r"Git\cmd\git.exe");
+                .join("Git")
+                .join("cmd")
+                .join("git.exe");
             if candidate.is_file() {
                 return candidate.into_os_string();
             }
@@ -198,6 +205,11 @@ pub(crate) fn run_git(root: &Path, args: &[&str]) -> std::io::Result<Output> {
     })
 }
 
+pub(crate) fn is_valid_commit_hash(hash: &str) -> bool {
+    (MIN_COMMIT_HASH_LEN..=MAX_COMMIT_HASH_LEN).contains(&hash.len())
+        && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn allowed_path(state: &AppState, raw_path: Option<&str>) -> Result<PathBuf, OpenRepoError> {
     let requested = raw_path
         .filter(|value| !value.is_empty())
@@ -252,8 +264,11 @@ fn open_repo(state: &AppState, raw_path: Option<&str>) -> Result<Repo, OpenRepoE
     })
 }
 
-/// 将客户端给出的仓库相对路径规范化为绝对路径，并拒绝绝对路径、`..` 和符号链接逃逸。
-fn resolve_file(repo: &Repo, raw: &str) -> Result<(String, PathBuf), Response> {
+/// 将客户端给出的仓库相对路径转换为 Git 使用的 `/` 分隔路径及本机文件系统路径。
+///
+/// Git 的 revision 语法（例如 `HEAD:src/main.rs`）始终使用 `/`；Windows 的原生路径解析
+/// 会把 `/` 和 `\` 都识别为分隔符，但序列化回字符串时却变成 `\`，不能直接传给 Git 或前端。
+fn normalize_repo_path(raw: &str) -> Result<(String, PathBuf), Response> {
     if raw.is_empty() || raw.len() > 4096 || raw.contains('\0') {
         return Err(api_error(StatusCode::BAD_REQUEST, "文件路径无效"));
     }
@@ -265,25 +280,48 @@ fn resolve_file(repo: &Repo, raw: &str) -> Result<(String, PathBuf), Response> {
         ));
     }
     let mut normalized = PathBuf::new();
+    let mut git_parts = Vec::new();
     for component in path.components() {
         match component {
-            Component::Normal(part) => normalized.push(part),
+            Component::Normal(part) => {
+                let text = part
+                    .to_str()
+                    .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "文件路径必须是 UTF-8"))?;
+                normalized.push(part);
+                git_parts.push(text.to_string());
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(api_error(StatusCode::BAD_REQUEST, "文件路径越界"));
             }
         }
     }
-    if normalized.as_os_str().is_empty() {
+    if git_parts.is_empty() {
         return Err(api_error(StatusCode::BAD_REQUEST, "文件路径无效"));
     }
-    let relative = normalized
-        .to_str()
-        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "文件路径必须是 UTF-8"))?
-        .to_string();
-    if relative.starts_with(".git/") || relative == ".git" {
+    if git_parts
+        .first()
+        .is_some_and(|part| is_git_metadata_component(part))
+    {
         return Err(api_error(StatusCode::FORBIDDEN, "不允许访问 .git 内部文件"));
     }
+    Ok((git_parts.join("/"), normalized))
+}
+
+fn is_git_metadata_component(component: &str) -> bool {
+    #[cfg(windows)]
+    {
+        component.eq_ignore_ascii_case(".git")
+    }
+    #[cfg(not(windows))]
+    {
+        component == ".git"
+    }
+}
+
+/// 将客户端给出的仓库相对路径规范化为绝对路径，并拒绝绝对路径、`..` 和符号链接逃逸。
+fn resolve_file(repo: &Repo, raw: &str) -> Result<(String, PathBuf), Response> {
+    let (relative, normalized) = normalize_repo_path(raw)?;
 
     let absolute = repo.root.join(&normalized);
     // 逐个检查已有路径段：工作区中指向仓库外的符号链接不能作为比较来源读取。
@@ -884,10 +922,7 @@ pub async fn git_commit_file(
         Some(value) => value,
         None => return api_error(StatusCode::BAD_REQUEST, "缺少提交哈希"),
     };
-    if hash.len() < 4
-        || hash.len() > 40
-        || !hash.chars().all(|character| character.is_ascii_hexdigit())
-    {
+    if !is_valid_commit_hash(hash) {
         return api_error(StatusCode::BAD_REQUEST, "提交哈希无效");
     }
     let meta = match run_git(&repo.root, &["show", "-s", "--format=%H%x1f%P", hash]) {
@@ -990,6 +1025,16 @@ mod tests {
     }
 
     #[test]
+    fn accepts_sha1_and_sha256_commit_hashes() {
+        assert!(is_valid_commit_hash("abcd"));
+        assert!(is_valid_commit_hash(&"a".repeat(40)));
+        assert!(is_valid_commit_hash(&"b".repeat(64)));
+        assert!(!is_valid_commit_hash("abc"));
+        assert!(!is_valid_commit_hash(&"a".repeat(65)));
+        assert!(!is_valid_commit_hash(&"g".repeat(40)));
+    }
+
+    #[test]
     fn resolves_only_paths_inside_repository() {
         let root = temp_repo();
         let repo = Repo {
@@ -1001,8 +1046,60 @@ mod tests {
         assert!(resolve_file(&repo, "/etc/passwd").is_err());
         assert!(resolve_file(&repo, "a/../../b").is_err());
         assert!(resolve_file(&repo, ".git/config").is_err());
-        assert!(resolve_file(&repo, "src/main.rs").is_ok());
+        let (relative, absolute) = resolve_file(&repo, "src/main.rs").unwrap();
+        assert_eq!(relative, "src/main.rs");
+        assert_eq!(absolute, root.join("src").join("main.rs"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn nested_paths_round_trip_through_git_revision_syntax() {
+        let root = temp_repo();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src").join("main.rs"), b"nested\n").unwrap();
+        assert!(
+            run_git(&root, &["add", "--", "src/main.rs"])
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            run_git(
+                &root,
+                &["-c", "commit.gpgsign=false", "commit", "-m", "nested file",]
+            )
+            .unwrap()
+            .status
+            .success()
+        );
+        let repo = Repo {
+            root: root.clone(),
+            has_head: true,
+            head_hash: None,
+        };
+        let raw = if cfg!(windows) {
+            r"src\main.rs"
+        } else {
+            "src/main.rs"
+        };
+        let (relative, absolute) = resolve_file(&repo, raw).unwrap();
+        assert_eq!(relative, "src/main.rs");
+        assert_eq!(absolute, root.join("src").join("main.rs"));
+        let object = read_git_object(&repo, &format!("HEAD:{relative}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(object, b"nested\n");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalizes_windows_separators_before_passing_paths_to_git() {
+        let (relative, normalized) = normalize_repo_path(r"src\main.rs").unwrap();
+        assert_eq!(relative, "src/main.rs");
+        assert_eq!(normalized, PathBuf::from("src").join("main.rs"));
+        assert!(normalize_repo_path(r".GIT\config").is_err());
+        assert!(normalize_repo_path(r"C:\repo\main.rs").is_err());
     }
 
     #[cfg(unix)]

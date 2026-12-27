@@ -67,6 +67,11 @@ import {
   parseHistoryFilters,
   pruneHistoryFilter,
 } from './historyFilter'
+import {
+  fallbackHomeLabel,
+  pickerStartPath,
+  sanitizeDefaultFolder,
+} from './folderPath'
 
 type SavedProject = { path: string; name: string; terms?: PersistedTermTitle[] }
 type Project = {
@@ -126,6 +131,8 @@ type RemoteServiceInfo = {
   port: number
   urls: Array<{ interface: string; url: string }>
   transport: string
+  homePath?: string
+  homeLabel?: string
 }
 type TermMenu = { x: number; y: number; path: string; key: string }
 type RenameTarget = { path: string; key: string }
@@ -200,6 +207,10 @@ function readSavedProjects(): SavedProject[] {
   }
 }
 
+function readDefaultFolder() {
+  return sanitizeDefaultFolder(localStorage.getItem(DEFAULT_PATH_KEY))
+}
+
 function readHistoryFilters(paths: string[]): Record<string, HistoryFilter> {
   const raw = localStorage.getItem(HISTORY_FILTER_KEY)
   const stored = parseHistoryFilters(raw)
@@ -248,7 +259,7 @@ const pairingReady = ref(false)
 const pairingBusy = ref(false)
 const pairingError = ref('')
 const remoteServiceInfo = ref<RemoteServiceInfo | null>(null)
-const defaultFolder = ref(localStorage.getItem(DEFAULT_PATH_KEY) ?? '')
+const defaultFolder = ref(readDefaultFolder())
 const projects = ref<Project[]>(savedProjects.map(project => createProject(project.path, project.name)))
 const historyFilters = ref<Record<string, HistoryFilter>>(readHistoryFilters(savedProjects.map(project => project.path)))
 const emptyRefs: GitRefs = { local: [], remote: [], tags: [] }
@@ -365,6 +376,12 @@ const historyError = computed(() => {
   if (project.gitError) return 'Git 仓库读取失败，暂时无法加载提交历史'
   return ''
 })
+const homeLabel = computed(() => (
+  remoteServiceInfo.value?.homeLabel || fallbackHomeLabel(navigator.userAgent)
+))
+const defaultFolderLabel = computed(() => (
+  defaultFolder.value || remoteServiceInfo.value?.homePath || homeLabel.value
+))
 const workspaceStyle = computed(() => ({
   '--git-pane-width': `${gitPaneWidth.value}px`,
   '--term-pane-width': `${termPaneWidth.value}px`,
@@ -412,6 +429,7 @@ async function completePairing() {
     code.value = submittedCode
     try { sessionStorage.setItem(TOKEN_KEY, submittedCode) } catch {}
     pairingReady.value = true
+    void loadRemoteServiceInfo()
     for (const project of projects.value) void refreshGit(project, false)
     if (selectedTerm.value) connect(selectedTerm.value)
   } finally {
@@ -941,7 +959,7 @@ async function chooseFolder(start: string) {
     const response = await fetch('/api/pick-folder', {
       method: 'POST',
       headers: { 'x-pairing-code': code.value, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: start || null }),
+      body: JSON.stringify({ path: pickerStartPath(start) }),
     })
     if (response.status === 204) return null
     if (!response.ok) throw new Error(await apiErrorText(response))
@@ -2006,6 +2024,7 @@ onMounted(async () => {
   }
   if (pairingReady.value) {
     save()
+    void loadRemoteServiceInfo()
     for (const project of projects.value) void refreshGit(project, false)
     if (selectedTerm.value) connect(selectedTerm.value)
   }
@@ -2160,8 +2179,8 @@ refreshTimer = window.setInterval(() => {
         <div class="term-resizer" :class="{ dragging: draggingResizer === 'term' }" title="拖动调整终端列表宽度" @pointerdown="startTermResize"></div>
       </aside>
     </section>
-    <section v-else class="no-project"><div class="welcome-mark">⌘</div><h1>先打开一个文件夹</h1><p>选择本机项目目录。终端将在该目录中启动，Git 变更也会显示在工作区。</p><button class="primary" :disabled="folderBusy" @click="openPicker">{{ folderBusy ? '正在等待系统选择…' : '打开文件夹' }}</button><div class="home-hint">仅限 <code>$HOME</code> 内的目录</div><template v-if="REQUIRE_PAIRING"><label class="home-code-label" for="home-code">服务配对码</label><input id="home-code" v-model="code" class="home-code" type="password" placeholder="粘贴服务启动时显示的配对码"></template></section>
-    <div v-if="settings" class="modal-backdrop" @click.self="settings=false"><section class="folder-modal settings-modal"><header><h2>设置</h2><button class="modal-close" @click="settings=false">×</button></header><section class="remote-service-setting" aria-label="局域网连接"><h3>局域网连接</h3><p v-if="remoteServiceInfo?.lanEnabled">监听地址 {{ remoteServiceInfo.listenAddress }} · 端口 {{ remoteServiceInfo.port }}</p><p v-else-if="remoteServiceInfo">当前仅监听本机。启动服务时使用 <code>--lan</code> 可显式开启局域网监听。</p><p v-else>正在读取服务监听状态…</p><div v-if="remoteServiceInfo?.lanEnabled && remoteServiceInfo.urls.length" class="remote-service-addresses"><a v-for="address in remoteServiceInfo.urls" :key="address.url" :href="address.url">{{ address.interface }} · {{ address.url }}</a></div><p v-if="remoteServiceInfo?.lanEnabled && !remoteServiceInfo.urls.length">服务未能枚举网络地址，请在电脑上确认局域网 IP 和端口。</p><p class="remote-service-transport">局域网连接使用明文 HTTP，仅在可信局域网内使用。</p></section><div class="setting-row"><div class="setting-copy"><span id="flat-changes-label" class="setting-label">平铺显示更改</span></div><button type="button" class="setting-switch" :class="{ on: flatChanges }" role="switch" :aria-checked="flatChanges" aria-labelledby="flat-changes-label" @click="toggleFlatChanges"><span aria-hidden="true"></span></button></div><div class="setting-row"><div class="setting-copy"><label for="terminal-font-size">终端字体大小</label></div><div class="setting-number"><input id="terminal-font-size" :value="terminalFontSizeDraft" type="number" :min="MIN_TERMINAL_FONT_SIZE" :max="MAX_TERMINAL_FONT_SIZE" step="1" inputmode="numeric" @input="onTerminalFontSizeInput" @blur="commitTerminalFontSize" @keydown.enter.stop.prevent="commitTerminalFontSize" /><span>px</span></div></div><div class="setting-row"><div class="setting-copy"><label for="terminal-title-display-length">终端标题最多显示</label></div><div class="setting-number"><input id="terminal-title-display-length" :value="termTitleDisplayLengthDraft" type="number" :min="MIN_TERMINAL_TITLE_DISPLAY_LENGTH" :max="MAX_TERMINAL_TITLE_DISPLAY_LENGTH" step="1" inputmode="numeric" @input="onTermTitleDisplayLengthInput" @blur="commitTermTitleDisplayLength" @keydown.enter.stop.prevent="commitTermTitleDisplayLength" /><span>个字符</span></div></div><div class="setting-row wallpaper-row"><div class="setting-copy"><span class="setting-label">终端壁纸</span><div class="wallpaper-actions"><button type="button" class="wallpaper-pick" :disabled="wallpaperBusy" @click="openWallpaperPicker">{{ wallpaperBusy ? '处理中…' : hasWallpaper ? '更换壁纸' : '选择壁纸' }}</button><button v-if="hasWallpaper" type="button" class="wallpaper-remove" :disabled="wallpaperBusy" @click="clearWallpaper">移除</button></div><p v-if="wallpaperError" class="wallpaper-error" role="alert">{{ wallpaperError }}</p></div><div class="wallpaper-preview" :class="{ 'has-image': hasWallpaper }" :title="wallpaperName || '未选择壁纸'"><img v-if="hasWallpaper" :src="wallpaperUrl" alt="当前壁纸预览" /><span v-else>未选择</span></div><input ref="wallpaperInput" type="file" :accept="WALLPAPER_ACCEPT" hidden @change="onWallpaperFileChange" /></div><div class="setting-row glass-row"><div class="setting-copy"><label for="wallpaper-transparency">遮罩透明度</label></div><div class="glass-slider"><input id="wallpaper-transparency" type="range" :min="MIN_GLASS_TRANSPARENCY" :max="MAX_GLASS_TRANSPARENCY" step="1" :value="wallpaperTransparency" @input="onGlassTransparencyInput" /><output for="wallpaper-transparency">{{ wallpaperTransparency }}%</output></div></div><div class="setting-row glass-row"><div class="setting-copy"><label for="wallpaper-blur">高斯模糊</label></div><div class="glass-slider"><input id="wallpaper-blur" type="range" :min="MIN_GLASS_BLUR" :max="MAX_GLASS_BLUR" step="1" :value="wallpaperBlur" @input="onGlassBlurInput" /><output for="wallpaper-blur">{{ wallpaperBlur }} px</output></div></div><div class="setting-row default-folder-row"><div class="default-folder-copy"><span class="setting-label">默认文件夹</span><code class="default-folder-path" :class="{ 'is-overflowing': (defaultFolder || '$HOME').length > 7 }" :title="defaultFolder || '$HOME'">{{ defaultFolder || '$HOME' }}</code></div><div class="default-folder-actions"><button type="button" class="default-folder-pick" :disabled="folderBusy" @click="pickDefaultFolder">{{ folderBusy ? '等待选择…' : '选择文件夹…' }}</button></div></div></section></div>
+    <section v-else class="no-project"><div class="welcome-mark">⌘</div><h1>先打开一个文件夹</h1><p>选择本机项目目录。终端将在该目录中启动，Git 变更也会显示在工作区。</p><button class="primary" :disabled="folderBusy" @click="openPicker">{{ folderBusy ? '正在等待系统选择…' : '打开文件夹' }}</button><div class="home-hint">仅限 <code>{{ homeLabel }}</code> 内的目录</div><template v-if="REQUIRE_PAIRING"><label class="home-code-label" for="home-code">服务配对码</label><input id="home-code" v-model="code" class="home-code" type="password" placeholder="粘贴服务启动时显示的配对码"></template></section>
+    <div v-if="settings" class="modal-backdrop" @click.self="settings=false"><section class="folder-modal settings-modal"><header><h2>设置</h2><button class="modal-close" @click="settings=false">×</button></header><section class="remote-service-setting" aria-label="局域网连接"><h3>局域网连接</h3><p v-if="remoteServiceInfo?.lanEnabled">监听地址 {{ remoteServiceInfo.listenAddress }} · 端口 {{ remoteServiceInfo.port }}</p><p v-else-if="remoteServiceInfo">当前仅监听本机。启动服务时使用 <code>--lan</code> 可显式开启局域网监听。</p><p v-else>正在读取服务监听状态…</p><div v-if="remoteServiceInfo?.lanEnabled && remoteServiceInfo.urls.length" class="remote-service-addresses"><a v-for="address in remoteServiceInfo.urls" :key="address.url" :href="address.url">{{ address.interface }} · {{ address.url }}</a></div><p v-if="remoteServiceInfo?.lanEnabled && !remoteServiceInfo.urls.length">服务未能枚举网络地址，请在电脑上确认局域网 IP 和端口。</p><p class="remote-service-transport">局域网连接使用明文 HTTP，仅在可信局域网内使用。</p></section><div class="setting-row"><div class="setting-copy"><span id="flat-changes-label" class="setting-label">平铺显示更改</span></div><button type="button" class="setting-switch" :class="{ on: flatChanges }" role="switch" :aria-checked="flatChanges" aria-labelledby="flat-changes-label" @click="toggleFlatChanges"><span aria-hidden="true"></span></button></div><div class="setting-row"><div class="setting-copy"><label for="terminal-font-size">终端字体大小</label></div><div class="setting-number"><input id="terminal-font-size" :value="terminalFontSizeDraft" type="number" :min="MIN_TERMINAL_FONT_SIZE" :max="MAX_TERMINAL_FONT_SIZE" step="1" inputmode="numeric" @input="onTerminalFontSizeInput" @blur="commitTerminalFontSize" @keydown.enter.stop.prevent="commitTerminalFontSize" /><span>px</span></div></div><div class="setting-row"><div class="setting-copy"><label for="terminal-title-display-length">终端标题最多显示</label></div><div class="setting-number"><input id="terminal-title-display-length" :value="termTitleDisplayLengthDraft" type="number" :min="MIN_TERMINAL_TITLE_DISPLAY_LENGTH" :max="MAX_TERMINAL_TITLE_DISPLAY_LENGTH" step="1" inputmode="numeric" @input="onTermTitleDisplayLengthInput" @blur="commitTermTitleDisplayLength" @keydown.enter.stop.prevent="commitTermTitleDisplayLength" /><span>个字符</span></div></div><div class="setting-row wallpaper-row"><div class="setting-copy"><span class="setting-label">终端壁纸</span><div class="wallpaper-actions"><button type="button" class="wallpaper-pick" :disabled="wallpaperBusy" @click="openWallpaperPicker">{{ wallpaperBusy ? '处理中…' : hasWallpaper ? '更换壁纸' : '选择壁纸' }}</button><button v-if="hasWallpaper" type="button" class="wallpaper-remove" :disabled="wallpaperBusy" @click="clearWallpaper">移除</button></div><p v-if="wallpaperError" class="wallpaper-error" role="alert">{{ wallpaperError }}</p></div><div class="wallpaper-preview" :class="{ 'has-image': hasWallpaper }" :title="wallpaperName || '未选择壁纸'"><img v-if="hasWallpaper" :src="wallpaperUrl" alt="当前壁纸预览" /><span v-else>未选择</span></div><input ref="wallpaperInput" type="file" :accept="WALLPAPER_ACCEPT" hidden @change="onWallpaperFileChange" /></div><div class="setting-row glass-row"><div class="setting-copy"><label for="wallpaper-transparency">遮罩透明度</label></div><div class="glass-slider"><input id="wallpaper-transparency" type="range" :min="MIN_GLASS_TRANSPARENCY" :max="MAX_GLASS_TRANSPARENCY" step="1" :value="wallpaperTransparency" @input="onGlassTransparencyInput" /><output for="wallpaper-transparency">{{ wallpaperTransparency }}%</output></div></div><div class="setting-row glass-row"><div class="setting-copy"><label for="wallpaper-blur">高斯模糊</label></div><div class="glass-slider"><input id="wallpaper-blur" type="range" :min="MIN_GLASS_BLUR" :max="MAX_GLASS_BLUR" step="1" :value="wallpaperBlur" @input="onGlassBlurInput" /><output for="wallpaper-blur">{{ wallpaperBlur }} px</output></div></div><div class="setting-row default-folder-row"><div class="default-folder-copy"><span class="setting-label">默认文件夹</span><code class="default-folder-path" :class="{ 'is-overflowing': defaultFolderLabel.length > 7 }" :title="defaultFolderLabel">{{ defaultFolderLabel }}</code></div><div class="default-folder-actions"><button type="button" class="default-folder-pick" :disabled="folderBusy" @click="pickDefaultFolder">{{ folderBusy ? '等待选择…' : '选择文件夹…' }}</button></div></div></section></div>
     <p v-if="folderError" class="folder-pick-error" role="alert">{{ folderError }}</p>
     <footer class="app-foot"><span><i></i>本地 PTY · WebSocket</span><span>命令在你的机器上运行</span></footer>
     <div v-if="!pairingReady" class="pairing-gate-backdrop">

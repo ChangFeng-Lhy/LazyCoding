@@ -166,7 +166,7 @@ async fn remote_sessions(
         .into_iter()
         .map(|session| {
             let directory = if session.cwd() == state.home {
-                "$HOME".to_string()
+                home_label().to_string()
             } else {
                 session
                     .cwd()
@@ -174,7 +174,7 @@ async fn remote_sessions(
                     .ok()
                     .and_then(Path::file_name)
                     .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "$HOME".to_string())
+                    .unwrap_or_else(|| home_label().to_string())
             };
             json!({
                 "id": session.id(),
@@ -214,6 +214,8 @@ async fn remote_info(
         "port": state.listen.port(),
         "urls": urls,
         "transport": "HTTP 明文",
+        "homePath": state.home.to_string_lossy(),
+        "homeLabel": home_label(),
     })))
 }
 
@@ -256,6 +258,14 @@ fn resolve_home() -> Result<PathBuf> {
     anyhow::bail!("无法解析用户主目录（HOME / USERPROFILE）")
 }
 
+fn home_label() -> &'static str {
+    if cfg!(windows) {
+        "%USERPROFILE%"
+    } else {
+        "$HOME"
+    }
+}
+
 fn default_shell() -> String {
     if cfg!(windows) {
         std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into())
@@ -296,11 +306,7 @@ async fn pick_folder(
         return Err(api_error(StatusCode::UNAUTHORIZED, "配对码无效"));
     }
 
-    let start = request
-        .path
-        .and_then(|path| dunce::canonicalize(path).ok())
-        .filter(|path| path.starts_with(&state.home) && path.is_dir())
-        .unwrap_or_else(|| state.home.clone());
+    let start = picker_start_path(&state, request.path);
 
     let outcome = open_platform_folder(&start)
         .await
@@ -323,6 +329,25 @@ async fn pick_folder(
     Ok(Json(json!({ "path": path })).into_response())
 }
 
+fn picker_start_path(state: &AppState, requested: Option<PathBuf>) -> PathBuf {
+    requested
+        .filter(|path| !is_home_placeholder(path))
+        .and_then(|path| dunce::canonicalize(path).ok())
+        .filter(|path| path.starts_with(&state.home) && path.is_dir())
+        .unwrap_or_else(|| state.home.clone())
+}
+
+fn is_home_placeholder(path: &Path) -> bool {
+    let Some(value) = path.to_str() else {
+        return false;
+    };
+    let value = value.trim_end_matches(['/', '\\']);
+    value == "~"
+        || value == "$HOME"
+        || value.eq_ignore_ascii_case("%USERPROFILE%")
+        || value.eq_ignore_ascii_case("%HOME%")
+}
+
 #[cfg(target_os = "linux")]
 async fn open_platform_folder(start: &Path) -> Result<PickOutcome, String> {
     match open_portal_folder(start).await {
@@ -336,9 +361,14 @@ async fn open_platform_folder(start: &Path) -> Result<PickOutcome, String> {
     }
 }
 
-#[cfg(all(not(target_os = "linux"), not(windows)))]
+#[cfg(all(not(target_os = "linux"), not(target_os = "macos"), not(windows)))]
 async fn open_platform_folder(start: &Path) -> Result<PickOutcome, String> {
     open_command_folder(start).await
+}
+
+#[cfg(target_os = "macos")]
+async fn open_platform_folder(start: &Path) -> Result<PickOutcome, String> {
+    open_macos_folder(start).await
 }
 
 #[cfg(windows)]
@@ -379,6 +409,50 @@ async fn open_platform_folder(start: &Path) -> Result<PickOutcome, String> {
     }
 }
 
+#[cfg(target_os = "macos")]
+async fn open_macos_folder(start: &Path) -> Result<PickOutcome, String> {
+    let Some(start) = start.to_str() else {
+        return Err("起始文件夹路径不是有效的 UTF-8".to_string());
+    };
+    // 起始路径通过 argv 传入，避免路径中的引号、反斜杠或换行破坏 AppleScript 源码。
+    let script = r#"
+on run argv
+  try
+    set startPath to item 1 of argv
+    set startFolder to POSIX file startPath as alias
+    set chosenFolder to choose folder with prompt "选择文件夹" default location startFolder
+    return POSIX path of chosenFolder
+  on error number -128
+    return ""
+  end try
+end run
+"#;
+    let output = Command::new("osascript")
+        .args(["-e", script, "--"])
+        .arg(start)
+        .output()
+        .await
+        .map_err(|error| format!("无法启动 macOS 文件夹选择器：{error}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if detail.is_empty() {
+            format!(
+                "macOS 文件夹选择器退出状态 {}",
+                output.status.code().unwrap_or(-1)
+            )
+        } else {
+            format!("macOS 文件夹选择器：{detail}")
+        });
+    }
+    let path = String::from_utf8_lossy(&output.stdout);
+    let path = path.trim_end_matches(['\r', '\n']);
+    if path.is_empty() {
+        Ok(PickOutcome::Cancelled)
+    } else {
+        Ok(PickOutcome::Selected(PathBuf::from(path)))
+    }
+}
+
 #[cfg(target_os = "linux")]
 async fn open_portal_folder(start: &Path) -> Result<PickOutcome, String> {
     let request = SelectedFiles::open_file()
@@ -411,7 +485,7 @@ async fn open_portal_folder(start: &Path) -> Result<PickOutcome, String> {
     Ok(PickOutcome::Selected(path))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 async fn open_command_folder(start: &Path) -> Result<PickOutcome, String> {
     let mut failures = Vec::new();
 
@@ -448,7 +522,7 @@ async fn open_command_folder(start: &Path) -> Result<PickOutcome, String> {
     Err(failures.join("；"))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn command_outcome(name: &str, output: std::process::Output) -> Result<PickOutcome, String> {
     if output.status.success() {
         let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -866,10 +940,7 @@ async fn git_commit(
         return Err(StatusCode::BAD_REQUEST);
     };
     let hash = query.hash.ok_or(StatusCode::BAD_REQUEST)?;
-    if hash.len() < 4
-        || hash.len() > 40
-        || !hash.chars().all(|character| character.is_ascii_hexdigit())
-    {
+    if !git::is_valid_commit_hash(&hash) {
         return Err(StatusCode::BAD_REQUEST);
     }
 
@@ -1118,6 +1189,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_info_reports_the_resolved_system_home() {
+        let state = test_state();
+        let home = state.home.to_string_lossy().into_owned();
+        let app = build_router(state, Path::new("frontend/dist"));
+        let response = app
+            .oneshot(api_request(
+                "/api/remote/info",
+                axum::http::Method::GET,
+                Some("test-pairing-code"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["homePath"], home);
+        assert_eq!(value["homeLabel"], home_label());
+    }
+
+    #[tokio::test]
     #[cfg(unix)]
     async fn paired_session_list_only_contains_live_sessions() {
         let state = test_state();
@@ -1140,9 +1233,33 @@ mod tests {
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["sessions"].as_array().unwrap().len(), 1);
         assert_eq!(value["sessions"][0]["id"], session_id);
-        assert_eq!(value["sessions"][0]["directory"], "$HOME");
+        assert_eq!(value["sessions"][0]["directory"], home_label());
         session.end();
         assert!(sessions.alive_sessions().is_empty());
+    }
+
+    #[test]
+    fn folder_picker_never_treats_home_placeholders_as_paths() {
+        let state = test_state();
+        for placeholder in ["$HOME", "$HOME/", "%USERPROFILE%", "%HOME%", "~"] {
+            assert_eq!(
+                picker_start_path(&state, Some(PathBuf::from(placeholder))),
+                state.home,
+                "{placeholder}"
+            );
+        }
+        assert_eq!(
+            picker_start_path(&state, Some(PathBuf::from("/path/that/does/not/exist"))),
+            state.home
+        );
+        assert_eq!(
+            home_label(),
+            if cfg!(windows) {
+                "%USERPROFILE%"
+            } else {
+                "$HOME"
+            }
+        );
     }
 
     #[test]

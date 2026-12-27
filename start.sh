@@ -33,6 +33,20 @@ cleanup() {
   exit "$status"
 }
 
+# macOS 自带的 Bash 3.2 不支持 `wait -n`；轮询后等待先退出的那个子进程，
+# 由 EXIT trap 负责停止另一个进程。
+wait_for_first_exit() {
+  while kill -0 "$BACKEND_PID" 2>/dev/null && kill -0 "$FRONTEND_PID" 2>/dev/null; do
+    sleep 0.1
+  done
+  if ! kill -0 "$BACKEND_PID" 2>/dev/null; then
+    wait "$BACKEND_PID"
+    return $?
+  fi
+  wait "$FRONTEND_PID"
+  return $?
+}
+
 trap cleanup EXIT INT TERM HUP
 
 require_command cargo
@@ -109,7 +123,7 @@ echo "按 Ctrl+C 同时停止前后端。"
 echo
 
 set +e
-wait -n "$BACKEND_PID" "$FRONTEND_PID"
+wait_for_first_exit
 status=$?
 set -e
 exit "$status"
