@@ -45,6 +45,10 @@ import {
 } from '../sessionLifecycle'
 import { BRAND_MARK, BRAND_MARK_COLORS, BRAND_MARK_VIEWBOX } from '../brandMark'
 import { ensureTerminalFontLoaded, TERMINAL_FONT_FAMILY } from '../terminalFont'
+import {
+  normalizePowerShellReadlineRedraw,
+  parseWindowsPtyInfo,
+} from '../terminalDataTransform'
 
 type PendingConnection =
   | { kind: 'attach'; sessionId: number }
@@ -130,6 +134,8 @@ let pendingConnection: PendingConnection | undefined
 let quickballDrag: { pointerId: number; startX: number; startY: number; moved: boolean } | undefined
 let suppressQuickballClick = false
 let terminalDisposed = false
+let windowsPty: ReturnType<typeof parseWindowsPtyInfo>
+let shellDialect = ''
 
 const selectedProject = computed(() => projects.value.find(project => project.path === selectedProjectPath.value))
 const projectSessions = computed(() => sessions.value.filter(session => remoteSessionProjectPath(session) === selectedProjectPath.value))
@@ -713,7 +719,7 @@ function openConnection(target: PendingConnection, authMessage: Record<string, u
   activeSocket.onmessage = event => {
     if (socket !== activeSocket) return
     if (typeof event.data !== 'string') {
-      terminal.write(new Uint8Array(event.data))
+      terminal.write(normalizePowerShellReadlineRedraw(new Uint8Array(event.data), shellDialect))
       return
     }
     let incoming: Record<string, unknown>
@@ -725,6 +731,10 @@ function openConnection(target: PendingConnection, authMessage: Record<string, u
     }
     const effect = remoteMessageEffect(incoming, target.kind === 'attach' ? target.sessionId : null)
     if (effect === 'ready') {
+      windowsPty = parseWindowsPtyInfo(incoming.pty)
+      const shell = incoming.shell as { dialect?: unknown } | undefined
+      shellDialect = typeof shell?.dialect === 'string' ? shell.dialect : ''
+      if (windowsPty) terminal.options.windowsPty = windowsPty
       const readyLifecycle = parseSessionLifecycleMessage({
         type: 'session_upsert',
         epoch: incoming.epoch,

@@ -4,7 +4,7 @@ Rust 在本机创建一个真实 PTY shell，Vue + TypeScript + Vite 提供浏�
 
 ## 一键启动
 
-需要 Rust、Node.js/npm 和本机可用的 shell（Unix 使用 `$SHELL`，Windows 使用 `%COMSPEC%`）。在仓库根目录执行：
+需要 Rust、Node.js/npm 和本机可用的 shell。Unix 默认使用 `$SHELL`，Windows 按 `pwsh.exe → powershell.exe → %COMSPEC% → cmd.exe` 探测。Windows 设置可在“默认终端 shell”中选择 CMD、Windows PowerShell、PowerShell 7 或完整安装的 Git Bash。
 
 ```sh
 ./start.sh
@@ -16,7 +16,7 @@ Windows 下双击 `start.bat`，或在 PowerShell 中执行：
 .\start.ps1
 ```
 
-脚本会编译并启动 Rust 服务，同时在固定端口 `8888` 启动 Vite 开发服务器。默认打开 `http://127.0.0.1:8888`。按 `Ctrl+C` 会同时停止前后端。
+脚本会编译并确认 `myserver.exe` 与 `myserver-pty-host.exe` 均已生成，再启动 Rust 服务和 Vite。默认打开 `http://127.0.0.1:8888`。关闭时先请求 Rust 收口终端 Job，再按进程树结束 Vite 和后端兜底进程。
 
 Rust 后端默认使用 `http://127.0.0.1:3000`；如果该端口已被占用，脚本会自动寻找 `3000-3099` 中的空闲端口，并同步给 Vite 代理。也可通过 `MYSERVER_BACKEND_PORT=端口 ./start.sh` 指定后端端口；PowerShell 下可执行 `$env:MYSERVER_BACKEND_PORT = '3001'; .\start.ps1`。需要本机 HTTPS 时执行 `MYSERVER_HTTPS=1 ./start.sh`（PowerShell 下先设置 `$env:MYSERVER_HTTPS = '1'`）。
 
@@ -51,22 +51,22 @@ cargo run --release
 ## 局域网远程终端
 
 - 服务启动时生成一个五位数字 PIN，同时显示在启动窗口和本机工作台顶部；本机工作台会自动建立本机会话，**不需要输入 PIN**。
-- 在本机工作台打开“设置”，开启“局域网访问”开关。服务会立即在 `0.0.0.0:3443` 启动独立的 HTTPS / WSS 监听，并列出可用的局域网地址。仅开发排障时可通过 `MYSERVER_HTTP=1` 或 `--http` 强制局域网退回 HTTP。
+- 在本机工作台打开“设置”，开启“局域网访问”开关。服务只显示 IPv4 私有地址，并在 `0.0.0.0:3443` 启动独立的 HTTPS / WSS 监听。设置页提供单行 PowerShell 防火墙放行命令，不会自动提权改系统规则。仅开发排障时可通过 `MYSERVER_HTTP=1` 或 `--http` 强制局域网退回 HTTP。
 - 开关状态会保存到本机配置目录；默认关闭。关闭开关会立即停止 LAN 监听、断开远程 WebSocket，并吊销所有远程会话令牌，但不会结束既有 PTY。
-- 远程设备首次访问前，可在不信任提示中继续一次，下载 `/ca.crt` 并安装、信任本地 CA；信任后 HTTPS 与 WSS 不再显示证书警告。
+- 远程设备首次访问前，可下载 `/ca.crt` 并按设备系统说明导入 CA。本机 Windows 设置提供“在本机信任 CA”按钮，确认后通过 `certutil.exe -f -user -addstore Root` 安装到当前用户证书存储。
 - 手机、平板或电脑访问 `https://<电脑局域网 IP>:3443/remote`，输入电脑本机工作台顶部显示的五位数字 PIN。只有远程终端需要输入 PIN；PIN 只在首次配对请求中发送一次，成功后换取 256 位随机会话令牌，后续 API 和 WebSocket 只使用令牌。
 - 远程设备按**手机 / 平板 / 电脑**三类识别，仅用于界面区分；远程终端连接后可以直接输入，不再需要申请或确认控制权。
 - PIN 每次服务启动都会重新生成，只返回给本机回环监听上的本机会话。同一来源 IP 连续输错 5 次后配对锁定 60 秒；达到全局失败上限时暂停新增配对。服务重启后 PIN 和所有令牌都会失效。
-- 局域网开关、目录选择等桌面能力只能由本机回环监听上的本机会话使用；远程令牌可以读取电脑当前打开项目与在线终端所在项目的 Git 状态、提交图和只读文件差异，同时可附加既有 PTY、直接输入，并在当前打开的项目中新建终端，但不能扫描 HOME 下其他目录或结束终端。
+- 本机默认允许访问 `%USERPROFILE%`（Unix 为 `$HOME`）。本机用户可在选择文件夹或输入路径后，明确授权其他磁盘目录、UNC 路径或映射盘。远程令牌仍只能读取已打开项目或在线终端项目，并不能授权新的项目根、调用本机 CA 信任或结束终端。
 - 设置页只显示真实局域网网卡的访问链接，自动隐藏 Docker、网桥和虚拟机网卡；移动端点击终端不会自动弹出输入法，使用“键盘”按钮按需唤起软键盘。
 - 远程页顶部显示电脑当前打开的项目文件夹；选择项目后，下方终端下拉框只列出该项目的终端，并可直接切换终端或选择“新建终端”，不再另设“切换终端”按钮。
 - 手机竖屏与平板（横竖屏）使用左侧抽屉；抽屉内联“终端”和“Git”两个视图，Git 显示当前项目的源代码管理内容和只读差异。首次打开默认终端，并在当前页面内存中记住上次选择。顶部 header 不使用安全区 padding，固定保留 `margin-top: 8px`，用于规避 vivo 自带浏览器的顶部偏移问题。
 
 ## 会话行为
 
-- 点击“连接终端”后，Rust 才在当前用户主目录启动 shell 的 PTY（Unix 为 `$SHELL`，Windows 为 `%COMSPEC%`）。
+- 点击“连接终端”后，Rust 才在当前项目目录启动 PTY。Windows 使用 ConPTY，后端通过 ready/resume 协议确认 shell 已加入每会话 Job Object 后再恢复进程。
 - 关闭或刷新页面只会断开 WebSocket；shell 继续运行在本机，重新连接会恢复最近 128 KiB 输出。
-- 点击“结束终端”会终止当前 shell；再次连接会创建新终端。
+- 点击“结束终端”会清理整个进程树；Job API 不可用时以有界 `taskkill /T /F` 降级，并返回 `treeCleanup=degraded` 与残留数。服务关闭并发收口所有会话，整体 deadline 为 5 秒。
 - 同一 PTY 的所有已配对连接都可以直接输入；本机工作台附加时共享 PTY 始终采用本机视口，远端接入不会压缩本机 Codex CLI 的高度或宽度。仅在没有本机连接时，才由远端连接中的最小行列数决定共享尺寸。
 - 远程页可在电脑当前打开的项目文件夹中新建终端；失效 session 需要重新选择或新建，不会在未知目录静默启动 shell。结束终端仍只允许在电脑本机工作台执行。
 - 服务端 `SessionManager` 是在线会话集合的唯一事实源：创建、显式结束、PTY 自然退出和改名都在同一把生命周期锁下分配 `epoch + revision`，并向 `/ws/events` 发布 `session_snapshot`、`session_upsert`、`session_removed`。`/api/remote/sessions` 返回同一版本的完整快照。
@@ -84,6 +84,23 @@ cargo run --release
 - 服务会校验 Host、同源 Origin 和会话令牌，不接受外部域名或跨源页面连接。
 
 ## 验证
+
+Windows 支持面向 x64 Windows 10 22H2 / Windows 11，MSVC 是原生验收目标。Linux 上的 `x86_64-pc-windows-gnullvm` 检查只覆盖 Windows 条件编译和类型，不证明 ConPTY、Job Object、PowerShell 桌面选择器、ACL、证书存储或防火墙可用。
+
+当前 Windows 原生验收状态为 **Native-real pending**。Linux 可执行的代码、测试和交叉检查已经配置，真实 Windows/MSVC 结果仍是发布门禁。`.github/workflows/windows-native.yml` 在 Windows runner 上执行 Rust、前端、ConPTY/Job 和浏览器剪贴板测试。Windows 机器可执行：
+
+```powershell
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+cargo build --release
+npm --prefix frontend ci
+npm --prefix frontend test
+npm --prefix frontend run build
+pwsh .\scripts\windows-native-probe.ps1 -SkipBuild
+```
+
+探针要求 PowerShell 7（`pwsh.exe`）。交互式文件夹选择器需要桌面会话，可运行 `pwsh .\scripts\windows-native-probe.ps1 -SkipBuild -InteractivePicker`。显式 CA 信任探针会修改当前 Windows 用户的 Root 证书存储，可用 `-TrustCa` 单独触发。防火墙放行、第二用户 ACL、真实 WLAN/IP 切换和手机 WSS 配对需要按规格人工验收。
 
 ```sh
 cargo test

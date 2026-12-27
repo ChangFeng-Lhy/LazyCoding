@@ -11,6 +11,9 @@ Set-Location $root
 $backendProcess = $null
 $frontendProcess = $null
 $exitCode = 0
+$httpEnabled = @('1', 'true', 'yes', 'on') -contains "$($env:MYSERVER_HTTP)".ToLowerInvariant()
+$httpsEnabled = @('1', 'true', 'yes', 'on') -contains "$($env:MYSERVER_HTTPS)".ToLowerInvariant()
+$scheme = if ($httpsEnabled -and -not $httpEnabled) { 'https' } else { 'http' }
 
 function Test-PortInUse {
   param([int]$Port)
@@ -93,10 +96,13 @@ try {
   $env:MYSERVER_APP_PORT = "$appPort"
 
   Write-Host '正在编译 Rust 服务...'
-  & cargo build
+  & cargo build --bins
   if ($LASTEXITCODE -ne 0) { throw 'Rust 服务编译失败。' }
 
   $backendExe = Join-Path $root 'target\debug\myserver.exe'
+  $ptyHostExe = Join-Path $root 'target\debug\myserver-pty-host.exe'
+  if (-not (Test-Path $backendExe -PathType Leaf)) { throw "缺少后端产物：$backendExe" }
+  if (-not (Test-Path $ptyHostExe -PathType Leaf)) { throw "缺少 PTY host 产物：$ptyHostExe" }
   $backendProcess = Start-Process -FilePath $backendExe `
     -ArgumentList @('--listen', "127.0.0.1:$backendPort", '--web-root', 'frontend\dist') `
     -WorkingDirectory $root -PassThru -NoNewWindow
@@ -122,11 +128,6 @@ try {
   }
   if (-not $frontendReady) { throw '等待前端服务启动超时。' }
 
-  $httpEnabled = @('1', 'true', 'yes', 'on') -contains "$($env:MYSERVER_HTTP)".ToLowerInvariant()
-  $httpsEnabled = @('1', 'true', 'yes', 'on') -contains "$($env:MYSERVER_HTTPS)".ToLowerInvariant()
-  # 本机默认 HTTP / WS；只有显式 MYSERVER_HTTPS=1 且未强制 MYSERVER_HTTP=1 才启用 HTTPS。
-  $scheme = if ($httpsEnabled -and -not $httpEnabled) { 'https' } else { 'http' }
-
   Write-Host ''
   Write-Host "一键启动完成：${scheme}://127.0.0.1:$appPort"
   Write-Host "内部后端：${scheme}://127.0.0.1:$backendPort"
@@ -142,11 +143,42 @@ try {
   Write-Host "启动失败：$($_.Exception.Message)" -ForegroundColor Red
   $exitCode = 1
 } finally {
-  if ($null -ne $frontendProcess -and -not $frontendProcess.HasExited) {
-    Stop-Process -Id $frontendProcess.Id -Force -ErrorAction SilentlyContinue
-  }
   if ($null -ne $backendProcess -and -not $backendProcess.HasExited) {
-    Stop-Process -Id $backendProcess.Id -Force -ErrorAction SilentlyContinue
+    $previousCertificateCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
+    try {
+      if ($scheme -eq 'https') {
+        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = {
+          param($sender, $certificate, $chain, $errors)
+          return $sender.RequestUri.IsLoopback
+        }
+      }
+      $localSession = Invoke-RestMethod `
+        -Method Post `
+        -Uri "${scheme}://127.0.0.1:$backendPort/api/local/session" `
+        -TimeoutSec 2
+      if ($localSession.token) {
+        Invoke-RestMethod `
+          -Method Post `
+          -Uri "${scheme}://127.0.0.1:$backendPort/api/local/shutdown" `
+          -Headers @{ Authorization = "Bearer $($localSession.token)" } `
+          -TimeoutSec 2 | Out-Null
+      }
+    } catch {
+      Write-Host "无法请求后端有序关闭：$($_.Exception.Message)" -ForegroundColor Yellow
+    } finally {
+      [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $previousCertificateCallback
+    }
+    try { $backendProcess.WaitForExit(6000) | Out-Null } catch {}
+  }
+
+  if ($null -ne $frontendProcess -and -not $frontendProcess.HasExited) {
+    & taskkill.exe /PID $frontendProcess.Id /T /F 2>$null | Out-Null
+    try { $frontendProcess.WaitForExit(2000) | Out-Null } catch {}
+  }
+
+  if ($null -ne $backendProcess -and -not $backendProcess.HasExited) {
+    & taskkill.exe /PID $backendProcess.Id /T /F 2>$null | Out-Null
+    try { $backendProcess.WaitForExit(2000) | Out-Null } catch {}
   }
 }
 

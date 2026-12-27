@@ -756,6 +756,28 @@ button:focus-visible {
   font-size: 9px;
 }
 
+.shell-setting-row {
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.shell-setting-row select {
+  min-width: 160px;
+  padding: 7px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  background: #13191d;
+  color: var(--text);
+  font: 11px var(--sans);
+}
+
+.shell-setting-error {
+  flex-basis: 100%;
+  margin: 0;
+  color: #e5a59c;
+  font-size: 10px;
+}
+
 .app-foot {
   height: 31px;
   flex: none;
@@ -1279,4 +1301,35 @@ button:focus-visible {
   font-size: 11px;
   line-height: 1.5;
   box-shadow: 0 10px 30px #0007;
+}
+
+.folder-pick-error p {
+  margin: 0 0 8px;
+}
+
+.manual-project-path {
+  display: flex;
+  gap: 7px;
+}
+
+.manual-project-path input {
+  min-width: 0;
+  flex: 1;
+  padding: 7px 9px;
+  border: 1px solid #554541;
+  border-radius: var(--radius-control);
+  background: #171b1e;
+  color: var(--text);
+  font: 11px var(--sans);
+}
+
+.manual-project-path button {
+  flex: none;
+  padding: 7px 10px;
+  border: 1px solid #695a3c;
+  border-radius: var(--radius-control);
+  background: #28251f;
+  color: var(--amber);
+  font: 11px var(--sans);
+  cursor: pointer;
 }

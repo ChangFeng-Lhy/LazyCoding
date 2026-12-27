@@ -28,6 +28,11 @@ import {
 } from './wallpaper'
 import { terminalClipboardAction } from './terminalClipboard'
 import {
+  normalizePowerShellReadlineRedraw,
+  parseWindowsPtyInfo,
+  type WindowsPtyInfo,
+} from './terminalDataTransform'
+import {
   copyText,
   normalizeConnectedDevices,
   normalizeLanAddresses,
@@ -146,6 +151,8 @@ type Term = {
   pendingOutput?: Uint8Array[]
   sessionSize?: TerminalSize
   reportedSize?: TerminalSize
+  windowsPty?: WindowsPtyInfo
+  shellDialect?: string
 }
 type Selection = {
   key: string
@@ -162,6 +169,7 @@ type RemoteServiceInfo = {
   localPort: number
   lanPort: number
   urls: Array<{ interface: string; url: string }>
+  firewallCommand?: string
   connectedDevices?: Array<{ kind?: string; label?: string; address?: string }>
   transport: string
   certificateUrl: string
@@ -169,6 +177,18 @@ type RemoteServiceInfo = {
   homePath?: string
   homeLabel?: string
   pin?: string
+  caTrustAvailable?: boolean
+}
+type LocalShellChoice = {
+  id: string
+  dialect: string
+  program: string
+  display: string
+}
+type LocalShellInfo = {
+  selected: string | null
+  selectionAvailable: boolean
+  shells: LocalShellChoice[]
 }
 type PublicAccessInfo = {
   enabled: boolean
@@ -303,9 +323,14 @@ const authToken = ref(readSessionToken(sessionStorage))
 const sessionReady = ref(false)
 const sessionError = ref('')
 const remoteServiceInfo = ref<RemoteServiceInfo | null>(null)
+const caTrustBusy = ref(false)
+const caTrustMessage = ref('')
+const localShellInfo = ref<LocalShellInfo | null>(null)
+const shellChanging = ref(false)
+const shellError = ref('')
+const publicAccessInfo = ref<PublicAccessInfo | null>(null)
 const lanSwitching = ref(false)
 const lanError = ref('')
-const publicAccessInfo = ref<PublicAccessInfo | null>(null)
 const publicOriginDraft = ref('')
 const publicProxyPeersDraft = ref('')
 const publicProxyHopsDraft = ref('1')
@@ -317,11 +342,14 @@ const selectedRemoteUrl = ref('')
 const remoteQrDataUrl = ref('')
 const remoteQrError = ref('')
 const remoteCopyState = ref<'idle' | 'copied' | 'failed'>('idle')
+const firewallCopyState = ref<'idle' | 'copied' | 'failed'>('idle')
 const settingsButton = ref<HTMLButtonElement | null>(null)
 const settingsModal = ref<HTMLElement | null>(null)
 const settingsBackButton = ref<HTMLButtonElement | null>(null)
 const showQrButton = ref<HTMLButtonElement | null>(null)
 const defaultFolder = ref(readDefaultFolder())
+const manualPathDraft = ref('')
+const manualPathBusy = ref(false)
 const projects = ref<Project[]>(savedProjects.map(project => createProject(project.path, project.name)))
 const historyFilters = ref<Record<string, HistoryFilter>>(readHistoryFilters(savedProjects.map(project => project.path)))
 const emptyRefs: GitRefs = { local: [], remote: [], tags: [] }
@@ -424,6 +452,7 @@ let localSessionResyncFallbackTimer: number | undefined
 let localSessionReacquiring = false
 let settingsPollTimer: number | undefined
 let remoteUrlCopiedTimer: number | undefined
+let firewallCommandCopiedTimer: number | undefined
 const gitRequests = new Map<string, RequestRecord>()
 const timelineRequests = new Map<string, RequestRecord>()
 const commitRequests = new Map<string, RequestRecord>()
@@ -1426,9 +1455,9 @@ async function chooseFolder(start: string) {
     })
     if (response.status === 204) return null
     if (!response.ok) throw new Error(await apiErrorText(response))
-    const data = await response.json() as { path?: string }
+    const data = await response.json() as { path?: string; authorized?: boolean }
     if (!data.path) throw new Error('系统未返回文件夹路径')
-    return data.path
+    return { path: data.path, authorized: data.authorized === true }
   } catch (error) {
     showFolderError((error as Error).message || '无法打开系统文件夹选择器')
     return null
@@ -1438,14 +1467,61 @@ async function chooseFolder(start: string) {
 }
 
 async function openPicker() {
-  const path = await chooseFolder(defaultFolder.value)
-  if (path) addProject(path)
+  const selected = await chooseFolder(defaultFolder.value)
+  if (!selected || !await authorizeProjectPath(selected.path, selected.authorized)) return
+  addProject(selected.path)
+}
+
+async function authorizeProjectPath(path: string, authorized: boolean) {
+  if (authorized) return true
+  if (!window.confirm(`“${path}” 位于当前项目目录之外。允许 myserver 在此文件夹及其子目录中打开项目吗？`)) {
+    return false
+  }
+  try {
+    const response = await fetch('/api/local/project-roots', {
+      method: 'POST',
+      headers: authHeaders(authToken.value, true),
+      body: JSON.stringify({ path }),
+    })
+    if (!response.ok) throw new Error(await apiErrorText(response))
+    return true
+  } catch (error) {
+    showFolderError((error as Error).message || '无法授权项目目录')
+    return false
+  }
+}
+
+async function openManualPath() {
+  const path = manualPathDraft.value.trim()
+  if (!path || manualPathBusy.value) return
+  manualPathBusy.value = true
+  try {
+    const response = await fetch('/api/local/project-path/resolve', {
+      method: 'POST',
+      headers: authHeaders(authToken.value, true),
+      body: JSON.stringify({ path }),
+    })
+    if (!response.ok) throw new Error(await apiErrorText(response))
+    const result = await response.json() as { path?: string; authorized?: boolean }
+    if (!result.path) throw new Error('服务没有返回有效的项目路径')
+    if (await authorizeProjectPath(result.path, result.authorized === true)) {
+      folderError.value = ''
+      addProject(result.path)
+    }
+  } catch (error) {
+    showFolderError((error as Error).message || '无法解析该项目路径')
+  } finally {
+    manualPathBusy.value = false
+  }
 }
 
 function clearRemoteCopyFeedback() {
   window.clearTimeout(remoteUrlCopiedTimer)
   remoteUrlCopiedTimer = undefined
   remoteCopyState.value = 'idle'
+  window.clearTimeout(firewallCommandCopiedTimer)
+  firewallCommandCopiedTimer = undefined
+  firewallCopyState.value = 'idle'
 }
 
 function closeSettings() {
@@ -1461,6 +1537,36 @@ function openSettings() {
   settings.value = true
   void loadRemoteServiceInfo()
   void loadPublicAccessInfo()
+  void loadLocalShells()
+}
+
+async function loadLocalShells() {
+  try {
+    const response = await api('/api/local/shells')
+    if (response.ok) localShellInfo.value = await response.json() as LocalShellInfo
+  } catch {
+    shellError.value = '无法读取终端 shell 选项。'
+  }
+}
+
+async function updateLocalShell(event: Event) {
+  const id = (event.currentTarget as HTMLSelectElement).value
+  if (!id || shellChanging.value) return
+  shellChanging.value = true
+  shellError.value = ''
+  try {
+    const response = await fetch('/api/local/shells', {
+      method: 'PUT',
+      headers: authHeaders(authToken.value, true),
+      body: JSON.stringify({ id }),
+    })
+    if (!response.ok) throw new Error(await apiErrorText(response))
+    localShellInfo.value = await response.json() as LocalShellInfo
+  } catch (error) {
+    shellError.value = (error as Error).message || '无法保存默认 shell。'
+  } finally {
+    shellChanging.value = false
+  }
 }
 
 async function loadRemoteServiceInfo() {
@@ -1470,6 +1576,24 @@ async function loadRemoteServiceInfo() {
     remoteServiceInfo.value = await response.json() as RemoteServiceInfo
   } catch {
     // 设置页轮询偶发失败时保留上一次可用状态，避免界面闪烁。
+  }
+}
+
+async function trustLocalCa() {
+  if (caTrustBusy.value || !window.confirm('将 myserver 本地 CA 添加到此 Windows 用户的受信任根证书存储区？')) return
+  caTrustBusy.value = true
+  caTrustMessage.value = ''
+  try {
+    const response = await fetch('/api/local/ca/trust', {
+      method: 'POST',
+      headers: authHeaders(authToken.value, true),
+    })
+    if (!response.ok) throw new Error(await apiErrorText(response))
+    caTrustMessage.value = '本机当前用户证书存储已信任此 CA。'
+  } catch (error) {
+    caTrustMessage.value = (error as Error).message || '无法信任本地 CA。'
+  } finally {
+    caTrustBusy.value = false
   }
 }
 
@@ -1581,6 +1705,17 @@ async function copyRemoteUrl() {
   window.clearTimeout(remoteUrlCopiedTimer)
   remoteUrlCopiedTimer = window.setTimeout(() => {
     remoteCopyState.value = 'idle'
+  }, 1_800)
+}
+
+async function copyFirewallCommand() {
+  const command = remoteServiceInfo.value?.firewallCommand
+  if (!command) return
+  const copied = await copyText(command)
+  firewallCopyState.value = copied ? 'copied' : 'failed'
+  window.clearTimeout(firewallCommandCopiedTimer)
+  firewallCommandCopiedTimer = window.setTimeout(() => {
+    firewallCopyState.value = 'idle'
   }, 1_800)
 }
 
@@ -1765,8 +1900,9 @@ function saveDefaultFolder(path: string) {
 }
 
 async function pickDefaultFolder() {
-  const path = await chooseFolder(defaultFolder.value)
-  if (path) saveDefaultFolder(path)
+  const selected = await chooseFolder(defaultFolder.value)
+  if (!selected || !await authorizeProjectPath(selected.path, selected.authorized)) return
+  saveDefaultFolder(selected.path)
 }
 
 function wallpaperErrorMessage(error: unknown, fallback: string) {
@@ -2156,6 +2292,12 @@ function connect(term: Term) {
     if (typeof event.data === 'string') {
       const message = JSON.parse(event.data)
       if (message.type === 'ready') {
+        term.windowsPty = parseWindowsPtyInfo(message.pty)
+        const shell = message.shell as { dialect?: unknown } | undefined
+        term.shellDialect = typeof shell?.dialect === 'string' ? shell.dialect : undefined
+        if (term.terminal && term.windowsPty) {
+          term.terminal.options.windowsPty = term.windowsPty
+        }
         if (message.session && typeof message.revision === 'number' && Number.isSafeInteger(message.revision)) {
           const lifecycle = parseSessionLifecycleMessage({
             type: 'session_upsert',
@@ -2203,7 +2345,10 @@ function connect(term: Term) {
         alert('本机会话已失效，请刷新页面重新连接。')
       }
     } else {
-      const chunk = new Uint8Array(event.data)
+      const chunk = normalizePowerShellReadlineRedraw(
+        new Uint8Array(event.data),
+        term.shellDialect,
+      )
       if (term.terminal) term.terminal.write(chunk)
       else (term.pendingOutput ??= []).push(chunk)
     }
@@ -2231,6 +2376,7 @@ function mountTerminal(term: Term) {
   const fit = new FitAddon()
   terminal.loadAddon(fit)
   terminal.open(term.host)
+  if (term.windowsPty) terminal.options.windowsPty = term.windowsPty
   terminal.attachCustomKeyEventHandler(event => {
     const action = terminalClipboardAction(event, terminal.hasSelection())
     if (!action) return true
@@ -2748,6 +2894,7 @@ function cleanup() {
   stopSettingsPolling()
   closeLocalSessionEventsSocket()
   window.clearTimeout(remoteUrlCopiedTimer)
+  window.clearTimeout(firewallCommandCopiedTimer)
   window.clearTimeout(projectSyncTimer)
   for (const state of sessionNameSyncStates.values()) {
     if (state.timer !== undefined) window.clearTimeout(state.timer)
@@ -2948,7 +3095,7 @@ refreshTimer = window.setInterval(() => {
         <div class="term-resizer" :class="{ dragging: draggingResizer === 'term' }" title="拖动调整终端列表宽度" @pointerdown="startTermResize"></div>
       </aside>
     </section>
-    <section v-else class="no-project"><div class="welcome-mark">⌘</div><h1>先打开一个文件夹</h1><p>选择本机项目目录。终端将在该目录中启动，Git 变更也会显示在工作区。</p><button class="primary" :disabled="folderBusy" @click="openPicker">{{ folderBusy ? '正在等待系统选择…' : '打开文件夹' }}</button><div class="home-hint">仅限 <code>{{ homeLabel }}</code> 内的目录</div></section>
+    <section v-else class="no-project"><div class="welcome-mark">⌘</div><h1>先打开一个文件夹</h1><p>选择本机项目目录。终端将在该目录中启动，Git 变更也会显示在工作区。</p><button class="primary" :disabled="folderBusy" @click="openPicker">{{ folderBusy ? '正在等待系统选择…' : '打开文件夹' }}</button><div class="home-hint">默认从 <code>{{ homeLabel }}</code> 开始。其他目录可在本机明确授权。</div></section>
     <div v-if="settings" class="modal-backdrop" @click.self="closeSettings">
       <section ref="settingsModal" class="folder-modal settings-modal" :class="{ 'is-lan-share-view': settingsView === 'lan-connect' }" role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title">
         <header v-if="settingsView === 'settings'" class="settings-header">
@@ -2978,6 +3125,20 @@ refreshTimer = window.setInterval(() => {
                 >{{ remoteCopyState === 'copied' ? '已复制' : remoteCopyState === 'failed' ? '复制失败' : '复制' }}</button>
               </div>
 
+              <div v-if="remoteServiceInfo.firewallCommand" class="lan-firewall-guidance">
+                <p>Windows 设备无法连接时，可在管理员 PowerShell 中运行此命令放行 TCP {{ remoteServiceInfo.lanPort }}。</p>
+                <div class="lan-firewall-command">
+                  <code>{{ remoteServiceInfo.firewallCommand }}</code>
+                  <button
+                    class="lan-copy-button"
+                    :class="firewallCopyState"
+                    type="button"
+                    :aria-label="firewallCopyState === 'copied' ? '防火墙命令已复制' : firewallCopyState === 'failed' ? '复制失败' : '复制防火墙命令'"
+                    @click="copyFirewallCommand"
+                  >{{ firewallCopyState === 'copied' ? '已复制' : firewallCopyState === 'failed' ? '复制失败' : '复制命令' }}</button>
+                </div>
+              </div>
+
               <label v-if="remoteAddresses.length > 1" class="lan-network-row" for="lan-network-select">
                 <span>网络地址</span>
                 <select id="lan-network-select" :value="activeRemoteAddress.url" @change="selectRemoteUrl">
@@ -2996,8 +3157,10 @@ refreshTimer = window.setInterval(() => {
 
               <div class="lan-share-meta">
                 <span v-if="remoteServiceInfo.pin" class="lan-share-pin">配对 PIN <code>{{ remoteServiceInfo.pin }}</code></span>
-                <a v-if="lanUsesHttps" :href="remoteServiceInfo.certificateUrl" download>下载 CA 证书</a>
+                <a v-if="lanUsesHttps && remoteServiceInfo.certificateUrl" :href="remoteServiceInfo.certificateUrl" download>下载 CA 证书</a>
+                <button v-if="lanUsesHttps && remoteServiceInfo.certificateUrl && remoteServiceInfo.caTrustAvailable" type="button" class="ca-trust-button" :disabled="caTrustBusy" @click="trustLocalCa">{{ caTrustBusy ? '正在安装…' : '在本机信任 CA' }}</button>
               </div>
+              <p v-if="caTrustMessage" class="lan-share-note" role="status">{{ caTrustMessage }}</p>
               <p v-if="lanUsesHttps" class="lan-share-note">首次访问时，远程设备需要安装并信任本地 CA 证书；配对 PIN 仅用于换取本次服务有效的会话令牌。</p>
               <p v-else class="lan-share-note warning">当前使用明文 HTTP / WS，PIN、会话令牌和终端内容不会加密，仅应在可信局域网使用。</p>
             </template>
@@ -3190,6 +3353,16 @@ refreshTimer = window.setInterval(() => {
             <div class="glass-slider"><input id="wallpaper-blur" type="range" :min="MIN_GLASS_BLUR" :max="MAX_GLASS_BLUR" step="1" :value="wallpaperBlur" @input="onGlassBlurInput" /><output for="wallpaper-blur">{{ wallpaperBlur }} px</output></div>
           </div>
 
+          <div class="setting-row shell-setting-row">
+            <div class="setting-copy"><label for="default-shell">默认终端 shell</label></div>
+            <select id="default-shell" :value="localShellInfo?.selected ?? ''" :disabled="shellChanging || !localShellInfo" @change="updateLocalShell">
+              <option v-if="localShellInfo && !localShellInfo.selectionAvailable && localShellInfo.selected" :value="localShellInfo.selected" disabled>已保存的 shell 不可用</option>
+              <option v-for="shell in localShellInfo?.shells ?? []" :key="shell.id" :value="shell.id">{{ shell.display }}</option>
+            </select>
+            <p v-if="localShellInfo && !localShellInfo.selectionAvailable" class="shell-setting-error" role="status">上次选择的 shell 当前不可用，新终端使用自动探测结果。</p>
+            <p v-if="shellError" class="shell-setting-error" role="alert">{{ shellError }}</p>
+          </div>
+
           <div class="setting-row default-folder-row">
             <div class="default-folder-copy">
               <span class="setting-label">默认文件夹</span>
@@ -3202,7 +3375,13 @@ refreshTimer = window.setInterval(() => {
         </div>
       </section>
     </div>
-    <p v-if="folderError" class="folder-pick-error" role="alert">{{ folderError }}</p>
+    <div v-if="folderError" class="folder-pick-error" role="alert">
+      <p>{{ folderError }}</p>
+      <form class="manual-project-path" @submit.prevent="openManualPath">
+        <input v-model="manualPathDraft" aria-label="手动输入项目路径" placeholder="输入 Windows、UNC 或本机项目路径" autocomplete="off" />
+        <button type="submit" :disabled="manualPathBusy || !manualPathDraft.trim()">{{ manualPathBusy ? '打开中…' : '打开路径' }}</button>
+      </form>
+    </div>
     <footer class="app-foot"><span><i></i>本地 PTY · WebSocket</span><span>命令在你的机器上运行</span></footer>
     <div v-if="!sessionReady" class="pairing-gate-backdrop">
       <section class="pairing-gate local-session-gate" role="dialog" aria-modal="true" aria-labelledby="local-session-gate-title">

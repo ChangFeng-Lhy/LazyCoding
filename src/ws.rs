@@ -39,7 +39,7 @@ pub fn is_private_lan_address(ip: IpAddr) -> bool {
         IpAddr::V4(address) => {
             address.is_private() || address.is_link_local() || address.is_loopback()
         }
-        IpAddr::V6(address) => address.is_loopback() || (address.segments()[0] & 0xfe00) == 0xfc00,
+        IpAddr::V6(_) => false,
     }
 }
 
@@ -181,7 +181,9 @@ fn normalize_host(host: &str) -> Option<String> {
     if host.eq_ignore_ascii_case("localhost") {
         return Some("localhost".to_string());
     }
-    host.parse::<IpAddr>().ok().map(|ip| ip.to_string())
+    host.parse::<std::net::Ipv4Addr>()
+        .ok()
+        .map(|ip| ip.to_string())
 }
 
 fn valid_port(port: u16, state: &AppState) -> bool {
@@ -200,8 +202,11 @@ fn host_is_reachable(host: &str, state: &AppState) -> bool {
         return false;
     };
     match state.endpoint {
-        EndpointKind::Local => ip.is_loopback(),
-        EndpointKind::Lan => ip.is_loopback() || is_private_lan_address(ip),
+        EndpointKind::Local => matches!(ip, IpAddr::V4(address) if address.is_loopback()),
+        EndpointKind::Lan => matches!(
+            ip,
+            IpAddr::V4(address) if address.is_loopback() || is_private_lan_address(ip)
+        ),
         EndpointKind::Public => false,
     }
 }
@@ -283,16 +288,16 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer: SocketAddr) {
             .await;
             return;
         };
-        let allowed_path = if state.endpoint == EndpointKind::Public {
-            state.runtime.is_remote_project(&cwd)
+        let allowed_path = if can_manage_local {
+            state.runtime.is_local_project_path(&cwd)
         } else {
-            cwd.starts_with(&state.runtime.home)
+            state.runtime.is_remote_project(&cwd)
         };
         if !allowed_path || !cwd.is_dir() {
             let _ = close_with(
                 &mut sender,
                 &mut receiver,
-                json!({ "type": "error", "message": "项目目录必须属于当前可访问的远程项目" }),
+                json!({ "type": "error", "message": "项目目录必须位于本机已授权目录，或属于当前打开的远程项目" }),
             )
             .await;
             return;
@@ -347,10 +352,22 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer: SocketAddr) {
     let (backlog, mut last_seq, mut events) = session.attach();
     let (cols, rows) = session.viewport_size();
     let session_info = state.runtime.sessions.info(session.id());
+    #[cfg(windows)]
+    let pty = {
+        let mut pty = json!({ "backend": "conpty" });
+        if let Some(build_number) = crate::platform::windows::version::windows_build_number() {
+            pty["buildNumber"] = json!(build_number);
+        }
+        pty
+    };
+    #[cfg(not(windows))]
+    let pty = json!({ "backend": "native" });
     if send_json(
         &mut sender,
         json!({
             "type": "ready",
+            "pty": pty,
+            "shell": { "dialect": session.shell_dialect().as_str() },
             "epoch": state.runtime.sessions.epoch(),
             "sessionId": session.id(),
             "size": { "cols": cols, "rows": rows },
@@ -636,14 +653,24 @@ fn session_payload(session: &SessionInfo, home: &Path) -> Value {
 
 fn session_directory(path: &Path, home: &Path) -> String {
     if path == home {
-        return "$HOME".to_string();
+        return if cfg!(windows) {
+            "%USERPROFILE%".to_string()
+        } else {
+            "$HOME".to_string()
+        };
     }
     path.strip_prefix(home)
         .ok()
         .and_then(Path::file_name)
         .or_else(|| path.file_name())
         .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "$HOME".to_string())
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "%USERPROFILE%".to_string()
+            } else {
+                "$HOME".to_string()
+            }
+        })
 }
 
 fn remote_device_kind(value: Option<&str>) -> &'static str {
@@ -742,6 +769,30 @@ async fn close_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipv6_is_rejected_for_lan_addresses_hosts_and_origins() {
+        let lan_state = state(EndpointKind::Lan);
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, "[fd00::1]:3443".parse().unwrap());
+        assert!(!is_private_lan_address("fd00::1".parse().unwrap()));
+        assert!(!request_host_allowed(&headers, &lan_state));
+        assert!(!origin_matches_host(
+            "https://[fd00::1]:3443",
+            &headers,
+            &lan_state
+        ));
+
+        let local = state(EndpointKind::Local);
+        let mut local_headers = HeaderMap::new();
+        local_headers.insert(HOST, "[::1]:3000".parse().unwrap());
+        assert!(!request_host_allowed(&local_headers, &local));
+        assert!(!origin_matches_host(
+            "http://[::1]:3000",
+            &local_headers,
+            &local
+        ));
+    }
     use std::sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -751,7 +802,7 @@ mod tests {
         pairing::PairingManager,
         public_access::PublicAccessConfig,
         session::{SessionManager, ShellSpec},
-        state::{OpenProject, Runtime, Transport},
+        state::{OpenProject, Runtime, RuntimeConfig, Transport},
     };
 
     static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -769,27 +820,32 @@ mod tests {
         local_transport: Transport,
         lan_transport: Transport,
     ) -> AppState {
-        let home = PathBuf::from("/tmp");
+        let home = dunce::canonicalize(std::env::temp_dir()).unwrap();
         let config = std::env::temp_dir().join(format!(
             "myserver-ws-test-{}-{}",
             std::process::id(),
             NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
         ));
-        let runtime = Arc::new(Runtime::new(
-            PairingManager::new("12345".into()),
-            Arc::new(SessionManager::new(ShellSpec {
-                program: "/bin/sh".into(),
+        let runtime = Arc::new(Runtime::new(RuntimeConfig {
+            pairing: PairingManager::new("12345".into()),
+            sessions: Arc::new(SessionManager::new(ShellSpec {
+                program: crate::platform::shell::resolve_shells(None)
+                    .selected
+                    .unwrap()
+                    .program
+                    .to_string_lossy()
+                    .into_owned(),
                 home: home.clone(),
             })),
             home,
-            config,
-            None,
+            config_dir: config,
+            tls: None,
             local_transport,
             lan_transport,
-            3000,
-            8888,
-            PathBuf::from("frontend/dist"),
-        ));
+            local_port: 3000,
+            dev_port: 8888,
+            web_root: PathBuf::from("frontend/dist"),
+        }));
         AppState { runtime, endpoint }
     }
 
@@ -832,7 +888,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn remote_session_creation_is_limited_to_open_projects_or_live_project_directories() {
         let state = state(EndpointKind::Lan);
         let project_root = state.runtime.home.join(format!(
@@ -1037,7 +1092,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn attaching_an_existing_session_does_not_create_another_shell() {
         let state = state(EndpointKind::Local);
         let manager = &state.runtime.sessions;
@@ -1053,7 +1107,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn any_attached_client_can_write_without_remote_clients_shrinking_the_local_viewport() {
         let state = state(EndpointKind::Local);
         let session = state.runtime.sessions.create(std::env::temp_dir()).unwrap();

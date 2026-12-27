@@ -95,8 +95,38 @@ enum OpenRepoError {
     NotFound,
     Forbidden(&'static str),
     NotRepository,
+    GitUnavailable(String),
     Git(String),
     Internal(String),
+}
+
+#[cfg(windows)]
+const GIT_UNAVAILABLE_MESSAGE: &str =
+    "未找到 Git for Windows 或 MinGit，请安装 Git 并确认 git.exe 位于 PATH 中。";
+#[cfg(not(windows))]
+const GIT_UNAVAILABLE_MESSAGE: &str = "未找到 Git，请安装 Git 并确认 git 可执行文件位于 PATH 中。";
+
+pub(crate) fn git_error_status(error: &std::io::Error) -> StatusCode {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
+}
+
+pub(crate) fn git_error_message(error: &std::io::Error, operation: &str) -> String {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        GIT_UNAVAILABLE_MESSAGE.to_string()
+    } else {
+        format!("{operation}：{error}")
+    }
+}
+
+pub(crate) fn git_error_response(error: std::io::Error, operation: &str) -> Response {
+    api_error(
+        git_error_status(&error),
+        git_error_message(&error, operation),
+    )
 }
 
 impl OpenRepoError {
@@ -106,6 +136,7 @@ impl OpenRepoError {
             Self::NotFound => api_error(StatusCode::NOT_FOUND, "目录不存在或无法访问"),
             Self::Forbidden(message) => api_error(StatusCode::FORBIDDEN, message),
             Self::NotRepository => api_error(StatusCode::BAD_REQUEST, "该目录不是 Git 仓库"),
+            Self::GitUnavailable(message) => api_error(StatusCode::SERVICE_UNAVAILABLE, message),
             Self::Git(message) => api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Git 仓库读取失败：{message}"),
@@ -130,6 +161,37 @@ fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
     response
 }
 
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+
+    #[test]
+    fn missing_git_is_a_service_dependency_error() {
+        let error = std::io::Error::new(std::io::ErrorKind::NotFound, "git.exe");
+        assert_eq!(git_error_status(&error), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(git_error_message(&error, "ignored").contains("Git"));
+
+        let response = git_error_response(error, "ignored");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn repository_metadata_is_rejected_in_every_path_component() {
+        for path in ["src/.git/config", "src/.git./config", "src/GIT~1/config"] {
+            let error = normalize_repo_path(path).unwrap_err();
+            assert_eq!(error.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+    }
+}
+
+fn classify_git_error(error: std::io::Error) -> OpenRepoError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        OpenRepoError::GitUnavailable(GIT_UNAVAILABLE_MESSAGE.into())
+    } else {
+        OpenRepoError::Internal(format!("无法执行 git：{error}"))
+    }
+}
+
 fn json_value(value: Value) -> Response {
     let mut response = Json(value).into_response();
     response.headers_mut().insert(
@@ -147,45 +209,19 @@ fn require_auth(headers: &HeaderMap, state: &AppState) -> Result<(), Response> {
     }
 }
 
-fn git_program() -> std::ffi::OsString {
-    #[cfg(windows)]
-    {
-        if let Some(path) = std::env::var_os("PATH") {
-            for entry in std::env::split_paths(&path) {
-                if entry.as_os_str().is_empty() {
-                    continue;
-                }
-                let candidate = entry.join("git.exe");
-                if candidate.is_file() {
-                    return candidate.into_os_string();
-                }
-            }
-        }
-        if let Some(program_files) = std::env::var_os("ProgramFiles") {
-            let candidate = PathBuf::from(program_files)
-                .join("Git")
-                .join("cmd")
-                .join("git.exe");
-            if candidate.is_file() {
-                return candidate.into_os_string();
-            }
-        }
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            let candidate = PathBuf::from(local_app_data)
-                .join("Programs")
-                .join("Git")
-                .join("cmd")
-                .join("git.exe");
-            if candidate.is_file() {
-                return candidate.into_os_string();
-            }
-        }
-    }
-    "git".into()
+fn git_program() -> std::io::Result<std::ffi::OsString> {
+    crate::platform::shell::discover_system_git()
+        .map(|path| path.into_os_string())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Git for Windows/MinGit was not found on PATH or in a supported installation",
+            )
+        })
 }
 
 pub(crate) fn run_git(root: &Path, args: &[&str]) -> std::io::Result<Output> {
-    let mut child = Command::new(git_program())
+    let mut child = Command::new(git_program()?)
         .arg("-C")
         .arg(root)
         // 后台查询不取得可选的锁（例如刷新索引），也不应等待终端输入或运行钩子/编辑器。
@@ -223,6 +259,8 @@ pub(crate) fn run_git(root: &Path, args: &[&str]) -> std::io::Result<Output> {
             break status;
         }
         if started.elapsed() >= GIT_TIMEOUT {
+            #[cfg(windows)]
+            let _ = crate::platform::windows::process::terminate_process_tree(child.id());
             let _ = child.kill();
             let _ = child.wait();
             let _ = stdout_reader.join();
@@ -363,13 +401,16 @@ fn allowed_path(state: &AppState, raw_path: Option<&str>) -> Result<PathBuf, Ope
         std::io::ErrorKind::NotFound => OpenRepoError::NotFound,
         _ => OpenRepoError::Forbidden("目录无法访问"),
     })?;
-    let allowed = if state.endpoint == crate::state::EndpointKind::Public {
-        state.runtime.is_remote_project(&canonical)
-    } else {
-        canonical.starts_with(&state.home)
+    let allowed = match state.endpoint {
+        crate::state::EndpointKind::Local => state.runtime.is_local_project_path(&canonical),
+        crate::state::EndpointKind::Lan | crate::state::EndpointKind::Public => {
+            state.runtime.is_remote_project(&canonical)
+        }
     };
     if !allowed {
-        return Err(OpenRepoError::Forbidden("只能访问已授权或当前打开的项目目录"));
+        return Err(OpenRepoError::Forbidden(
+            "只能访问已授权或当前打开的项目目录",
+        ));
     }
     if !canonical.is_dir() {
         return Err(OpenRepoError::NotFound);
@@ -379,8 +420,8 @@ fn allowed_path(state: &AppState, raw_path: Option<&str>) -> Result<PathBuf, Ope
 
 fn open_repo(state: &AppState, raw_path: Option<&str>) -> Result<Repo, OpenRepoError> {
     let canonical = allowed_path(state, raw_path)?;
-    let output = run_git(&canonical, &["rev-parse", "--show-toplevel"])
-        .map_err(|error| OpenRepoError::Internal(format!("无法执行 git：{error}")))?;
+    let output =
+        run_git(&canonical, &["rev-parse", "--show-toplevel"]).map_err(classify_git_error)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         if stderr.to_ascii_lowercase().contains("not a git repository") {
@@ -395,10 +436,11 @@ fn open_repo(state: &AppState, raw_path: Option<&str>) -> Result<Repo, OpenRepoE
     let root_text = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let root = dunce::canonicalize(root_text)
         .map_err(|error| OpenRepoError::Internal(format!("无法解析仓库根目录：{error}")))?;
-    let allowed_root = if state.endpoint == crate::state::EndpointKind::Public {
-        state.runtime.is_remote_project(&root)
-    } else {
-        root.starts_with(&state.home)
+    let allowed_root = match state.endpoint {
+        crate::state::EndpointKind::Local => state.runtime.is_local_project_path(&root),
+        crate::state::EndpointKind::Lan | crate::state::EndpointKind::Public => {
+            state.runtime.is_remote_project(&root)
+        }
     };
     if !allowed_root {
         return Err(OpenRepoError::Forbidden("仓库根目录不在允许范围内"));
@@ -454,24 +496,10 @@ fn normalize_repo_path(raw: &str) -> Result<(String, PathBuf), Response> {
     if git_parts.is_empty() {
         return Err(api_error(StatusCode::BAD_REQUEST, "文件路径无效"));
     }
-    if git_parts
-        .first()
-        .is_some_and(|part| is_git_metadata_component(part))
-    {
+    if crate::platform::windows_path::is_git_metadata_path(&normalized) {
         return Err(api_error(StatusCode::FORBIDDEN, "不允许访问 .git 内部文件"));
     }
     Ok((git_parts.join("/"), normalized))
-}
-
-fn is_git_metadata_component(component: &str) -> bool {
-    #[cfg(windows)]
-    {
-        component.eq_ignore_ascii_case(".git")
-    }
-    #[cfg(not(windows))]
-    {
-        component == ".git"
-    }
 }
 
 /// 将客户端给出的仓库相对路径规范化为绝对路径，并拒绝绝对路径、`..` 和符号链接逃逸。
@@ -537,7 +565,7 @@ fn read_worktree_file(absolute: &Path) -> Result<Vec<u8>, Response> {
 /// 读取某个版本中的文件内容；文件在该版本中不存在时返回 `None`。
 fn read_git_object(repo: &Repo, spec: &str) -> Result<Option<Vec<u8>>, Response> {
     let output = run_git(&repo.root, &["cat-file", "blob", spec])
-        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "无法执行 git cat-file"))?;
+        .map_err(|error| git_error_response(error, "无法执行 git cat-file"))?;
     if !output.status.success() {
         return Ok(None);
     }
@@ -716,17 +744,27 @@ pub async fn git_head(
         Ok(path) => path,
         Err(error) => return error.into_response(),
     };
-    let head = run_git(&path, &["rev-parse", "--verify", "HEAD"]).ok();
+    let head = match run_git(&path, &["rev-parse", "--verify", "HEAD"]) {
+        Ok(output) => output,
+        Err(error) => return git_error_response(error, "无法读取 Git HEAD"),
+    };
     let hash = head
-        .as_ref()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&head.stdout).trim().to_string())
         .filter(|value| !value.is_empty());
-    let branch_output = run_git(&path, &["symbolic-ref", "--short", "-q", "HEAD"]).ok();
+    let branch_output = match run_git(&path, &["symbolic-ref", "--short", "-q", "HEAD"]) {
+        Ok(output) => output,
+        Err(error) => return git_error_response(error, "无法读取 Git 分支"),
+    };
     let branch = branch_output
-        .as_ref()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .status
+        .success()
+        .then(|| {
+            String::from_utf8_lossy(&branch_output.stdout)
+                .trim()
+                .to_string()
+        })
         .filter(|value| !value.is_empty());
     let has_head = hash.is_some();
     let detached = has_head && branch.is_none();
@@ -770,7 +808,7 @@ pub async fn git_status(
         &["status", "--porcelain=v2", "-z", "--untracked-files=all"],
     ) {
         Ok(output) => output,
-        Err(_) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "无法执行 git status"),
+        Err(error) => return git_error_response(error, "无法执行 git status"),
     };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -1085,7 +1123,7 @@ pub async fn git_commit_file(
             String::from_utf8_lossy(&output.stdout).to_string()
         }
         Ok(_) => return api_error(StatusCode::NOT_FOUND, "提交不存在"),
-        Err(_) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "无法读取提交信息"),
+        Err(error) => return git_error_response(error, "无法读取提交信息"),
     };
     let mut fields = meta.split('\x1f');
     let full_hash = fields.next().unwrap_or("").trim().to_string();
@@ -1168,6 +1206,12 @@ mod tests {
             .args(["config", "user.name", "Test"])
             .status()
             .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["config", "core.autocrlf", "false"])
+            .status()
+            .unwrap();
         dir
     }
 
@@ -1247,6 +1291,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    // Windows Path components interpret backslashes and drive prefixes natively.
     #[cfg(windows)]
     #[test]
     fn normalizes_windows_separators_before_passing_paths_to_git() {
@@ -1257,18 +1302,36 @@ mod tests {
         assert!(normalize_repo_path(r"C:\repo\main.rs").is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn rejects_symlink_escape() {
         let root = temp_repo();
-        std::os::unix::fs::symlink("/etc", root.join("leak")).unwrap();
+        let outside = root.with_file_name(format!(
+            "{}-outside",
+            root.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"outside repository").unwrap();
+        let junction = root.join("leak");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &junction).unwrap();
+        #[cfg(windows)]
+        {
+            let status = Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&outside)
+                .status()
+                .unwrap();
+            assert!(status.success(), "could not create a directory junction");
+        }
         let repo = Repo {
             root: root.clone(),
             has_head: false,
             head_hash: None,
         };
-        assert!(resolve_file(&repo, "leak/passwd").is_err());
+        assert!(resolve_file(&repo, "leak/secret.txt").is_err());
         let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(outside);
     }
 
     #[test]
@@ -1454,7 +1517,7 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_numstat_z(b"2\t1\tplain.txt\0-\t-\tblob.bin\00\t0\t\0old.txt\0new.txt\0")
+            parse_numstat_z(b"2\t1\tplain.txt\0-\t-\tblob.bin\x000\t0\t\0old.txt\0new.txt\0")
                 .unwrap(),
             CommitDiffStats {
                 files: 3,

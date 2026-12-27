@@ -10,9 +10,13 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use crate::platform::ShellDialect;
 use anyhow::{Context, Result};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::broadcast;
+
+#[cfg(windows)]
+use crate::platform::windows::process::{ProcessJob, terminate_unmanaged_process_tree};
 
 const HISTORY_BYTES: usize = 128 * 1024;
 const EVENT_CAPACITY: usize = 512;
@@ -36,6 +40,20 @@ pub enum SessionEvent {
     Output { seq: u64, data: Vec<u8> },
     Resized { cols: u16, rows: u16 },
     Exited,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionEndStatus {
+    pub tree_cleanup: &'static str,
+    pub residual_count: u32,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShutdownReport {
+    pub ended: usize,
+    pub degraded: usize,
+    pub residual_count: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,15 +240,25 @@ pub struct Session {
     history: Arc<Mutex<OutputRing>>,
     events: broadcast::Sender<SessionEvent>,
     alive: Arc<AtomicBool>,
+    end_lock: Arc<Mutex<()>>,
+    shell_dialect: ShellDialect,
     viewport: Mutex<ViewportSet>,
+    cleanup_result: Arc<Mutex<Option<SessionEndStatus>>>,
+    #[cfg(windows)]
+    process_job: Option<Arc<ProcessJob>>,
+    #[cfg(windows)]
+    fallback_pid: Option<u32>,
 }
 
 impl Session {
     fn spawn(
         id: u64,
         spec: &ShellSpec,
-        on_exit: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_exit: Option<Arc<dyn Fn(SessionEndStatus) + Send + Sync>>,
     ) -> Result<Self> {
+        #[cfg(windows)]
+        let mut pending_job = ProcessJob::create(id).ok();
+
         let pty = native_pty_system().openpty(PtySize {
             rows: INITIAL_ROWS,
             cols: INITIAL_COLS,
@@ -238,15 +266,67 @@ impl Session {
             pixel_height: 0,
         })?;
 
+        #[cfg(windows)]
+        let mut command = if pending_job.is_some() {
+            CommandBuilder::new(pty_host_program()?)
+        } else {
+            CommandBuilder::new(&spec.program)
+        };
+        #[cfg(not(windows))]
         let mut command = CommandBuilder::new(&spec.program);
         command.cwd(&spec.home);
         command.env("TERM", "xterm-256color");
 
-        let mut child = pty
+        #[cfg(windows)]
+        if let Some(job) = pending_job.as_ref() {
+            command.env("MYSERVER_PTY_HOST_JOB", job.job_name());
+            command.env("MYSERVER_PTY_HOST_PIPE", job.pipe_name());
+            command.env("MYSERVER_PTY_HOST_TOKEN", job.token());
+            command.env(
+                "MYSERVER_PTY_HOST_SERVER_PID",
+                std::process::id().to_string(),
+            );
+            command.env("MYSERVER_PTY_HOST_SHELL", &spec.program);
+            command.env(
+                "MYSERVER_PTY_HOST_DIALECT",
+                windows_shell_dialect(&spec.program),
+            );
+            command.env("MYSERVER_PTY_HOST_CWD", &spec.home);
+        }
+
+        let child = pty
             .slave
             .spawn_command(command)
             .context("启动本机 shell 失败")?;
         let killer = child.clone_killer();
+        #[cfg(windows)]
+        let mut killer = killer;
+        #[cfg(windows)]
+        let fallback_pid = if pending_job.is_none() {
+            child.process_id()
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let process_job = if let Some(mut job) = pending_job.take() {
+            job.host_pid(child.process_id());
+            if let Err(error) = job.complete_handshake() {
+                let report = job.cleanup();
+                let _ = killer.kill();
+                anyhow::bail!(
+                    "myserver-pty-host ready/resume 握手失败：{error:#}; treeCleanup={} residual={}",
+                    if report.degraded {
+                        "degraded"
+                    } else {
+                        "complete"
+                    },
+                    report.residual_count
+                );
+            }
+            Some(Arc::new(job))
+        } else {
+            None
+        };
         drop(pty.slave);
 
         let mut reader = pty.master.try_clone_reader()?;
@@ -256,10 +336,12 @@ impl Session {
         let history = Arc::new(Mutex::new(OutputRing::new()));
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let alive = Arc::new(AtomicBool::new(true));
+        let end_lock = Arc::new(Mutex::new(()));
+        let cleanup_result = Arc::new(Mutex::new(None));
+        let shell_dialect = crate::platform::shell_dialect(&spec.program);
 
         let reader_history = Arc::clone(&history);
         let reader_events = events.clone();
-        let reader_alive = Arc::clone(&alive);
         thread::spawn(move || {
             let mut buffer = [0u8; 8192];
             loop {
@@ -271,12 +353,34 @@ impl Session {
                     }
                 }
             }
-            reader_alive.store(false, Ordering::Release);
-            let _ = reader_events.send(SessionEvent::Exited);
-            if let Some(on_exit) = on_exit {
-                on_exit();
-            }
+        });
+
+        let monitor_alive = Arc::clone(&alive);
+        let monitor_end_lock = Arc::clone(&end_lock);
+        let monitor_cleanup_result = Arc::clone(&cleanup_result);
+        let monitor_events = events.clone();
+        #[cfg(windows)]
+        let monitor_job = process_job.as_ref().map(Arc::clone);
+        #[cfg(windows)]
+        let monitor_fallback_pid = fallback_pid;
+        thread::spawn(move || {
+            let mut child = child;
             let _ = child.wait();
+            let _end_guard = lock(&monitor_end_lock);
+            if monitor_alive.swap(false, Ordering::AcqRel) {
+                #[cfg(windows)]
+                let cleanup = windows_cleanup_status(monitor_job.as_ref(), monitor_fallback_pid);
+                #[cfg(not(windows))]
+                let cleanup = SessionEndStatus {
+                    tree_cleanup: "complete",
+                    ..SessionEndStatus::default()
+                };
+                *lock(&monitor_cleanup_result) = Some(cleanup.clone());
+                let _ = monitor_events.send(SessionEvent::Exited);
+                if let Some(on_exit) = on_exit {
+                    on_exit(cleanup);
+                }
+            }
         });
 
         Ok(Self {
@@ -289,7 +393,14 @@ impl Session {
             history,
             events,
             alive,
+            end_lock,
+            shell_dialect,
             viewport: Mutex::new(ViewportSet::new(INITIAL_COLS, INITIAL_ROWS)),
+            cleanup_result,
+            #[cfg(windows)]
+            process_job,
+            #[cfg(windows)]
+            fallback_pid,
         })
     }
 
@@ -303,6 +414,10 @@ impl Session {
 
     pub fn cwd(&self) -> &std::path::Path {
         &self.cwd
+    }
+
+    pub fn shell_dialect(&self) -> ShellDialect {
+        self.shell_dialect
     }
 
     pub fn label(&self) -> String {
@@ -379,8 +494,17 @@ impl Session {
         lock(&self.history).snapshot_since(last_seq)
     }
 
-    pub fn end(&self) {
+    pub fn end(&self) -> SessionEndStatus {
+        let _end_guard = lock(&self.end_lock);
         if self.alive.swap(false, Ordering::AcqRel) {
+            #[cfg(windows)]
+            let status = windows_cleanup_status(self.process_job.as_ref(), self.fallback_pid);
+            #[cfg(not(windows))]
+            let status = SessionEndStatus {
+                tree_cleanup: "complete",
+                ..SessionEndStatus::default()
+            };
+
             #[cfg(unix)]
             if let Some(foreground_group) = lock(&self.master).process_group_leader() {
                 // 前台任务通常拥有独立的进程组；先结束它，避免交互式 shell
@@ -392,7 +516,11 @@ impl Session {
                 }
             }
             let _ = lock(&self.killer).kill();
+            *lock(&self.cleanup_result) = Some(status.clone());
             let _ = self.events.send(SessionEvent::Exited);
+            status
+        } else {
+            lock(&self.cleanup_result).clone().unwrap_or_default()
         }
     }
 }
@@ -404,7 +532,8 @@ impl Drop for Session {
 }
 
 pub struct SessionManager {
-    spec: ShellSpec,
+    spec: std::sync::RwLock<ShellSpec>,
+    end_lock: Mutex<()>,
     next_id: AtomicU64,
     next_connection_id: AtomicU64,
     lifecycle: Arc<SessionLifecycle>,
@@ -418,6 +547,7 @@ struct SessionLifecycle {
 
 struct SessionRegistry {
     sessions: HashMap<u64, SessionEntry>,
+    ended: HashMap<u64, (u64, SessionEndStatus)>,
     creation_requests: HashMap<String, u64>,
     revision: u64,
 }
@@ -439,12 +569,14 @@ impl SessionManager {
     pub fn new(spec: ShellSpec) -> Self {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         Self {
-            spec,
+            spec: std::sync::RwLock::new(spec),
+            end_lock: Mutex::new(()),
             next_id: AtomicU64::new(1),
             next_connection_id: AtomicU64::new(1),
             lifecycle: Arc::new(SessionLifecycle {
                 registry: Mutex::new(SessionRegistry {
                     sessions: HashMap::new(),
+                    ended: HashMap::new(),
                     creation_requests: HashMap::new(),
                     revision: 0,
                 }),
@@ -456,6 +588,13 @@ impl SessionManager {
 
     pub fn next_connection_id(&self) -> u64 {
         self.next_connection_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn set_shell_program(&self, program: String) {
+        self.spec
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .program = program;
     }
 
     pub fn create(&self, cwd: PathBuf) -> Result<Arc<Session>> {
@@ -489,11 +628,16 @@ impl SessionManager {
     ) -> Result<Option<Arc<Session>>> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let lifecycle = Arc::clone(&self.lifecycle);
-        let on_exit: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            remove_session_from_lifecycle(&lifecycle, id);
+        let on_exit: Arc<dyn Fn(SessionEndStatus) + Send + Sync> = Arc::new(move |status| {
+            remove_session_from_lifecycle(&lifecycle, id, status);
         });
         let spec = ShellSpec {
-            program: self.spec.program.clone(),
+            program: self
+                .spec
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .program
+                .clone(),
             home: cwd,
         };
         let session = Arc::new(Session::spawn(id, &spec, Some(on_exit))?);
@@ -664,9 +808,16 @@ impl SessionManager {
 
     /// 返回本次结束操作分配的生命周期修订号；不存在或已经移除时返回 None。
     pub fn end(&self, id: u64) -> Option<u64> {
+        self.end_with_status(id).map(|(revision, _)| revision)
+    }
+
+    pub fn end_with_status(&self, id: u64) -> Option<(u64, SessionEndStatus)> {
+        let _end_guard = lock(&self.end_lock);
         let (session, revision) = {
             let mut registry = lock(&self.lifecycle.registry);
-            let entry = registry.sessions.remove(&id)?;
+            let Some(entry) = registry.sessions.remove(&id) else {
+                return registry.ended.get(&id).cloned();
+            };
             let revision = registry.next_revision();
             let _ = self.lifecycle.events.send(SessionLifecycleEvent::Removed {
                 revision,
@@ -674,17 +825,131 @@ impl SessionManager {
             });
             (entry.session, revision)
         };
-        session.end();
-        Some(revision)
+        let status = session.end();
+        lock(&self.lifecycle.registry)
+            .ended
+            .insert(id, (revision, status.clone()));
+        Some((revision, status))
+    }
+
+    pub fn end_all(&self) -> ShutdownReport {
+        let _end_guard = lock(&self.end_lock);
+        let sessions = {
+            let mut registry = lock(&self.lifecycle.registry);
+            let entries = std::mem::take(&mut registry.sessions);
+            let mut selected = Vec::with_capacity(entries.len());
+            for (id, entry) in entries {
+                let revision = registry.next_revision();
+                let _ = self.lifecycle.events.send(SessionLifecycleEvent::Removed {
+                    revision,
+                    session_id: id,
+                });
+                selected.push((id, revision, entry.session));
+            }
+            selected
+        };
+
+        let statuses = std::thread::scope(|scope| {
+            sessions
+                .iter()
+                .map(|(_, _, session)| scope.spawn(move || session.end()))
+                .map(|worker| {
+                    worker.join().unwrap_or_else(|_| SessionEndStatus {
+                        tree_cleanup: "degraded",
+                        residual_count: 1,
+                        detail: Some("终端清理线程异常退出".into()),
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        {
+            let mut registry = lock(&self.lifecycle.registry);
+            for ((id, revision, _), status) in sessions.iter().zip(&statuses) {
+                registry.ended.insert(*id, (*revision, status.clone()));
+            }
+        }
+        ShutdownReport {
+            ended: statuses.len(),
+            degraded: statuses
+                .iter()
+                .filter(|status| status.tree_cleanup == "degraded")
+                .count(),
+            residual_count: statuses.iter().map(|status| status.residual_count).sum(),
+        }
     }
 }
 
-fn remove_session_from_lifecycle(lifecycle: &SessionLifecycle, id: u64) {
+#[cfg(windows)]
+fn windows_cleanup_status(
+    process_job: Option<&Arc<ProcessJob>>,
+    fallback_pid: Option<u32>,
+) -> SessionEndStatus {
+    if let Some(job) = process_job {
+        let report = job.cleanup();
+        SessionEndStatus {
+            tree_cleanup: if report.degraded {
+                "degraded"
+            } else {
+                "complete"
+            },
+            residual_count: report.residual_count,
+            detail: report.detail,
+        }
+    } else if let Some(pid) = fallback_pid {
+        let report = terminate_unmanaged_process_tree(pid);
+        SessionEndStatus {
+            tree_cleanup: "degraded",
+            residual_count: report.residual_count,
+            detail: report.detail,
+        }
+    } else {
+        SessionEndStatus::default()
+    }
+}
+
+#[cfg(windows)]
+fn pty_host_program() -> Result<PathBuf> {
+    let current = std::env::current_exe().context("无法定位 myserver 当前可执行文件")?;
+    let file_name = "myserver-pty-host.exe";
+    let candidates = current
+        .parent()
+        .map(|parent| {
+            vec![
+                parent.join(file_name),
+                parent.parent().unwrap_or(parent).join(file_name),
+            ]
+        })
+        .unwrap_or_default();
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .with_context(|| format!("未找到 {file_name}，请同时构建 myserver-pty-host.exe"))
+}
+
+#[cfg(windows)]
+fn windows_shell_dialect(program: &str) -> &'static str {
+    let name = std::path::Path::new(program)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    if name.eq_ignore_ascii_case("pwsh.exe") {
+        "powershell-7"
+    } else if name.eq_ignore_ascii_case("powershell.exe") {
+        "windows-powershell"
+    } else if name.eq_ignore_ascii_case("bash.exe") {
+        "git-bash"
+    } else {
+        "cmd"
+    }
+}
+
+fn remove_session_from_lifecycle(lifecycle: &SessionLifecycle, id: u64, status: SessionEndStatus) {
     let mut registry = lock(&lifecycle.registry);
     if registry.sessions.remove(&id).is_none() {
         return;
     }
     let revision = registry.next_revision();
+    registry.ended.insert(id, (revision, status));
     let _ = lifecycle.events.send(SessionLifecycleEvent::Removed {
         revision,
         session_id: id,
@@ -713,13 +978,23 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
 
-    #[test]
-    #[cfg(unix)]
-    fn a_desktop_create_request_reuses_its_session_after_reconnect() {
-        let manager = SessionManager::new(ShellSpec {
-            program: "/bin/sh".into(),
+    fn shell_spec() -> ShellSpec {
+        let shell = crate::platform::shell::resolve_shells(None)
+            .selected
+            .expect("the test host must provide a shell");
+        ShellSpec {
+            program: shell.program.to_string_lossy().into_owned(),
             home: std::env::temp_dir(),
-        });
+        }
+    }
+
+    fn exit_command() -> &'static [u8] {
+        if cfg!(windows) { b"exit\r" } else { b"exit\n" }
+    }
+
+    #[test]
+    fn a_desktop_create_request_reuses_its_session_after_reconnect() {
+        let manager = SessionManager::new(shell_spec());
         let first = manager
             .create_for_request("desktop-create-1", std::env::temp_dir())
             .unwrap()
@@ -741,12 +1016,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn duplicate_create_requests_only_publish_one_upsert() {
-        let manager = SessionManager::new(ShellSpec {
-            program: "/bin/sh".into(),
-            home: std::env::temp_dir(),
-        });
+        let manager = SessionManager::new(shell_spec());
         let mut events = manager.subscribe_lifecycle();
         let first = manager
             .create_for_request("same-request", std::env::temp_dir())
@@ -765,17 +1036,16 @@ mod tests {
         let snapshot = manager.snapshot();
         assert_eq!(snapshot.revision, 1);
         assert_eq!(snapshot.sessions.len(), 1);
-        assert_eq!(snapshot.sessions[0].create_request_id.as_deref(), Some("same-request"));
+        assert_eq!(
+            snapshot.sessions[0].create_request_id.as_deref(),
+            Some("same-request")
+        );
         manager.end(first.id());
     }
 
     #[test]
-    #[cfg(unix)]
     fn natural_shell_exit_removes_the_session_and_broadcasts_removal() {
-        let manager = SessionManager::new(ShellSpec {
-            program: "/bin/sh".into(),
-            home: std::env::temp_dir(),
-        });
+        let manager = SessionManager::new(shell_spec());
         let mut events = manager.subscribe_lifecycle();
         let session = manager.create(std::env::temp_dir()).unwrap();
         let id = session.id();
@@ -784,8 +1054,8 @@ mod tests {
             SessionLifecycleEvent::Upsert { revision: 1, .. }
         ));
 
-        // 不经过 SessionManager::end，直接让 shell 自己退出，验证读线程的退出回调路径。
-        session.write(b"exit\n").unwrap();
+        // shell 自行退出时，验证进程监视器的退出回调路径。
+        session.write(exit_command()).unwrap();
         let started = std::time::Instant::now();
         loop {
             match events.try_recv() {
@@ -809,15 +1079,14 @@ mod tests {
         }
         assert!(manager.get(id).is_none());
         assert!(manager.snapshot().sessions.is_empty());
+        let end_report = manager.end_with_status(id).unwrap();
+        assert_eq!(end_report.0, 2);
+        assert_eq!(manager.end_with_status(id), Some(end_report));
     }
 
     #[test]
-    #[cfg(unix)]
     fn session_lifecycle_has_monotonic_revisions_for_create_rename_and_end() {
-        let manager = SessionManager::new(ShellSpec {
-            program: "/bin/sh".into(),
-            home: std::env::temp_dir(),
-        });
+        let manager = SessionManager::new(shell_spec());
         let mut updates = manager.subscribe_lifecycle();
         let session = manager.create(std::env::temp_dir()).unwrap();
         let id = session.id();
@@ -860,6 +1129,312 @@ mod tests {
         );
         assert_eq!(manager.snapshot().revision, 3);
         assert!(manager.snapshot().sessions.is_empty());
+    }
+
+    #[test]
+    fn end_all_removes_sessions_and_reports_tree_cleanup_results() {
+        let manager = SessionManager::new(shell_spec());
+        manager.create(std::env::temp_dir()).unwrap();
+        manager.create(std::env::temp_dir()).unwrap();
+        let report = manager.end_all();
+        assert_eq!(report.ended, 2);
+        assert_eq!(report.degraded, 0);
+        assert_eq!(report.residual_count, 0);
+        assert!(manager.alive_sessions().is_empty());
+    }
+
+    #[test]
+    fn concurrent_end_calls_return_the_same_completed_cleanup_report() {
+        let manager = SessionManager::new(shell_spec());
+        let session = manager.create(std::env::temp_dir()).unwrap();
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let session = Arc::clone(&session);
+                thread::spawn(move || session.end())
+            })
+            .collect();
+        let statuses: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        assert!(statuses.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+
+    // ConPTY and Win32 Job accounting are only available on a real Windows host.
+    #[cfg(windows)]
+    #[test]
+    fn native_conpty_shells_echo_resize_and_clean_their_job_trees() {
+        let resolution = crate::platform::shell::resolve_shells(None);
+        assert!(resolution.selection_available);
+        assert!(
+            resolution
+                .shells
+                .iter()
+                .any(|shell| { shell.dialect == ShellDialect::Cmd })
+        );
+        assert!(
+            resolution
+                .shells
+                .iter()
+                .any(|shell| { shell.dialect == ShellDialect::WindowsPowerShell })
+        );
+
+        for shell in resolution.shells {
+            let manager = SessionManager::new(ShellSpec {
+                program: shell.program.to_string_lossy().into_owned(),
+                home: std::env::temp_dir(),
+            });
+            let session = manager.create(std::env::temp_dir()).unwrap();
+            let job = session
+                .process_job
+                .as_ref()
+                .expect("native Windows sessions must use the named Job Object")
+                .clone();
+            assert!(job.active_processes().unwrap() >= 1);
+            session
+                .set_viewport(1, ViewportPriority::Local, 120, 40)
+                .unwrap();
+
+            let marker = format!("MYSERVER_NATIVE_{}_中文", shell.dialect.as_str());
+            let command = match shell.dialect {
+                ShellDialect::Cmd => format!("chcp 65001>nul & echo {marker}\r"),
+                ShellDialect::WindowsPowerShell | ShellDialect::PowerShell7 => {
+                    format!("Write-Output {marker}\r")
+                }
+                ShellDialect::GitBash => format!("printf '{marker}\\n'\r"),
+                #[cfg(not(windows))]
+                ShellDialect::Posix => unreachable!(),
+            };
+            session.write(command.as_bytes()).unwrap();
+            wait_for_output(&session, &marker);
+
+            if shell.dialect == ShellDialect::Cmd {
+                session.write(b"ping.exe -t 127.0.0.1\r").unwrap();
+                wait_for_output(&session, "Pinging");
+                session.write(&[0x03]).unwrap();
+                session.write(b"echo MYSERVER_AFTER_CTRL_C\r").unwrap();
+                wait_for_output(&session, "MYSERVER_AFTER_CTRL_C");
+
+                session
+                    .write(b"start /b cmd.exe /c ping.exe -n 20 127.0.0.1\r")
+                    .unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while job.active_processes().unwrap_or_default() < 2
+                    && std::time::Instant::now() < deadline
+                {
+                    thread::sleep(std::time::Duration::from_millis(20));
+                }
+                assert!(job.active_processes().unwrap() >= 2);
+            }
+
+            let status = session.end();
+            assert_eq!(status.tree_cleanup, "complete", "{shell:?}: {status:?}");
+            assert_eq!(status.residual_count, 0);
+            assert_eq!(job.active_processes().unwrap(), 0);
+            assert_eq!(session.end(), status);
+        }
+    }
+
+    // This process-tree loop exercises native Job Object accounting, so Linux only runs shared state tests.
+    #[cfg(windows)]
+    #[test]
+    fn native_job_tree_cleanup_succeeds_for_twenty_shell_descendant_cycles() {
+        let command_shell = crate::platform::shell::resolve_shells(None)
+            .shells
+            .into_iter()
+            .find(|shell| shell.dialect == ShellDialect::Cmd)
+            .expect("Windows CI must provide cmd.exe");
+        for _ in 0..20 {
+            let manager = SessionManager::new(ShellSpec {
+                program: command_shell.program.to_string_lossy().into_owned(),
+                home: std::env::temp_dir(),
+            });
+            let session = manager.create(std::env::temp_dir()).unwrap();
+            let job = session.process_job.as_ref().unwrap().clone();
+            session
+                .write(b"start /b cmd.exe /c ping.exe -n 20 127.0.0.1\r")
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while job.active_processes().unwrap_or_default() < 2
+                && std::time::Instant::now() < deadline
+            {
+                thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(job.active_processes().unwrap() >= 2);
+            let status = session.end();
+            assert_eq!(status.tree_cleanup, "complete", "{status:?}");
+            assert_eq!(job.active_processes().unwrap(), 0);
+        }
+    }
+
+    // The host watcher must clean Job members after a shell exits on its own.
+    #[cfg(windows)]
+    #[test]
+    fn native_shell_exit_cleans_its_remaining_job_descendants() {
+        let shell = crate::platform::shell::resolve_shells(None)
+            .shells
+            .into_iter()
+            .find(|shell| shell.dialect == ShellDialect::Cmd)
+            .expect("Windows CI must provide cmd.exe");
+        let manager = SessionManager::new(ShellSpec {
+            program: shell.program.to_string_lossy().into_owned(),
+            home: std::env::temp_dir(),
+        });
+        let session = manager.create(std::env::temp_dir()).unwrap();
+        let job = session.process_job.as_ref().unwrap().clone();
+        session
+            .write(b"start /b cmd.exe /c ping.exe -n 30 127.0.0.1\r")
+            .unwrap();
+        let start_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while job.active_processes().unwrap_or_default() < 2
+            && std::time::Instant::now() < start_deadline
+        {
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(job.active_processes().unwrap() >= 2);
+
+        session.write(b"exit\r").unwrap();
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while job.active_processes().unwrap_or_default() > 0
+            && std::time::Instant::now() < exit_deadline
+        {
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(job.active_processes().unwrap(), 0);
+        let (revision, status) = manager.end_with_status(session.id()).unwrap();
+        assert!(revision >= 2);
+        assert_eq!(status.tree_cleanup, "complete", "{status:?}");
+        assert_eq!(status.residual_count, 0);
+    }
+
+    // Host-crash injection exercises a real Windows ConPTY process and Job Object.
+    #[cfg(windows)]
+    #[test]
+    fn native_host_crash_is_detected_and_terminates_the_job_tree() {
+        let shell = crate::platform::shell::resolve_shells(None)
+            .shells
+            .into_iter()
+            .find(|shell| shell.dialect == ShellDialect::Cmd)
+            .expect("Windows CI must provide cmd.exe");
+        let manager = SessionManager::new(ShellSpec {
+            program: shell.program.to_string_lossy().into_owned(),
+            home: std::env::temp_dir(),
+        });
+        let session = manager.create(std::env::temp_dir()).unwrap();
+        let job = session
+            .process_job
+            .as_ref()
+            .expect("native Windows sessions must use the named Job Object")
+            .clone();
+        let host_pid = job.host_process_id().expect("PTY host process ID");
+        assert!(job.active_processes().unwrap() >= 1);
+
+        let host =
+            unsafe { windows_sys::Win32::System::Threading::OpenProcess(0x0001, 0, host_pid) };
+        assert!(
+            !host.is_null(),
+            "OpenProcess must identify the owned PTY host"
+        );
+        let terminated =
+            unsafe { windows_sys::Win32::System::Threading::TerminateProcess(host, 1) };
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(host) };
+        assert_ne!(terminated, 0, "TerminateProcess must inject the host crash");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while job.active_processes().unwrap_or_default() > 0 && std::time::Instant::now() < deadline
+        {
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(job.active_processes().unwrap(), 0);
+        let status = session.end();
+        assert_eq!(status.tree_cleanup, "complete", "{status:?}");
+        assert_eq!(status.residual_count, 0);
+    }
+
+    // The host must clean Job members when its independently monitored server exits.
+    #[cfg(windows)]
+    #[test]
+    fn native_host_cleans_shell_descendants_after_server_exit() {
+        let shell = crate::platform::shell::resolve_shells(None)
+            .shells
+            .into_iter()
+            .find(|shell| shell.dialect == ShellDialect::Cmd)
+            .expect("Windows CI must provide cmd.exe");
+        let mut server = std::process::Command::new("ping.exe")
+            .args(["-t", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("Windows CI must provide ping.exe");
+        let pty = native_pty_system()
+            .openpty(PtySize {
+                rows: INITIAL_ROWS,
+                cols: INITIAL_COLS,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut job = ProcessJob::create(90001).unwrap();
+        let mut command = CommandBuilder::new(pty_host_program().unwrap());
+        command.env("MYSERVER_PTY_HOST_JOB", job.job_name());
+        command.env("MYSERVER_PTY_HOST_PIPE", job.pipe_name());
+        command.env("MYSERVER_PTY_HOST_TOKEN", job.token());
+        command.env("MYSERVER_PTY_HOST_SERVER_PID", server.id().to_string());
+        command.env("MYSERVER_PTY_HOST_SHELL", &shell.program);
+        command.env("MYSERVER_PTY_HOST_DIALECT", "cmd");
+        command.env("MYSERVER_PTY_HOST_CWD", std::env::temp_dir());
+        command.cwd(std::env::temp_dir());
+        let mut host = pty.slave.spawn_command(command).unwrap();
+        drop(pty.slave);
+        job.host_pid(host.process_id());
+        job.complete_handshake().unwrap();
+
+        let mut writer = pty.master.take_writer().unwrap();
+        writer
+            .write_all(b"start /b ping.exe -t 127.0.0.1\r")
+            .unwrap();
+        let descendant_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while job.active_processes().unwrap_or_default() < 2
+            && std::time::Instant::now() < descendant_deadline
+        {
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(job.active_processes().unwrap() >= 2);
+
+        server.kill().unwrap();
+        server.wait().unwrap();
+        let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while job.active_processes().unwrap_or_default() > 0
+            && std::time::Instant::now() < cleanup_deadline
+        {
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(job.active_processes().unwrap(), 0);
+        drop(writer);
+        host.wait().unwrap();
+        let report = job.cleanup();
+        assert!(!report.degraded, "{report:?}");
+        assert_eq!(report.residual_count, 0);
+    }
+
+    // This helper inspects native shell output after ConPTY starts each Windows shell.
+    #[cfg(windows)]
+    fn wait_for_output(session: &Session, marker: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let found = lock(&session.history)
+                .chunks
+                .iter()
+                .any(|chunk| String::from_utf8_lossy(&chunk.data).contains(marker));
+            if found {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!(
+            "shell {} did not emit {marker}",
+            session.shell_dialect.as_str()
+        );
     }
 
     #[test]

@@ -50,6 +50,7 @@ pub struct Runtime {
     pub pairing: PairingManager,
     pub sessions: Arc<SessionManager>,
     pub home: PathBuf,
+    project_roots: RwLock<Vec<PathBuf>>,
     pub config_dir: PathBuf,
     pub tls: Option<Arc<TlsMaterial>>,
     pub local_transport: Transport,
@@ -60,8 +61,22 @@ pub struct Runtime {
     pub dev_port: u16,
     pub lan_port: u16,
     pub web_root: PathBuf,
+    shutdown_tx: watch::Sender<bool>,
     open_projects: RwLock<Vec<OpenProject>>,
     connected_devices: StdMutex<HashMap<ConnectedDeviceKey, usize>>,
+}
+
+pub struct RuntimeConfig {
+    pub pairing: PairingManager,
+    pub sessions: Arc<SessionManager>,
+    pub home: PathBuf,
+    pub config_dir: PathBuf,
+    pub tls: Option<Arc<TlsMaterial>>,
+    pub local_transport: Transport,
+    pub lan_transport: Transport,
+    pub local_port: u16,
+    pub dev_port: u16,
+    pub web_root: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,22 +184,25 @@ impl LanRuntime {
 }
 
 impl Runtime {
-    pub fn new(
-        pairing: PairingManager,
-        sessions: Arc<SessionManager>,
-        home: PathBuf,
-        config_dir: PathBuf,
-        tls: Option<Arc<TlsMaterial>>,
-        local_transport: Transport,
-        lan_transport: Transport,
-        local_port: u16,
-        dev_port: u16,
-        web_root: PathBuf,
-    ) -> Self {
+    pub fn new(config: RuntimeConfig) -> Self {
+        let (shutdown_tx, _) = watch::channel(false);
+        let RuntimeConfig {
+            pairing,
+            sessions,
+            home,
+            config_dir,
+            tls,
+            local_transport,
+            lan_transport,
+            local_port,
+            dev_port,
+            web_root,
+        } = config;
         Self {
             pairing,
             sessions,
             home,
+            project_roots: RwLock::new(Vec::new()),
             config_dir,
             tls,
             local_transport,
@@ -205,6 +223,7 @@ impl Runtime {
                 .and_then(|value| value.parse::<u16>().ok())
                 .unwrap_or(LAN_PORT),
             web_root,
+            shutdown_tx,
             open_projects: RwLock::new(Vec::new()),
             connected_devices: StdMutex::new(HashMap::new()),
         }
@@ -215,6 +234,14 @@ impl Runtime {
             EndpointKind::Local => self.local_transport,
             EndpointKind::Lan | EndpointKind::Public => self.lan_transport,
         }
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown_tx.send_replace(true);
+    }
+
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 
     /// 本机工作台同步当前打开的项目文件夹，供远程页按项目浏览并新建终端。
@@ -231,6 +258,51 @@ impl Runtime {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    pub fn replace_project_roots(&self, roots: Vec<PathBuf>) {
+        *self
+            .project_roots
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = roots;
+    }
+
+    pub fn project_roots(&self) -> Vec<PathBuf> {
+        let roots = self
+            .project_roots
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::iter::once(self.home.clone())
+            .chain(roots.iter().cloned())
+            .collect()
+    }
+
+    pub fn is_local_project_path(&self, path: &Path) -> bool {
+        if cfg!(windows) {
+            let Some(text) = path.to_str() else {
+                return false;
+            };
+            let normalized = text.replace('/', "\\").to_ascii_lowercase();
+            if normalized.starts_with("\\\\.\\")
+                || normalized.starts_with(r"\\?\globalroot")
+                || crate::platform::windows_path::is_git_metadata_path(path)
+            {
+                return false;
+            }
+        }
+        self.project_roots().iter().any(|root| {
+            let Ok(root) = dunce::canonicalize(root) else {
+                return false;
+            };
+            #[cfg(windows)]
+            {
+                crate::platform::windows_path::contains(&root, path)
+            }
+            #[cfg(not(windows))]
+            {
+                path.starts_with(root)
+            }
+        })
     }
 
     pub fn is_open_project(&self, path: &Path) -> bool {

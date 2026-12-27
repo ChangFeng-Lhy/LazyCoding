@@ -21,6 +21,16 @@ function deviceKind(value: unknown): DeviceKind {
   return value === 'phone' || value === 'tablet' ? value : 'computer'
 }
 
+function isPrivateIpv4(value: string) {
+  const parts = value.split('.')
+  if (parts.length !== 4 || parts.some(part => !/^\d{1,3}$/.test(part))) return false
+  const octets = parts.map(Number)
+  if (octets.some(octet => octet < 0 || octet > 255)) return false
+  return octets[0] === 10
+    || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31)
+    || (octets[0] === 192 && octets[1] === 168)
+}
+
 export function normalizeLanAddresses(value: unknown): LanAddress[] {
   if (!Array.isArray(value)) return []
   const seen = new Set<string>()
@@ -28,7 +38,17 @@ export function normalizeLanAddresses(value: unknown): LanAddress[] {
   for (const item of value) {
     if (!item || typeof item !== 'object') continue
     const record = item as { interface?: unknown; url?: unknown }
-    if (typeof record.url !== 'string' || !/^https?:\/\//i.test(record.url) || seen.has(record.url)) continue
+    if (typeof record.url !== 'string' || seen.has(record.url)) continue
+    let parsed: URL
+    try {
+      parsed = new URL(record.url)
+    } catch {
+      continue
+    }
+    if (!['http:', 'https:'].includes(parsed.protocol)
+      || parsed.username
+      || parsed.password
+      || !isPrivateIpv4(parsed.hostname)) continue
     seen.add(record.url)
     addresses.push({
       interface: typeof record.interface === 'string' ? record.interface : '',
@@ -45,7 +65,7 @@ export function normalizeConnectedDevices(value: unknown): ConnectedLanDevice[] 
   for (const item of value) {
     if (!item || typeof item !== 'object') continue
     const record = item as { kind?: unknown; address?: unknown }
-    if (typeof record.address !== 'string' || !record.address.trim()) continue
+    if (typeof record.address !== 'string' || !isPrivateIpv4(record.address.trim())) continue
     const kind = deviceKind(record.kind)
     const address = record.address.trim()
     const key = `${kind}:${address}`

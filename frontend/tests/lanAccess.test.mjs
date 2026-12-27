@@ -12,6 +12,9 @@ test('LAN addresses keep only reachable HTTP(S) URLs and remove duplicates', () 
   assert.deepEqual(normalizeLanAddresses([
     { interface: 'en0', url: 'https://192.168.1.8:3443/remote' },
     { interface: 'en0 duplicate', url: 'https://192.168.1.8:3443/remote' },
+    { interface: 'ipv6', url: 'https://[fd00::8]:3443/remote' },
+    { interface: 'public', url: 'https://203.0.113.8:3443/remote' },
+    { interface: 'loopback', url: 'http://127.0.0.1:3443/remote' },
     { interface: 'bad', url: 'javascript:alert(1)' },
     null,
   ]), [{ interface: 'en0', url: 'https://192.168.1.8:3443/remote' }])
@@ -20,6 +23,7 @@ test('LAN addresses keep only reachable HTTP(S) URLs and remove duplicates', () 
 test('connected LAN devices use known device labels and collapse duplicate addresses', () => {
   const devices = normalizeConnectedDevices([
     { kind: 'phone', address: '192.168.1.20' },
+    { kind: 'phone', address: 'fd00::20' },
     { kind: 'phone', address: '192.168.1.20' },
     { kind: 'tablet', address: '192.168.1.21' },
     { kind: 'other', address: '192.168.1.22' },

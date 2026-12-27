@@ -1,0 +1,154 @@
+name: Windows native execution matrix
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-msvc:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Configure native Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable
+
+      - name: Require Git for Windows and record runner capabilities
+        shell: pwsh
+        run: |
+          $git = Get-Command git.exe -ErrorAction Stop
+          $gitRoot = Split-Path -Parent (Split-Path -Parent $git.Source)
+          $gitCmd = Join-Path $gitRoot 'cmd'
+          if (-not (Test-Path (Join-Path $gitCmd 'git.exe') -PathType Leaf)) {
+            throw "Git runner dependency is incomplete at $gitRoot"
+          }
+          $gitCmd | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $report = Join-Path $env:RUNNER_TEMP 'windows-native-environment.txt'
+          @(
+            "OS=$([System.Environment]::OSVersion.VersionString)"
+            "OSBuild=$([System.Environment]::OSVersion.Version.Build)"
+            "Git=$(& $git.Source --version)"
+            "GitRoot=$gitRoot"
+            "GitBash=$((Test-Path (Join-Path $gitRoot 'bin/bash.exe')) -and (Test-Path (Join-Path $gitRoot 'git-bash.exe')))"
+            "RustHost=$((rustc -Vv | Select-String '^host:').Line)"
+            "Node=$(node --version)"
+            "Npm=$(npm --version)"
+          ) | Set-Content -Path $report -Encoding utf8
+
+      - name: Install frontend dependencies
+        run: npm ci
+        working-directory: frontend
+
+      - name: Check Rust formatting and lint
+        shell: pwsh
+        run: |
+          cargo fmt --all --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build both native executables
+        run: cargo build --bins
+
+      - name: Build release executables
+        run: cargo build --release --bins
+
+      - name: Check native artifacts
+        shell: pwsh
+        run: |
+          foreach ($artifact in @(
+            'target/debug/myserver.exe',
+            'target/debug/myserver-pty-host.exe',
+            'target/release/myserver.exe',
+            'target/release/myserver-pty-host.exe'
+          )) {
+            if (-not (Test-Path $artifact -PathType Leaf)) { throw "Missing Windows artifact $artifact" }
+          }
+
+      - name: Run native Rust tests
+        run: cargo test --all-targets
+
+      - name: Run frontend tests and production build
+        shell: pwsh
+        run: |
+          npm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        working-directory: frontend
+
+      - name: Run Chromium session and Windows clipboard browser e2e
+        shell: pwsh
+        run: |
+          $chrome = Join-Path $env:ProgramFiles 'Microsoft/Edge/Application/msedge.exe'
+          if (Test-Path $chrome -PathType Leaf) { "CHROME_PATH=$chrome" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append }
+          $env:MYSERVER_E2E_SKIP_BUILD = '1'
+          $env:MYSERVER_E2E_OUTPUT = 'windows-native-e2e.json'
+          npm run test:e2e
+        working-directory: frontend
+
+      - name: Run native TLS, shell discovery, project path and shutdown probe
+        shell: pwsh
+        run: .\scripts\windows-native-probe.ps1 -SkipBuild
+
+      - name: Upload Windows native evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-native-evidence
+          path: |
+            ${{ runner.temp }}/windows-native-environment.txt
+            frontend/windows-native-e2e.json
+          if-no-files-found: ignore
+
+  linux-cross-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnullvm
+          components: clippy, rustfmt
+
+      - name: Install Git and frontend dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git mingw-w64
+          npm ci
+        working-directory: frontend
+
+      - name: Run Linux Rust and Windows cross checks
+        run: |
+          cargo fmt --all --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --all-targets
+          cargo check --all-targets --target x86_64-pc-windows-gnullvm
+
+      - name: Run frontend tests and build
+        run: |
+          npm test
+          npm run build
+        working-directory: frontend

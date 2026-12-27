@@ -5,6 +5,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(windows)]
+use std::process::Command;
+
 use anyhow::{Context, Result, anyhow};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -50,6 +53,8 @@ impl TlsMaterial {
             }
             _ => create_ca(&ca_cert_path, &ca_key_path)?.0,
         };
+
+        protect_private_file(&ca_key_path)?;
 
         let material = Self {
             identity_dir,
@@ -178,9 +183,11 @@ fn subject_alt_names(lan_ips: &[IpAddr]) -> Result<Vec<SanType>> {
                 .map_err(|_| anyhow!("无法构造 localhost SAN"))?,
         ),
         SanType::IpAddress(IpAddr::from([127, 0, 0, 1])),
-        SanType::IpAddress(IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1])),
     ];
     for ip in lan_ips {
+        if !matches!(ip, IpAddr::V4(_)) {
+            continue;
+        }
         if !names
             .iter()
             .any(|name| matches!(name, SanType::IpAddress(existing) if existing == ip))
@@ -216,6 +223,8 @@ fn create_private_dir(path: &Path) -> Result<()> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))
             .with_context(|| format!("无法设置目录权限 {}", path.display()))?;
     }
+    #[cfg(windows)]
+    protect_windows_acl(path, true)?;
     Ok(())
 }
 
@@ -228,29 +237,129 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
 }
 
 fn write_file(path: &Path, contents: &[u8], private: bool) -> Result<()> {
+    let suffix = getrandom::u64().unwrap_or_else(|_| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64
+    });
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("目标文件路径无效：{}", path.display()))?;
+    let temporary = path.with_file_name(format!(
+        ".{}.tmp-{}-{suffix:016x}",
+        file_name.to_string_lossy(),
+        std::process::id()
+    ));
     let mut options = OpenOptions::new();
-    options.create(true).truncate(true).write(true);
+    options.create_new(true).write(true);
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     let mut file = options
-        .open(path)
-        .with_context(|| format!("无法写入 {}", path.display()))?;
-    file.write_all(contents)
-        .with_context(|| format!("无法写入 {}", path.display()))?;
-    file.sync_all().ok();
+        .open(&temporary)
+        .with_context(|| format!("无法创建临时证书文件 {}", temporary.display()))?;
+    if let Err(error) = file.write_all(contents).and_then(|_| file.sync_all()) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error).with_context(|| format!("无法写入 {}", temporary.display()));
+    }
+    drop(file);
+    #[cfg(windows)]
+    if private && let Err(error) = protect_windows_acl(&temporary, false) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error).with_context(|| format!("无法原子替换 {}", path.display()));
+    }
 
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    } else {
-        let _ = private;
     }
-    #[cfg(not(unix))]
-    let _ = private;
+    Ok(())
+}
+
+fn protect_private_file(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    protect_windows_acl(path, false)?;
+    #[cfg(not(windows))]
+    let _ = path;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn protect_windows_acl(path: &Path, directory: bool) -> Result<()> {
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let system32 = system_root.join("System32");
+    let whoami = Command::new(system32.join("whoami.exe"))
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .context("无法读取当前 Windows 用户 SID")?;
+    if !whoami.status.success() {
+        anyhow::bail!("whoami.exe 无法读取当前 Windows 用户 SID");
+    }
+    let sid = String::from_utf8_lossy(&whoami.stdout)
+        .trim()
+        .rsplit(',')
+        .next()
+        .unwrap_or_default()
+        .trim_matches('"')
+        .to_string();
+    if !sid.starts_with("S-1-") {
+        anyhow::bail!("whoami.exe 未返回有效 Windows 用户 SID");
+    }
+
+    let permission = if directory { "(OI)(CI)F" } else { "(F)" };
+    let grants = [
+        format!("*{sid}:{permission}"),
+        format!("*S-1-5-18:{permission}"),
+        format!("*S-1-5-32-544:{permission}"),
+    ];
+    let icacls = system32.join("icacls.exe");
+    let reset = Command::new(&icacls)
+        .arg(path)
+        .arg("/reset")
+        .output()
+        .with_context(|| format!("无法重置私有 Windows ACL：{}", path.display()))?;
+    if !reset.status.success() {
+        let detail = String::from_utf8_lossy(&reset.stderr).trim().to_string();
+        anyhow::bail!(
+            "无法重置私有 Windows ACL：{}，{}",
+            path.display(),
+            if detail.is_empty() {
+                String::from_utf8_lossy(&reset.stdout).trim().to_string()
+            } else {
+                detail
+            }
+        );
+    }
+
+    let output = Command::new(icacls)
+        .arg(path)
+        .arg("/inheritance:r")
+        .arg("/grant:r")
+        .args(grants)
+        .output()
+        .with_context(|| format!("无法设置私有 Windows ACL：{}", path.display()))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        anyhow::bail!(
+            "无法设置私有 Windows ACL：{}，{}",
+            path.display(),
+            if detail.is_empty() {
+                String::from_utf8_lossy(&output.stdout).trim().to_string()
+            } else {
+                detail
+            }
+        );
+    }
     Ok(())
 }
 
@@ -276,5 +385,19 @@ mod tests {
         assert!(second.ca_fingerprint == material.ca_fingerprint);
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn server_san_filter_never_adds_ipv6_addresses() {
+        let sans = subject_alt_names(&["fd00::12".parse().unwrap()]).unwrap();
+        assert!(sans.iter().any(|name| matches!(
+            name,
+            SanType::IpAddress(IpAddr::V4(address)) if address.is_loopback()
+        )));
+        assert!(
+            !sans
+                .iter()
+                .any(|name| matches!(name, SanType::IpAddress(IpAddr::V6(_))))
+        );
     }
 }

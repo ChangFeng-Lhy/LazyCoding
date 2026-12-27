@@ -29,7 +29,14 @@ function freePort() {
 }
 
 function commandPath() {
+  const windowsCandidates = process.platform === 'win32' ? [
+    process.env.CHROME_PATH,
+    process.env.ProgramFiles && join(process.env.ProgramFiles, 'Google/Chrome/Application/chrome.exe'),
+    process.env.ProgramFiles && join(process.env.ProgramFiles, 'Microsoft/Edge/Application/msedge.exe'),
+    process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'Google/Chrome/Application/chrome.exe'),
+  ] : []
   const candidates = [
+    ...windowsCandidates,
     process.env.CHROME_PATH,
     '/home/lihy/.local/bin/chromium',
     '/usr/bin/chromium',
@@ -38,10 +45,68 @@ function commandPath() {
   ].filter(Boolean)
   for (const candidate of candidates) {
     if (candidate.startsWith('/') && existsSync(candidate)) return candidate
-    const result = spawnSync('which', [candidate], { encoding: 'utf8' })
+    const result = spawnSync(process.platform === 'win32' ? 'where.exe' : 'which', [candidate], { encoding: 'utf8' })
     if (result.status === 0 && result.stdout.trim()) return result.stdout.trim()
   }
   throw new Error('未找到 Chromium；可通过 CHROME_PATH 指定浏览器路径。')
+}
+
+const terminalInputRecorder = `(() => {
+  if (window.__myserverInputRecorderInstalled) return
+  window.__myserverInputRecorderInstalled = true
+  window.__myserverTerminalInputs = []
+  const originalSend = WebSocket.prototype.send
+  WebSocket.prototype.send = function (data) {
+    if (typeof data === 'string') {
+      try {
+        const message = JSON.parse(data)
+        if (message.type === 'input') window.__myserverTerminalInputs.push(message.data)
+      } catch {}
+    }
+    return originalSend.call(this, data)
+  }
+})()`
+
+async function pressChord(page, key, code, virtualKey, modifiers) {
+  const parameters = {
+    key,
+    code,
+    windowsVirtualKeyCode: virtualKey,
+    nativeVirtualKeyCode: virtualKey,
+    modifiers,
+  }
+  await page.cdp.send('Input.dispatchKeyEvent', { ...parameters, type: 'rawKeyDown' })
+  await page.cdp.send('Input.dispatchKeyEvent', { ...parameters, type: 'keyUp' })
+}
+
+async function selectTerminalMarker(page, marker) {
+  const target = await evaluate(page, `(() => {
+    const row = Array.from(document.querySelectorAll('.xterm-rows > div'))
+      .find(candidate => candidate.textContent?.includes(${JSON.stringify(marker)}))
+    if (!row) return null
+    const text = row.textContent || ''
+    const start = text.indexOf(${JSON.stringify(marker)})
+    const rect = row.getBoundingClientRect()
+    const style = getComputedStyle(row)
+    const canvas = document.createElement('canvas')
+    const context = canvas.getContext('2d')
+    context.font = style.font
+    const cellWidth = context.measureText('M').width
+    return { left: rect.left + 4 + start * cellWidth, top: rect.top + rect.height / 2, width: cellWidth * ${marker.length} }
+  })()`)
+  assert.ok(target, `终端中未出现可选择的文本 ${marker}`)
+  await page.cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved', x: target.left, y: target.top,
+  })
+  await page.cdp.send('Input.dispatchMouseEvent', {
+    type: 'mousePressed', x: target.left, y: target.top, button: 'left', buttons: 1, clickCount: 1,
+  })
+  await page.cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved', x: target.left + target.width, y: target.top, button: 'left', buttons: 1,
+  })
+  await page.cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseReleased', x: target.left + target.width, y: target.top, button: 'left', buttons: 0,
+  })
 }
 
 function run(command, args, options) {
@@ -319,11 +384,12 @@ function parseSentCreateRequest(page) {
 }
 
 const browserPath = commandPath()
+const serverExecutable = join(workspace, 'target/debug', process.platform === 'win32' ? 'myserver.exe' : 'myserver')
 if (!skipBuild) {
-  run('cargo', ['build'], { cwd: workspace })
+  run('cargo', ['build', '--bins'], { cwd: workspace })
   run('npm', ['run', 'build'], { cwd: frontendDir })
 }
-assert.ok(existsSync(join(workspace, 'target/debug/myserver')), '请先构建 Rust 服务')
+assert.ok(existsSync(serverExecutable), '请先构建 Rust 服务')
 assert.ok(existsSync(join(frontendDir, 'dist/index.html')), '请先构建前端')
 
 const localPort = await freePort()
@@ -342,8 +408,9 @@ const result = {
 
 let server
 let chrome
+let localToken
 try {
-  server = spawn(join(workspace, 'target/debug/myserver'), [
+  server = spawn(serverExecutable, [
     '--http',
     '--listen', `127.0.0.1:${localPort}`,
     '--web-root', join(frontendDir, 'dist'),
@@ -391,7 +458,7 @@ try {
   const localTab1 = await newPage(
     debugPort,
     `http://127.0.0.1:${localPort}/`,
-    { initScripts: [trackWebSocketsScript, localSeed] },
+    { initScripts: [terminalInputRecorder, trackWebSocketsScript, localSeed] },
   )
   await waitFor(localTab1, `document.querySelectorAll('.term-item').length === 1`)
   await waitFor(localTab1, `!!sessionStorage.getItem('myserver.session-token')`)
@@ -399,7 +466,52 @@ try {
   await waitFor(localTab1, `document.querySelector('.terminal-status')?.textContent?.includes('PTY 已就绪')`)
   await sleep(250)
 
-  const localToken = await evaluate(localTab1, `sessionStorage.getItem('myserver.session-token')`)
+  localToken = await evaluate(localTab1, `sessionStorage.getItem('myserver.session-token')`)
+  if (process.platform === 'win32') {
+    const ready = parseLifecycleFrames(localTab1)
+      .map(frame => frame.message)
+      .find(message => message.type === 'ready' && message.sessionId === 1)
+    assert.equal(ready?.pty?.backend, 'conpty', 'Windows sessions must report the ConPTY backend')
+    if (ready.pty.buildNumber !== undefined) {
+      assert.ok(Number.isSafeInteger(ready.pty.buildNumber) && ready.pty.buildNumber > 0)
+    }
+    result.checks.windowsPtyReady = ready.pty
+
+    await localTab1.cdp.send('Browser.grantPermissions', {
+      origin: `http://127.0.0.1:${localPort}`,
+      permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'],
+    })
+    await evaluate(localTab1, `document.querySelector('.xterm-helper-textarea')?.focus()`)
+
+    const ctrlVPaste = 'echo MYSERVER_CLIPBOARD_CTRL_V\r'
+    await evaluate(localTab1, `navigator.clipboard.writeText(${JSON.stringify(ctrlVPaste)})`)
+    let inputCount = await evaluate(localTab1, 'window.__myserverTerminalInputs.length')
+    await pressChord(localTab1, 'v', 'KeyV', 86, 2)
+    await waitFor(localTab1, `window.__myserverTerminalInputs.length > ${inputCount}`)
+    let inputText = await evaluate(localTab1, `window.__myserverTerminalInputs.slice(${inputCount}).join('')`)
+    assert.equal(inputText.split('MYSERVER_CLIPBOARD_CTRL_V').length - 1, 1, 'Ctrl+V must paste once')
+    await waitFor(localTab1, `Array.from(document.querySelectorAll('.xterm-rows > div')).some(row => row.textContent?.includes('MYSERVER_CLIPBOARD_CTRL_V'))`)
+
+    inputCount = await evaluate(localTab1, 'window.__myserverTerminalInputs.length')
+    await pressChord(localTab1, 'c', 'KeyC', 67, 2)
+    await waitFor(localTab1, `window.__myserverTerminalInputs.slice(${inputCount}).join('').includes('\\u0003')`)
+
+    const shiftInsertPaste = 'echo MYSERVER_CLIPBOARD_SHIFT_INSERT\r'
+    await evaluate(localTab1, `navigator.clipboard.writeText(${JSON.stringify(shiftInsertPaste)})`)
+    inputCount = await evaluate(localTab1, 'window.__myserverTerminalInputs.length')
+    await pressChord(localTab1, 'Insert', 'Insert', 45, 8)
+    await waitFor(localTab1, `window.__myserverTerminalInputs.length > ${inputCount}`)
+    inputText = await evaluate(localTab1, `window.__myserverTerminalInputs.slice(${inputCount}).join('')`)
+    assert.equal(inputText.split('MYSERVER_CLIPBOARD_SHIFT_INSERT').length - 1, 1, 'Shift+Insert must paste once')
+    await waitFor(localTab1, `Array.from(document.querySelectorAll('.xterm-rows > div')).some(row => row.textContent?.includes('MYSERVER_CLIPBOARD_SHIFT_INSERT'))`)
+
+    await selectTerminalMarker(localTab1, 'MYSERVER_CLIPBOARD_SHIFT_INSERT')
+    inputCount = await evaluate(localTab1, 'window.__myserverTerminalInputs.length')
+    await pressChord(localTab1, 'Insert', 'Insert', 45, 2)
+    await waitFor(localTab1, `navigator.clipboard.readText().then(value => value.includes('MYSERVER_CLIPBOARD_SHIFT_INSERT'))`)
+    assert.equal(await evaluate(localTab1, 'window.__myserverTerminalInputs.length'), inputCount, 'Ctrl+Insert must copy without sending terminal input')
+    result.checks.windowsTerminalClipboard = ['Ctrl+V', 'Ctrl+C', 'Ctrl+Insert', 'Shift+Insert']
+  }
   await evaluate(localTab1, `(async () => {
     await fetch('/api/local/projects', {
       method: 'POST',
@@ -649,6 +761,18 @@ try {
   console.log(json)
 } finally {
   try { chrome?.kill('SIGTERM') } catch {}
+  if (server && localToken) {
+    try {
+      await fetch(`http://127.0.0.1:${localPort}/api/local/shutdown`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${localToken}` },
+      })
+      await Promise.race([
+        new Promise(resolveExit => server.once('exit', resolveExit)),
+        sleep(6000),
+      ])
+    } catch {}
+  }
   try { server?.kill('SIGTERM') } catch {}
   await sleep(250)
   await rm(profileDir, { recursive: true, force: true }).catch(() => {})

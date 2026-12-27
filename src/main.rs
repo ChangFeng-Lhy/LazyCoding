@@ -1,5 +1,6 @@
 mod git;
 mod pairing;
+mod platform;
 mod public_access;
 mod session;
 mod state;
@@ -46,7 +47,7 @@ use crate::{
     pairing::{ClientRole, PairError, PairingManager, generate_pin},
     public_access::PublicAccessConfig,
     session::{SessionManager, ShellSpec},
-    state::{AppState, EndpointKind, OpenProject, Runtime, Transport},
+    state::{AppState, EndpointKind, OpenProject, Runtime, RuntimeConfig, Transport},
     tls::TlsMaterial,
     ws::{session_events_handler, websocket_handler},
 };
@@ -74,6 +75,10 @@ struct SavedSettings {
     lan_enabled: bool,
     #[serde(rename = "publicAccess", default)]
     public_access: PublicAccessConfig,
+    #[serde(rename = "shellId", default)]
+    shell_id: Option<String>,
+    #[serde(rename = "projectRoots", default)]
+    project_roots: Vec<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -127,6 +132,21 @@ struct SessionEndRequest {
     session_id: u64,
 }
 
+#[derive(Deserialize)]
+struct ProjectRootRequest {
+    path: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct ProjectPathRequest {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct ShellSelectionRequest {
+    id: String,
+}
+
 const MAX_SESSION_LABEL_CHARS: usize = 120;
 const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
@@ -137,25 +157,25 @@ async fn main() -> Result<()> {
     let listen = args
         .listen
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 3000)));
-    if !listen.ip().is_loopback() {
-        anyhow::bail!("本机工作台只允许监听回环地址；请在设置中开启局域网访问");
+    if !matches!(listen.ip(), IpAddr::V4(ip) if ip.is_loopback()) {
+        anyhow::bail!("本机工作台只允许监听 IPv4 回环地址；IPv6 不受支持");
     }
 
     let home = resolve_home()?;
-    let shell = default_shell();
+    let config_dir = tls::config_dir()?;
+    let saved_settings = load_settings(&config_dir);
+    let shell = default_shell(saved_settings.shell_id.as_deref())?;
     let sessions = Arc::new(SessionManager::new(ShellSpec {
-        program: shell,
+        program: shell.program.to_string_lossy().into_owned(),
         home: home.clone(),
     }));
 
-    let config_dir = tls::config_dir()?;
-    let saved_settings = load_settings(&config_dir);
-    let lan_ips = lan_addresses();
+    let lan_ips = lan_usable_addresses();
     let force_http = args.http || env_flag("MYSERVER_HTTP");
     let local_https = !force_http && (args.https || env_flag("MYSERVER_HTTPS"));
     // 本机回环默认 HTTP：自签证书每次都会让浏览器停在“继续前往”警告页。
     // 局域网入口仍默认 HTTPS / WSS，只有 --http 或 MYSERVER_HTTP=1 才会退回明文。
-    let local_transport = if local_https {
+    let mut local_transport = if local_https {
         Transport::Https
     } else {
         Transport::Http
@@ -165,11 +185,29 @@ async fn main() -> Result<()> {
     } else {
         Transport::Https
     };
-    let tls_material = if local_transport.is_https() || lan_transport.is_https() {
-        Some(Arc::new(TlsMaterial::load_or_create(
+    let tls_material = if local_transport.is_https() {
+        match TlsMaterial::load_or_create(
             &config_dir,
             &lan_ips.iter().map(|(_, ip)| *ip).collect::<Vec<_>>(),
-        )?))
+        ) {
+            Ok(material) => Some(Arc::new(material)),
+            Err(error) => {
+                eprintln!("本机 HTTPS 暂不可用，继续提供仅绑定回环地址的 HTTP 终端：{error:#}");
+                local_transport = Transport::Http;
+                None
+            }
+        }
+    } else if lan_transport.is_https() {
+        match TlsMaterial::load_or_create(
+            &config_dir,
+            &lan_ips.iter().map(|(_, ip)| *ip).collect::<Vec<_>>(),
+        ) {
+            Ok(material) => Some(Arc::new(material)),
+            Err(error) => {
+                eprintln!("局域网 HTTPS 暂不可用，保留本机终端：{error:#}");
+                None
+            }
+        }
     } else {
         None
     };
@@ -184,20 +222,30 @@ async fn main() -> Result<()> {
         .ok()
         .and_then(|value| value.parse::<u16>().ok())
         .unwrap_or(8888);
-    let runtime = Arc::new(Runtime::new(
+    let runtime = Arc::new(Runtime::new(RuntimeConfig {
         pairing,
         sessions,
         home,
-        config_dir.clone(),
-        tls_material.as_ref().map(Arc::clone),
+        config_dir: config_dir.clone(),
+        tls: tls_material.as_ref().map(Arc::clone),
         local_transport,
         lan_transport,
-        local_address.port(),
+        local_port: local_address.port(),
         dev_port,
-        args.web_root.clone(),
-    ));
+        web_root: args.web_root.clone(),
+    }));
+    runtime.replace_project_roots(
+        saved_settings
+            .project_roots
+            .iter()
+            .filter_map(|root| dunce::canonicalize(root).ok())
+            .filter(|root| root.is_dir() && !platform::windows_path::is_git_metadata_path(root))
+            .collect(),
+    );
+    runtime
+        .public
+        .load_config(saved_settings.public_access.clone());
 
-    runtime.public.load_config(saved_settings.public_access.clone());
     if !args.web_root.is_dir() {
         eprintln!(
             "提示：未找到前端构建目录 {}，请先在 frontend 中运行 npm run build",
@@ -205,18 +253,21 @@ async fn main() -> Result<()> {
         );
     }
 
-    if saved_settings.lan_enabled {
-        if let Err(error) = start_lan_server(&runtime).await {
-            eprintln!("无法恢复局域网监听：{error:#}");
-            let _ = save_settings(
-                &config_dir,
-                &SavedSettings {
-                    lan_enabled: false,
-                    public_access: saved_settings.public_access.clone(),
-                },
-            );
-        }
+    if saved_settings.lan_enabled
+        && let Err(error) = start_lan_server(&runtime).await
+    {
+        eprintln!("无法恢复局域网监听：{error:#}");
+        let _ = save_settings(
+            &config_dir,
+            &SavedSettings {
+                lan_enabled: false,
+                public_access: saved_settings.public_access.clone(),
+                shell_id: saved_settings.shell_id.clone(),
+                project_roots: saved_settings.project_roots.clone(),
+            },
+        );
     }
+    let lan_address_monitor = tokio::spawn(monitor_lan_addresses(Arc::clone(&runtime)));
 
     println!("本机工作台：{}://{local_address}", local_transport.scheme());
     println!("配对 PIN：{pin}");
@@ -274,17 +325,53 @@ async fn main() -> Result<()> {
         })
     };
 
-    tokio::select! {
-        result = serve_task => {
-            result??;
-        }
-        _ = tokio::signal::ctrl_c() => {
-            stop_lan_server(&runtime).await;
-            local_handle.shutdown();
-        }
+    let server_result = tokio::select! {
+        result = serve_task => Some(result),
+        _ = tokio::signal::ctrl_c() => None,
+        _ = wait_for_shutdown(runtime.subscribe_shutdown()) => None,
+    };
+    stop_lan_server(&runtime).await;
+    lan_address_monitor.abort();
+    shutdown_sessions(&runtime);
+    local_handle.shutdown();
+    if let Some(result) = server_result {
+        result??;
     }
 
     Ok(())
+}
+
+async fn wait_for_shutdown(mut receiver: tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *receiver.borrow() || receiver.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn shutdown_sessions(runtime: &Arc<Runtime>) {
+    let sessions = Arc::clone(&runtime.sessions);
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let report = sessions.end_all();
+        let _ = sender.send(report);
+    });
+    let result = receiver.recv_timeout(Duration::from_secs(5));
+    match result {
+        Ok(report) if report.degraded == 0 && report.residual_count == 0 => {
+            eprintln!("session shutdown complete: ended={}", report.ended);
+        }
+        Ok(report) => eprintln!(
+            "session shutdown treeCleanup=degraded ended={} degraded={} residual={}",
+            report.ended, report.degraded, report.residual_count
+        ),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            eprintln!("session shutdown treeCleanup=degraded error=cleanup worker exited")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!("session shutdown treeCleanup=degraded deadline=5s residual=unknown")
+        }
+    }
 }
 
 fn build_router(state: AppState) -> Router {
@@ -292,6 +379,7 @@ fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/ws", get(websocket_handler))
         .route("/ca.crt", get(ca_certificate))
+        .route("/api/local/ca/trust", post(trust_local_ca))
         .route_service("/remote", ServeFile::new(web_root.join("index.html")))
         .route("/api/pair", post(pair))
         .route("/api/pair/info", get(pair_info))
@@ -304,7 +392,17 @@ fn build_router(state: AppState) -> Router {
             post(rotate_public_challenge),
         )
         .route("/api/local/session", post(create_local_session))
+        .route("/api/local/shutdown", post(request_local_shutdown))
         .route("/api/local/projects", post(update_local_projects))
+        .route("/api/local/project-roots", post(add_local_project_root))
+        .route(
+            "/api/local/project-path/resolve",
+            post(resolve_local_project_path),
+        )
+        .route(
+            "/api/local/shells",
+            get(local_shells).put(update_local_shell),
+        )
         .route("/api/local/sessions/name", post(update_local_session_name))
         .route("/api/local/sessions/end", post(end_local_session))
         .route("/api/remote/info", get(remote_info))
@@ -332,12 +430,16 @@ fn lan_addresses() -> Vec<(String, IpAddr)> {
         .into_iter()
         .filter_map(|interface| {
             let ip = interface.ip();
-            (!ip.is_loopback() && ws::is_private_lan_address(ip)).then_some((interface.name, ip))
+            is_supported_lan_address(ip).then_some((interface.name, ip))
         })
         .collect();
     addresses.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
     addresses.dedup();
     addresses
+}
+
+fn is_supported_lan_address(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(_)) && !ip.is_loopback() && ws::is_private_lan_address(ip)
 }
 
 fn is_virtual_lan_interface(interface: &str) -> bool {
@@ -361,6 +463,8 @@ fn is_virtual_lan_interface(interface: &str) -> bool {
         "zerotier",
         "zt",
         "wireguard",
+        "vpn",
+        "ppp",
         "wg",
         "utun",
         "tun",
@@ -410,6 +514,8 @@ fn is_virtual_lan_interface(interface: &str) -> bool {
         "tailscale",
         "zerotier",
         "wireguard",
+        "vpn",
+        "ppp",
         "bridge",
         "virtual",
     ];
@@ -444,14 +550,12 @@ fn select_lan_addresses(addresses: Vec<(String, IpAddr)>) -> Vec<(String, IpAddr
     let mut usable: Vec<_> = addresses
         .iter()
         .filter(|(interface, ip)| {
-            !is_virtual_lan_interface(interface)
+            is_supported_lan_address(*ip)
+                && !is_virtual_lan_interface(interface)
                 && !matches!(ip, IpAddr::V4(address) if address.is_link_local())
         })
         .cloned()
         .collect();
-    if usable.is_empty() {
-        usable = addresses;
-    }
     usable.sort_by(|left, right| {
         lan_interface_priority(&left.0)
             .cmp(&lan_interface_priority(&right.0))
@@ -510,6 +614,20 @@ async fn create_local_session(State(state): State<AppState>) -> Result<Json<Valu
     Ok(Json(json!({ "token": token })))
 }
 
+async fn request_local_shutdown(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    if state.endpoint != EndpointKind::Local || !authorized(&headers, &state) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "只能由本机工作台请求服务关闭",
+        ));
+    }
+    state.runtime.request_shutdown();
+    Ok(Json(json!({ "shutdown": true })))
+}
+
 /// 本机工作台把当前打开的项目文件夹同步给服务，远程页按项目列出终端。
 async fn update_local_projects(
     State(state): State<AppState>,
@@ -532,7 +650,10 @@ async fn update_local_projects(
         let Ok(path) = dunce::canonicalize(&item.path) else {
             continue;
         };
-        if !path.starts_with(&state.home) || !path.is_dir() || !seen.insert(path.clone()) {
+        if !state.runtime.is_local_project_path(&path)
+            || !path.is_dir()
+            || !seen.insert(path.clone())
+        {
             continue;
         }
         let active = active_path.as_ref().is_some_and(|active| active == &path);
@@ -547,6 +668,130 @@ async fn update_local_projects(
     }
     state.replace_open_projects(projects);
     Ok(Json(json!({ "projects": state.open_projects().len() })))
+}
+
+async fn add_local_project_root(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<ProjectRootRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if state.endpoint != EndpointKind::Local || !authorized(&headers, &state) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "只能由本机工作台授权项目目录",
+        ));
+    }
+    let root = dunce::canonicalize(request.path)
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "项目根目录不存在或无法访问"))?;
+    if !root.is_dir() || platform::windows_path::is_git_metadata_path(&root) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "项目根目录必须是可访问的普通文件夹",
+        ));
+    }
+    let mut settings = load_settings(&state.config_dir);
+    if !settings
+        .project_roots
+        .iter()
+        .filter_map(|path| dunce::canonicalize(path).ok())
+        .any(|path| path == root)
+    {
+        settings.project_roots.push(root.clone());
+        save_settings(&state.config_dir, &settings)
+            .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        state.runtime.replace_project_roots(
+            settings
+                .project_roots
+                .iter()
+                .filter_map(|path| dunce::canonicalize(path).ok())
+                .collect(),
+        );
+    }
+    Ok(Json(json!({ "path": root, "authorized": true })))
+}
+
+async fn resolve_local_project_path(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<ProjectPathRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if state.endpoint != EndpointKind::Local || !authorized(&headers, &state) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "只能由本机工作台解析项目路径",
+        ));
+    }
+    let path = expand_project_path(&request.path, &state.home)
+        .and_then(|path| dunce::canonicalize(path).ok())
+        .filter(|path| path.is_dir())
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "项目路径不存在或不是文件夹"))?;
+    if platform::windows_path::is_git_metadata_path(&path) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "不能把 Git 元数据目录作为项目",
+        ));
+    }
+    Ok(Json(json!({
+        "path": path,
+        "authorized": state.runtime.is_local_project_path(&path),
+    })))
+}
+
+async fn local_shells(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    if state.endpoint != EndpointKind::Local || !authorized(&headers, &state) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "只能由本机工作台管理终端 shell",
+        ));
+    }
+    Ok(Json(shell_payload(&state)))
+}
+
+async fn update_local_shell(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<ShellSelectionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if state.endpoint != EndpointKind::Local || !authorized(&headers, &state) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "只能由本机工作台管理终端 shell",
+        ));
+    }
+    let resolution = platform::shell::resolve_shells(None);
+    let Some(shell) = resolution
+        .shells
+        .iter()
+        .find(|shell| shell.id == request.id)
+    else {
+        return Err(api_error(StatusCode::BAD_REQUEST, "所选 shell 当前不可用"));
+    };
+    state
+        .sessions
+        .set_shell_program(shell.program.to_string_lossy().into_owned());
+    let mut settings = load_settings(&state.config_dir);
+    settings.shell_id = Some(shell.id.clone());
+    save_settings(&state.config_dir, &settings)
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok(Json(shell_payload(&state)))
+}
+
+fn shell_payload(state: &AppState) -> Value {
+    let settings = load_settings(&state.config_dir);
+    let resolution = platform::shell::resolve_shells(settings.shell_id.as_deref());
+    json!({
+        "selected": settings.shell_id.or_else(|| resolution.selected.as_ref().map(|shell| shell.id.clone())),
+        "selectionAvailable": resolution.selection_available,
+        "shells": resolution.shells.iter().map(|shell| json!({
+            "id": shell.id,
+            "dialect": shell.dialect.as_str(),
+            "program": shell.program.to_string_lossy(),
+            "display": shell.display,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 /// 本机工作台把终端名称同步到服务端，远程页通过事件连接实时更新。
@@ -584,13 +829,16 @@ async fn end_local_session(
             "只有本机工作台可以结束终端",
         ));
     }
-    let Some(revision) = state.sessions.end(request.session_id) else {
+    let Some((revision, cleanup)) = state.sessions.end_with_status(request.session_id) else {
         return Err(api_error(StatusCode::NOT_FOUND, "终端不存在或已结束"));
     };
     Ok(Json(json!({
         "sessionId": request.session_id,
         "ended": true,
         "revision": revision,
+        "treeCleanup": cleanup.tree_cleanup,
+        "residualCount": cleanup.residual_count,
+        "cleanupDetail": cleanup.detail,
     })))
 }
 
@@ -921,6 +1169,14 @@ fn remote_service_payload(state: &AppState, include_pin: bool) -> Value {
         "lanPort": state.lan_port,
         "urls": urls,
         "transport": if state.lan_transport.is_https() { "HTTPS / WSS" } else { "HTTP / WS" },
+        "firewallCommand": if cfg!(windows) && include_pin {
+            format!(
+                "New-NetFirewallRule -DisplayName 'myserver LAN terminal' -Direction Inbound -Action Allow -Protocol TCP -LocalPort {}",
+                state.lan_port
+            )
+        } else {
+            String::new()
+        },
         "certificateUrl": if state.lan_transport.is_https() && state.tls.is_some() { "/ca.crt" } else { "" },
         "certificateFingerprint": state
             .tls
@@ -929,6 +1185,7 @@ fn remote_service_payload(state: &AppState, include_pin: bool) -> Value {
             .unwrap_or(""),
         "homePath": state.home.to_string_lossy(),
         "homeLabel": home_label(),
+        "caTrustAvailable": cfg!(windows),
     });
     if include_pin {
         payload["pin"] = json!(state.pairing.pin());
@@ -974,6 +1231,69 @@ async fn ca_certificate(State(state): State<AppState>) -> Response {
     {
         Ok(response) => response,
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn trust_local_ca(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    if state.endpoint != EndpointKind::Local || !authorized(&headers, &state) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "只能由本机工作台信任本地 CA",
+        ));
+    }
+    let material = state
+        .tls
+        .as_ref()
+        .ok_or_else(|| api_error(StatusCode::CONFLICT, "本地 CA 证书当前不可用"))?;
+    #[cfg(windows)]
+    {
+        let system_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let certutil = system_root.join("System32").join("certutil.exe");
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            Command::new(certutil)
+                .args(["-f", "-user", "-addstore", "Root"])
+                .arg(&material.ca_cert_path)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| api_error(StatusCode::GATEWAY_TIMEOUT, "certutil.exe 超过 10 秒时限"))?
+        .map_err(|error| {
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("无法启动 certutil.exe：{error}"),
+            )
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                if stderr.is_empty() {
+                    String::from_utf8_lossy(&output.stdout).trim().to_string()
+                } else {
+                    stderr
+                },
+            ));
+        }
+        Ok(Json(json!({
+            "trusted": true,
+            "store": "CurrentUser\\Root",
+            "fingerprint": material.ca_fingerprint,
+        })))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = material;
+        Err(api_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "当前平台不支持 Windows 当前用户 CA 信任操作",
+        ))
     }
 }
 
@@ -1190,6 +1510,13 @@ fn save_settings(config_dir: &Path, settings: &SavedSettings) -> Result<()> {
 }
 
 async fn enable_lan(runtime: &Arc<Runtime>) -> Result<()> {
+    enable_lan_with_addresses(runtime, lan_usable_addresses()).await
+}
+
+async fn enable_lan_with_addresses(
+    runtime: &Arc<Runtime>,
+    addresses: Vec<(String, IpAddr)>,
+) -> Result<()> {
     let mut slot = runtime.lan.slot().await;
     if slot.handle.is_some() {
         runtime.lan.set_enabled(true);
@@ -1197,7 +1524,6 @@ async fn enable_lan(runtime: &Arc<Runtime>) -> Result<()> {
     }
 
     if runtime.lan_transport.is_https() {
-        let addresses = lan_addresses();
         let material = runtime.tls.as_ref().context("HTTPS 已启用但未加载证书")?;
         material.regenerate_server_certificate(
             &addresses.iter().map(|(_, ip)| *ip).collect::<Vec<_>>(),
@@ -1243,6 +1569,60 @@ async fn enable_lan(runtime: &Arc<Runtime>) -> Result<()> {
     Ok(())
 }
 
+async fn monitor_lan_addresses(runtime: Arc<Runtime>) {
+    let mut previous = lan_usable_addresses();
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let current = lan_usable_addresses();
+        if current == previous {
+            continue;
+        }
+        previous = current.clone();
+        if !runtime.lan.is_enabled() || !runtime.lan_transport.is_https() {
+            continue;
+        }
+        match restart_lan_for_address_change(&runtime, current).await {
+            Ok(()) => eprintln!("局域网 IPv4 地址变化后已更新 TLS SAN 并重启监听"),
+            Err(error) => {
+                eprintln!("局域网 IPv4 更新失败，继续重试：{error:#}");
+                previous = Vec::new();
+            }
+        }
+    }
+}
+
+async fn restart_lan_for_address_change(
+    runtime: &Arc<Runtime>,
+    addresses: Vec<(String, IpAddr)>,
+) -> Result<()> {
+    let (handle, task) = {
+        let mut slot = runtime.lan.slot().await;
+        if slot.handle.is_none() {
+            return Ok(());
+        }
+        runtime.lan.set_enabled(false);
+        (slot.handle.take(), slot.task.take())
+    };
+    if let Some(handle) = handle {
+        handle.graceful_shutdown(Some(Duration::from_secs(1)));
+    }
+    if let Some(mut task) = task
+        && tokio::time::timeout(Duration::from_secs(2), &mut task)
+            .await
+            .is_err()
+    {
+        task.abort();
+        let _ = task.await;
+    }
+    if runtime.lan_transport.is_https() {
+        let material = runtime.tls.as_ref().context("HTTPS 已启用但未加载证书")?;
+        material.regenerate_server_certificate(
+            &addresses.iter().map(|(_, ip)| *ip).collect::<Vec<_>>(),
+        )?;
+    }
+    enable_lan_with_addresses(runtime, addresses).await
+}
+
 async fn disable_lan(runtime: &Arc<Runtime>) -> Result<()> {
     runtime.lan.set_enabled(false);
     runtime.pairing.revoke_remote_tokens();
@@ -1253,14 +1633,13 @@ async fn disable_lan(runtime: &Arc<Runtime>) -> Result<()> {
     if let Some(handle) = handle {
         handle.graceful_shutdown(Some(Duration::from_secs(1)));
     }
-    if let Some(mut task) = task {
-        if tokio::time::timeout(Duration::from_secs(2), &mut task)
+    if let Some(mut task) = task
+        && tokio::time::timeout(Duration::from_secs(2), &mut task)
             .await
             .is_err()
-        {
-            task.abort();
-            let _ = task.await;
-        }
+    {
+        task.abort();
+        let _ = task.await;
     }
     Ok(())
 }
@@ -1366,10 +1745,10 @@ fn resolve_home() -> Result<PathBuf> {
         &["HOME"]
     };
     for key in candidates {
-        if let Some(value) = std::env::var_os(key) {
-            if let Ok(path) = dunce::canonicalize(PathBuf::from(value)) {
-                return Ok(path);
-            }
+        if let Some(value) = std::env::var_os(key)
+            && let Ok(path) = dunce::canonicalize(PathBuf::from(value))
+        {
+            return Ok(path);
         }
     }
     anyhow::bail!("无法解析用户主目录（HOME / USERPROFILE）")
@@ -1383,6 +1762,43 @@ fn home_label() -> &'static str {
     }
 }
 
+fn default_shell(selected_id: Option<&str>) -> Result<platform::ShellChoice> {
+    platform::shell::resolve_shells(selected_id)
+        .selected
+        .context("没有发现可用的终端 shell")
+}
+
+fn expand_project_path(raw: &str, home: &Path) -> Option<PathBuf> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if value == "~" {
+        return Some(home.to_path_buf());
+    }
+    for prefix in ["%USERPROFILE%", "%HOME%"] {
+        if value
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        {
+            let remainder = value[prefix.len()..].trim_start_matches(['\\', '/']);
+            return Some(home.join(remainder));
+        }
+    }
+    if let Some(remainder) = value
+        .strip_prefix("~/")
+        .or_else(|| value.strip_prefix("~\\"))
+    {
+        return Some(home.join(remainder));
+    }
+    let path = PathBuf::from(value);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        home.join(path)
+    })
+}
+
 fn project_display_name(path: &Path, home: &Path) -> String {
     if path == home {
         return home_label().to_string();
@@ -1393,14 +1809,6 @@ fn project_display_name(path: &Path, home: &Path) -> String {
         .or_else(|| path.file_name())
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| home_label().to_string())
-}
-
-fn default_shell() -> String {
-    if cfg!(windows) {
-        std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into())
-    } else {
-        std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
-    }
 }
 
 #[derive(serde::Deserialize)]
@@ -1424,17 +1832,23 @@ async fn pick_folder(
 
     let start = picker_start_path(&state, request.path);
 
-    let outcome = open_platform_folder(&start)
-        .await
-        .map_err(|message| api_error(StatusCode::SERVICE_UNAVAILABLE, message))?;
+    let outcome = open_platform_folder(&start).await.map_err(|message| {
+        api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("picker_unavailable: {message}"),
+        )
+    })?;
 
     let PickOutcome::Selected(path) = outcome else {
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
     let path = dunce::canonicalize(path)
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "所选文件夹无法访问"))?;
-    if !path.starts_with(&state.home) || !path.is_dir() {
-        return Err(api_error(StatusCode::FORBIDDEN, "只能选择主目录内的文件夹"));
+    if !path.is_dir() || platform::windows_path::is_git_metadata_path(&path) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "所选路径不是可用的项目文件夹",
+        ));
     }
     let Some(path) = path.to_str() else {
         return Err(api_error(
@@ -1442,14 +1856,18 @@ async fn pick_folder(
             "文件夹路径不是有效的 UTF-8",
         ));
     };
-    Ok(Json(json!({ "path": path })).into_response())
+    Ok(Json(json!({
+        "path": path,
+        "authorized": state.runtime.is_local_project_path(Path::new(path)),
+    }))
+    .into_response())
 }
 
 fn picker_start_path(state: &AppState, requested: Option<PathBuf>) -> PathBuf {
     requested
         .filter(|path| !is_home_placeholder(path))
         .and_then(|path| dunce::canonicalize(path).ok())
-        .filter(|path| path.starts_with(&state.home) && path.is_dir())
+        .filter(|path| state.runtime.is_local_project_path(path) && path.is_dir())
         .unwrap_or_else(|| state.home.clone())
 }
 
@@ -1489,23 +1907,22 @@ async fn open_platform_folder(start: &Path) -> Result<PickOutcome, String> {
 
 #[cfg(windows)]
 async fn open_platform_folder(start: &Path) -> Result<PickOutcome, String> {
-    let start = start.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-         Add-Type -AssemblyName System.Windows.Forms; \
-         $dialog = New-Object System.Windows.Forms.FolderBrowserDialog; \
-         $dialog.Description = '选择文件夹'; \
-         $dialog.ShowNewFolderButton = $true; \
-         $dialog.SelectedPath = '{start}'; \
-         if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
-           [Console]::Out.Write($dialog.SelectedPath) \
-         }}"
-    );
-    let output = Command::new("powershell.exe")
-        .args(["-NoProfile", "-STA", "-Command", &script])
-        .output()
-        .await
-        .map_err(|error| format!("PowerShell 无法启动：{error}"))?;
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let powershell = platform::picker::windows_powershell_path(&system_root);
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        Command::new(powershell)
+            .args(platform::picker::WINDOWS_PICKER_ARGUMENTS)
+            .arg(platform::picker::WINDOWS_PICKER_ENCODED_COMMAND)
+            .env("MYSERVER_PICKER_START", start)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "PowerShell 文件夹选择器超时".to_string())?
+    .map_err(|error| format!("PowerShell 无法启动：{error}"))?;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if detail.is_empty() {
@@ -1517,7 +1934,9 @@ async fn open_platform_folder(start: &Path) -> Result<PickOutcome, String> {
             format!("文件夹选择器：{detail}")
         });
     }
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let path = String::from_utf8_lossy(&output.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
     if path.is_empty() {
         Ok(PickOutcome::Cancelled)
     } else {
@@ -1706,8 +2125,8 @@ fn resolve_timeline_revision(path: &str, reference: Option<&str>) -> Result<Stri
     )
     .map_err(|error| {
         api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("无法执行 git：{error}"),
+            git::git_error_status(&error),
+            git::git_error_message(&error, "无法执行 git"),
         )
     })?;
     if !output.status.success() {
@@ -1931,13 +2350,15 @@ async fn git_timeline(
         .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "缺少仓库路径"))?;
     let path = dunce::canonicalize(path)
         .map_err(|_| api_error(StatusCode::NOT_FOUND, "目录不存在或无法访问"))?;
-    let allowed_path = if state.endpoint == EndpointKind::Public {
-        state.runtime.is_remote_project(&path)
-    } else {
-        path.starts_with(&state.home)
+    let allowed_path = match state.endpoint {
+        EndpointKind::Local => state.runtime.is_local_project_path(&path),
+        EndpointKind::Lan | EndpointKind::Public => state.runtime.is_remote_project(&path),
     };
     if !allowed_path || !path.is_dir() {
-        return Err(api_error(StatusCode::FORBIDDEN, "只能访问已授权或当前打开的项目目录"));
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "只能访问已授权或当前打开的项目目录",
+        ));
     }
     let Some(path) = path.to_str() else {
         return Err(api_error(StatusCode::BAD_REQUEST, "仓库路径必须是 UTF-8"));
@@ -2017,8 +2438,8 @@ async fn git_timeline(
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = git::run_git(std::path::Path::new(path), &arg_refs).map_err(|error| {
         api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("无法执行 git log：{error}"),
+            git::git_error_status(&error),
+            git::git_error_message(&error, "无法执行 git log"),
         )
     })?;
     if !output.status.success() {
@@ -2103,26 +2524,33 @@ async fn git_commit(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<CommitQuery>,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<Value>, ApiError> {
     if !authorized(&headers, &state) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(api_error(StatusCode::UNAUTHORIZED, "令牌无效"));
     }
-    let path = query.path.ok_or(StatusCode::BAD_REQUEST)?;
-    let path = dunce::canonicalize(path).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let allowed_path = if state.endpoint == EndpointKind::Public {
-        state.runtime.is_remote_project(&path)
-    } else {
-        path.starts_with(&state.home)
+    let path = query
+        .path
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "缺少项目路径"))?;
+    let path = dunce::canonicalize(path)
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "项目路径无效"))?;
+    let allowed_path = match state.endpoint {
+        EndpointKind::Local => state.runtime.is_local_project_path(&path),
+        EndpointKind::Lan | EndpointKind::Public => state.runtime.is_remote_project(&path),
     };
     if !allowed_path || !path.is_dir() {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "只能读取已授权或当前打开项目中的提交",
+        ));
     }
     let Some(path) = path.to_str() else {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(api_error(StatusCode::BAD_REQUEST, "项目路径必须是 UTF-8"));
     };
-    let hash = query.hash.ok_or(StatusCode::BAD_REQUEST)?;
+    let hash = query
+        .hash
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "缺少提交哈希"))?;
     if !git::is_valid_commit_hash(&hash) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(api_error(StatusCode::BAD_REQUEST, "提交哈希无效"));
     }
 
     let meta = git::run_git(
@@ -2135,9 +2563,14 @@ async fn git_commit(
             &hash,
         ],
     )
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .map_err(|error| {
+        api_error(
+            git::git_error_status(&error),
+            git::git_error_message(&error, "无法读取提交信息"),
+        )
+    })?;
     if !meta.status.success() {
-        return Err(StatusCode::NOT_FOUND);
+        return Err(api_error(StatusCode::NOT_FOUND, "提交不存在"));
     }
     let meta_text = String::from_utf8_lossy(&meta.stdout);
     let mut fields = meta_text.splitn(10, '\x1f');
@@ -2170,7 +2603,12 @@ async fn git_commit(
             &["show", "--format=", "--numstat", "-z", "-M", &hash, "--"],
         ),
     }
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .map_err(|error| {
+        api_error(
+            git::git_error_status(&error),
+            git::git_error_message(&error, "无法读取提交文件统计"),
+        )
+    })?;
     let name_status = match first_parent {
         Some(parent) => git::run_git(
             std::path::Path::new(path),
@@ -2189,9 +2627,17 @@ async fn git_commit(
             ],
         ),
     }
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .map_err(|error| {
+        api_error(
+            git::git_error_status(&error),
+            git::git_error_message(&error, "无法读取提交文件列表"),
+        )
+    })?;
     if !numstat.status.success() || !name_status.status.success() {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "无法解析提交文件列表",
+        ));
     }
     let mut stats: Vec<(String, String, String)> = Vec::new();
     let mut stat_records = numstat
@@ -2336,21 +2782,21 @@ mod tests {
         let remote_token = pairing
             .issue_token_for(ClientRole::Remote, endpoint)
             .unwrap();
-        let runtime = Arc::new(Runtime::new(
+        let runtime = Arc::new(Runtime::new(RuntimeConfig {
             pairing,
-            Arc::new(SessionManager::new(ShellSpec {
+            sessions: Arc::new(SessionManager::new(ShellSpec {
                 program: if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.into(),
                 home: home.clone(),
             })),
             home,
-            config,
-            Some(tls),
-            Transport::Http,
-            Transport::Https,
-            3000,
-            8888,
-            PathBuf::from("frontend/dist"),
-        ));
+            config_dir: config,
+            tls: Some(tls),
+            local_transport: Transport::Http,
+            lan_transport: Transport::Https,
+            local_port: 3000,
+            dev_port: 8888,
+            web_root: PathBuf::from("frontend/dist"),
+        }));
         TestContext {
             state: AppState { runtime, endpoint },
             local_token,
@@ -3443,6 +3889,16 @@ mod tests {
         assert_eq!(value["homeLabel"], home_label());
         assert_eq!(value["transport"], "HTTPS / WSS");
         assert_eq!(value["port"], LAN_PORT);
+        if cfg!(windows) {
+            assert_eq!(
+                value["firewallCommand"],
+                format!(
+                    "New-NetFirewallRule -DisplayName 'myserver LAN terminal' -Direction Inbound -Action Allow -Protocol TCP -LocalPort {LAN_PORT}"
+                )
+            );
+        } else {
+            assert_eq!(value["firewallCommand"], "");
+        }
         assert_eq!(value["pin"], "12345");
         assert_eq!(value["certificateUrl"], "/ca.crt");
         assert!(
@@ -3454,7 +3910,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(unix)]
     async fn paired_session_list_only_contains_live_sessions() {
         let context = test_context(EndpointKind::Lan);
         let session = context
@@ -3478,7 +3933,11 @@ mod tests {
             .await
             .unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
-        assert!(value["epoch"].as_str().is_some_and(|epoch| !epoch.is_empty()));
+        assert!(
+            value["epoch"]
+                .as_str()
+                .is_some_and(|epoch| !epoch.is_empty())
+        );
         assert!(value["revision"].as_u64().unwrap() >= 1);
         assert_eq!(value["sessions"].as_array().unwrap().len(), 1);
         assert_eq!(value["sessions"][0]["id"], session_id);
@@ -3495,7 +3954,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(unix)]
     async fn local_session_names_are_shared_with_remote_session_lists() {
         let context = test_context(EndpointKind::Local);
         let session = context
@@ -3570,7 +4028,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(unix)]
     async fn local_end_api_is_idempotent_and_remote_tokens_are_forbidden() {
         let context = test_context(EndpointKind::Local);
         let session = context
@@ -3612,8 +4069,7 @@ mod tests {
         assert_eq!(value["sessionId"], session_id);
         assert_eq!(value["ended"], true);
 
-        // 第二次结束返回 404，且不会生成新的生命周期修订或幽灵会话。
-        let missing = app
+        let repeated = app
             .oneshot(api_json_request_for(
                 EndpointKind::Local,
                 "/api/local/sessions/end",
@@ -3623,11 +4079,16 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(repeated.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(repeated.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let repeated: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(repeated["revision"], value["revision"]);
+        assert_eq!(repeated["treeCleanup"], value["treeCleanup"]);
     }
 
     #[tokio::test]
-    #[cfg(unix)]
     async fn local_project_sync_groups_terminals_for_remote_clients() {
         let context = test_context(EndpointKind::Local);
         let project_path = context.state.home.join(format!(
@@ -3752,17 +4213,33 @@ mod tests {
         assert!(is_virtual_lan_interface("virbr0"));
         assert!(is_virtual_lan_interface("veth1a2b3c"));
         assert!(is_virtual_lan_interface("VMware Network Adapter VMnet8"));
+        assert!(is_virtual_lan_interface("Company VPN"));
         assert!(!is_virtual_lan_interface("wlan0"));
         assert!(!is_virtual_lan_interface("enp3s0"));
         assert!(!is_virtual_lan_interface("Wi-Fi"));
     }
 
     #[test]
-    fn lan_links_fall_back_to_detected_addresses_when_every_interface_looks_virtual() {
+    fn lan_links_hide_addresses_when_every_interface_looks_virtual() {
         let selected =
             select_lan_addresses(vec![("docker0".to_string(), "172.17.0.1".parse().unwrap())]);
+        assert!(selected.is_empty());
+    }
+
+    #[test]
+    fn lan_address_filter_accepts_only_private_ipv4_addresses() {
+        assert!(is_supported_lan_address("192.168.1.20".parse().unwrap()));
+        assert!(is_supported_lan_address("10.0.0.8".parse().unwrap()));
+        assert!(!is_supported_lan_address("8.8.8.8".parse().unwrap()));
+        assert!(!is_supported_lan_address("127.0.0.1".parse().unwrap()));
+        assert!(!is_supported_lan_address("fd00::1".parse().unwrap()));
+
+        let selected = select_lan_addresses(vec![
+            ("Wi-Fi".into(), "192.168.1.20".parse().unwrap()),
+            ("Wi-Fi".into(), "fd00::1".parse().unwrap()),
+        ]);
         assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].0, "docker0");
+        assert_eq!(selected[0].1, "192.168.1.20".parse::<IpAddr>().unwrap());
     }
 
     #[test]
@@ -3922,6 +4399,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         timeline_test_git(&root, &["init", "-q"]);
+        timeline_test_git(&root, &["config", "core.autocrlf", "false"]);
         timeline_test_git(&root, &["config", "user.name", "Timeline Test"]);
         timeline_test_git(&root, &["config", "user.email", "timeline@example.com"]);
 

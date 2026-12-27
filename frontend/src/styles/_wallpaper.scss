@@ -601,6 +601,40 @@
   text-underline-offset: 3px;
 }
 
+.lan-firewall-guidance {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid #39464b;
+  border-radius: var(--radius-component);
+  background: #141b1f;
+}
+
+.lan-firewall-guidance p {
+  margin: 0 0 9px;
+  color: #93a09f;
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.lan-firewall-command {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.lan-firewall-command code {
+  min-width: 0;
+  flex: 1;
+  overflow-x: auto;
+  padding: 8px;
+  border: 1px solid #303b40;
+  border-radius: 5px;
+  background: #101619;
+  color: #d0d9d6;
+  font: 10px/1.5 var(--mono);
+  white-space: nowrap;
+}
+
 .lan-copy-button {
   min-width: 64px;
   height: 34px;
