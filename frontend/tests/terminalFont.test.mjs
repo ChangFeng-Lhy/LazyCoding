@@ -44,7 +44,7 @@ test('terminals bundle JetBrains Mono so mobile fallback fonts cannot widen glyp
 
 test('remote terminal bundles the Nerd Font symbol glyphs used by shell prompts', () => {
   const tokens = readFileSync(new URL('../src/styles/_tokens.scss', import.meta.url), 'utf8')
-  const fontPath = new URL('../src/assets/fonts/JetBrainsMonoNerdSymbols.woff2', import.meta.url)
+  const fontPath = new URL('../public/fonts/JetBrainsMonoNerdSymbols.woff2', import.meta.url)
 
   assert.ok(existsSync(fontPath))
   assert.match(tokens, /@font-face\s*\{[^}]*font-family: "Nerd Font Symbols";/s)
