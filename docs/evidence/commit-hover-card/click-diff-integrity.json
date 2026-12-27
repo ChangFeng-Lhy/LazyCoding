@@ -1,0 +1,18 @@
+{
+  "cardBeforeClick": true,
+  "afterRowClick": {
+    "cardPresent": false,
+    "expanded": "true",
+    "fileRows": 1
+  },
+  "expandedHover": {
+    "cardPresent": true,
+    "overlapsFileRows": false
+  },
+  "afterFileClick": {
+    "cardPresent": false,
+    "diffVisible": true,
+    "diffTitle": "feature-a.txt",
+    "diffScope": "提交差异"
+  }
+}

@@ -6,6 +6,7 @@ mod tls;
 mod ws;
 
 use std::{
+    collections::HashSet,
     fs,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -43,7 +44,7 @@ use url::Url;
 use crate::{
     pairing::{ClientRole, PairError, PairingManager, generate_pin},
     session::{SessionManager, ShellSpec},
-    state::{AppState, EndpointKind, Runtime, Transport},
+    state::{AppState, EndpointKind, OpenProject, Runtime, Transport},
     tls::TlsMaterial,
     ws::websocket_handler,
 };
@@ -54,8 +55,8 @@ use url::form_urlencoded;
 struct Args {
     #[arg(long)]
     listen: Option<SocketAddr>,
-    #[arg(long, help = "显式启用 HTTPS / WSS（当前默认使用 HTTP / WS）")]
-    https: bool,
+    #[arg(long, help = "显式关闭 HTTPS / WSS，临时使用 HTTP（不推荐）")]
+    http: bool,
     #[arg(long, default_value = "frontend/dist")]
     web_root: PathBuf,
 }
@@ -74,6 +75,19 @@ struct PairRequest {
 #[derive(Deserialize)]
 struct LanSettingRequest {
     enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct OpenProjectsRequest {
+    #[serde(default)]
+    projects: Vec<OpenProjectRequest>,
+    #[serde(rename = "activePath", default)]
+    active_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OpenProjectRequest {
+    path: String,
 }
 
 #[tokio::main]
@@ -96,7 +110,7 @@ async fn main() -> Result<()> {
     let config_dir = tls::config_dir()?;
     let saved_settings = load_settings(&config_dir);
     let lan_ips = lan_addresses();
-    let use_https = args.https || env_flag("MYSERVER_HTTPS");
+    let use_https = !args.http && !env_flag("MYSERVER_HTTP");
     let transport = if use_https {
         Transport::Https
     } else {
@@ -158,7 +172,7 @@ async fn main() -> Result<()> {
     } else {
         println!("传输：HTTP / WS 明文（HTTPS 当前已关闭）");
     }
-    print_remote_access(&runtime, &lan_ips);
+    print_remote_access(&runtime, &lan_usable_addresses());
 
     let local_state = AppState {
         runtime: Arc::clone(&runtime),
@@ -207,6 +221,7 @@ fn build_router(state: AppState) -> Router {
         .route_service("/remote", ServeFile::new(web_root.join("index.html")))
         .route("/api/pair", post(pair))
         .route("/api/local/session", post(create_local_session))
+        .route("/api/local/projects", post(update_local_projects))
         .route("/api/remote/info", get(remote_info))
         .route(
             "/api/remote/settings",
@@ -237,6 +252,131 @@ fn lan_addresses() -> Vec<(String, IpAddr)> {
     addresses.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
     addresses.dedup();
     addresses
+}
+
+fn is_virtual_lan_interface(interface: &str) -> bool {
+    let name = interface.trim().to_ascii_lowercase();
+    if name.is_empty() || name == "lo" || name.starts_with("lo0") || name.contains("loopback") {
+        return true;
+    }
+    const VIRTUAL_PREFIXES: &[&str] = &[
+        "docker",
+        "br-",
+        "br_",
+        "virbr",
+        "veth",
+        "vmnet",
+        "vboxnet",
+        "vbox",
+        "vethernet",
+        "hyper-v",
+        "wsl",
+        "tailscale",
+        "zerotier",
+        "zt",
+        "wireguard",
+        "wg",
+        "utun",
+        "tun",
+        "tap",
+        "podman",
+        "cni",
+        "flannel",
+        "kube",
+        "lxc",
+        "incus",
+        "bridge",
+        "awdl",
+        "llw",
+        "anpi",
+        "bluetooth",
+        "bnep",
+        "dummy",
+        "ifb",
+        "vxlan",
+        "geneve",
+        "macvtap",
+        "ip6tnl",
+        "sit",
+        "gre",
+        "erspan",
+        "bond",
+        "team",
+        "vlan",
+    ];
+    if VIRTUAL_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+    {
+        return true;
+    }
+    let without_digits = name.trim_end_matches(|ch: char| ch.is_ascii_digit());
+    if without_digits == "br" || without_digits == "virbr" {
+        return true;
+    }
+    const VIRTUAL_KEYWORDS: &[&str] = &[
+        "docker",
+        "virtualbox",
+        "vmware",
+        "hyper-v",
+        "vethernet",
+        "loopback",
+        "tailscale",
+        "zerotier",
+        "wireguard",
+        "bridge",
+        "virtual",
+    ];
+    VIRTUAL_KEYWORDS
+        .iter()
+        .any(|keyword| name.contains(keyword))
+}
+
+fn lan_interface_priority(interface: &str) -> u8 {
+    let name = interface.trim().to_ascii_lowercase();
+    if name.starts_with("wl")
+        || name.contains("wlan")
+        || name.contains("wifi")
+        || name.contains("wi-fi")
+        || name.contains("无线")
+    {
+        0
+    } else if name.starts_with("en")
+        || name.starts_with("eth")
+        || name.contains("ethernet")
+        || name.contains("以太")
+        || name.contains("有线")
+    {
+        1
+    } else {
+        2
+    }
+}
+
+/// 设置页只展示局域网里真实可访问的物理网卡地址，过滤 Docker、网桥和虚拟机网卡。
+fn select_lan_addresses(addresses: Vec<(String, IpAddr)>) -> Vec<(String, IpAddr)> {
+    let mut usable: Vec<_> = addresses
+        .iter()
+        .filter(|(interface, ip)| {
+            !is_virtual_lan_interface(interface)
+                && !matches!(ip, IpAddr::V4(address) if address.is_link_local())
+        })
+        .cloned()
+        .collect();
+    if usable.is_empty() {
+        usable = addresses;
+    }
+    usable.sort_by(|left, right| {
+        lan_interface_priority(&left.0)
+            .cmp(&lan_interface_priority(&right.0))
+            .then_with(|| left.1.cmp(&right.1))
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    usable
+}
+
+fn lan_usable_addresses() -> Vec<(String, IpAddr)> {
+    select_lan_addresses(lan_addresses())
 }
 
 fn env_flag(name: &str) -> bool {
@@ -284,6 +424,45 @@ async fn create_local_session(State(state): State<AppState>) -> Result<Json<Valu
     Ok(Json(json!({ "token": token })))
 }
 
+/// 本机工作台把当前打开的项目文件夹同步给服务，远程页按项目列出终端。
+async fn update_local_projects(
+    State(state): State<AppState>,
+    Json(request): Json<OpenProjectsRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if state.endpoint != EndpointKind::Local {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "只有本机工作台可以同步打开的项目文件夹",
+        ));
+    }
+
+    let active_path = request
+        .active_path
+        .as_deref()
+        .and_then(|path| dunce::canonicalize(path).ok());
+    let mut seen = HashSet::new();
+    let mut projects = Vec::new();
+    for item in request.projects {
+        let Ok(path) = dunce::canonicalize(&item.path) else {
+            continue;
+        };
+        if !path.starts_with(&state.home) || !path.is_dir() || !seen.insert(path.clone()) {
+            continue;
+        }
+        let active = active_path.as_ref().is_some_and(|active| active == &path);
+        projects.push(OpenProject {
+            name: project_display_name(&path, &state.home),
+            path,
+            active,
+        });
+    }
+    if !projects.is_empty() && !projects.iter().any(|project| project.active) {
+        projects[0].active = true;
+    }
+    state.replace_open_projects(projects);
+    Ok(Json(json!({ "projects": state.open_projects().len() })))
+}
+
 async fn pair(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -317,31 +496,49 @@ async fn remote_sessions(
     if !authorized(&headers, &state) {
         return Err(api_error(StatusCode::UNAUTHORIZED, "令牌无效"));
     }
-    let sessions: Vec<Value> = state
-        .sessions
-        .alive_sessions()
-        .into_iter()
+    let mut alive_sessions = state.sessions.alive_sessions();
+    alive_sessions.sort_by_key(|session| session.id());
+
+    let mut projects = state.open_projects();
+    for session in &alive_sessions {
+        if !projects.iter().any(|project| project.path == session.cwd()) {
+            projects.push(OpenProject {
+                path: session.cwd().to_path_buf(),
+                name: project_display_name(session.cwd(), &state.home),
+                active: false,
+            });
+        }
+    }
+    if !projects.is_empty() && !projects.iter().any(|project| project.active) {
+        projects[0].active = true;
+    }
+
+    let project_values: Vec<Value> = projects
+        .iter()
+        .map(|project| {
+            json!({
+                "path": project.path.to_string_lossy(),
+                "name": project.name,
+                "active": project.active,
+            })
+        })
+        .collect();
+    let sessions: Vec<Value> = alive_sessions
+        .iter()
         .map(|session| {
-            let directory = if session.cwd() == state.home {
-                home_label().to_string()
-            } else {
-                session
-                    .cwd()
-                    .strip_prefix(&state.home)
-                    .ok()
-                    .and_then(Path::file_name)
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| home_label().to_string())
-            };
             json!({
                 "id": session.id(),
                 "label": format!("终端 #{}", session.id()),
-                "directory": directory,
+                "directory": project_display_name(session.cwd(), &state.home),
+                "projectPath": session.cwd().to_string_lossy(),
                 "status": "online",
             })
         })
         .collect();
-    Ok(Json(json!({ "sessions": sessions })))
+    Ok(Json(json!({
+        "projects": project_values,
+        "sessions": sessions,
+    })))
 }
 
 async fn remote_info(
@@ -410,7 +607,7 @@ fn remote_service_payload(state: &AppState, include_pin: bool) -> Value {
     let lan_enabled = state.lan.is_enabled();
     let scheme = state.transport.scheme();
     let urls: Vec<Value> = if lan_enabled {
-        lan_addresses()
+        lan_usable_addresses()
             .into_iter()
             .map(|(interface, ip)| {
                 json!({
@@ -441,6 +638,25 @@ fn remote_service_payload(state: &AppState, include_pin: bool) -> Value {
     });
     if include_pin {
         payload["pin"] = json!(state.pairing.pin());
+        payload["connectedDevices"] = json!(
+            state
+                .runtime
+                .connected_devices()
+                .into_iter()
+                .map(|device| {
+                    let label = match device.kind.as_str() {
+                        "phone" => "手机",
+                        "tablet" => "平板",
+                        _ => "电脑",
+                    };
+                    json!({
+                        "kind": device.kind,
+                        "label": label,
+                        "address": device.ip.to_string(),
+                    })
+                })
+                .collect::<Vec<_>>()
+        );
     }
     payload
 }
@@ -631,6 +847,18 @@ fn home_label() -> &'static str {
     } else {
         "$HOME"
     }
+}
+
+fn project_display_name(path: &Path, home: &Path) -> String {
+    if path == home {
+        return home_label().to_string();
+    }
+    path.strip_prefix(home)
+        .ok()
+        .and_then(Path::file_name)
+        .or_else(|| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| home_label().to_string())
 }
 
 fn default_shell() -> String {
@@ -1031,7 +1259,14 @@ fn timeline_args(spec: TimelineSpec<'_>) -> Vec<String> {
         "--topo-order".to_string(),
         format!("--skip={}", spec.skip),
         format!("--max-count={}", spec.limit + 1),
-        "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%B%x00".to_string(),
+        "--format=C%x1f%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%cn%x1f%cI%x1f%D%x1f%B%x00"
+            .to_string(),
+        "--numstat".to_string(),
+        "-z".to_string(),
+        "-M".to_string(),
+        "--no-ext-diff".to_string(),
+        "--diff-merges=first-parent".to_string(),
+        "--root".to_string(),
     ];
     if spec.first_parent {
         args.push("--first-parent".to_string());
@@ -1057,47 +1292,95 @@ fn timeline_args(spec: TimelineSpec<'_>) -> Vec<String> {
 }
 
 fn parse_timeline_records(stdout: &[u8]) -> Result<Vec<Value>, String> {
-    let mut commits = Vec::new();
-    for record in stdout
-        .split(|byte| *byte == 0)
-        .filter(|record| !record.is_empty())
-    {
-        let text = String::from_utf8_lossy(record);
-        let text = text
-            .trim_start_matches(['\n', '\r'])
-            .trim_end_matches(['\n', '\r']);
-        if text.is_empty() {
+    // `git log --numstat -z` emits, per commit:
+    //   C<field...>\0\0\n<added>\t<deleted>\t<path>\0...
+    // Rename records continue with two extra NUL-delimited paths. Commit
+    // headers are prefixed with `C\x1f`, which cannot collide with a numstat
+    // record (those always start with a count or `-` before the first tab).
+    let records: Vec<&[u8]> = stdout.split(|byte| *byte == 0).collect();
+    let mut commits: Vec<(Value, git::CommitDiffStats)> = Vec::new();
+    let mut index = 0;
+    while index < records.len() {
+        let raw = records[index];
+        index += 1;
+        let header = raw
+            .strip_prefix(b"C\x1f")
+            .or_else(|| raw.strip_prefix(b"\nC\x1f"));
+        if let Some(header) = header {
+            let text = String::from_utf8_lossy(header);
+            let mut fields = text.splitn(10, '\x1f');
+            let hash = fields.next().unwrap_or("").trim();
+            if hash.is_empty() {
+                return Err("Git 日志记录缺少提交哈希".to_string());
+            }
+            let unique_short = fields.next().unwrap_or("").trim();
+            let parents: Vec<&str> = fields.next().unwrap_or("").split_whitespace().collect();
+            let author = fields.next().unwrap_or("").trim();
+            let email = fields.next().unwrap_or("").trim();
+            let author_date = fields.next().unwrap_or("").trim();
+            let committer = fields.next().unwrap_or("").trim();
+            let committer_date = fields.next().unwrap_or("").trim();
+            let decorations = fields.next().unwrap_or("");
+            let message = fields
+                .next()
+                .ok_or_else(|| "Git 日志记录字段不足".to_string())?;
+            let mut lines = message.lines();
+            let subject = lines.next().unwrap_or("").trim();
+            let body = lines.collect::<Vec<_>>().join("\n").trim().to_string();
+            let meta = json!({
+                "hash": hash,
+                "short": if unique_short.is_empty() { &hash[..hash.len().min(7)] } else { unique_short },
+                "parents": parents,
+                "subject": subject,
+                "body": body,
+                "author": author,
+                "email": email,
+                "date": author_date,
+                "authorDate": author_date,
+                "committer": committer,
+                "committerDate": committer_date,
+                "refs": parse_refs(decorations),
+            });
+            commits.push((meta, git::CommitDiffStats::empty()));
             continue;
         }
-        let mut fields = text.splitn(7, '\x1f');
-        let hash = fields.next().unwrap_or("").trim();
-        if hash.is_empty() {
-            return Err("Git 日志记录缺少提交哈希".to_string());
+
+        let record = raw.strip_prefix(b"\n").unwrap_or(raw);
+        if record.is_empty() {
+            continue;
         }
-        let parents: Vec<&str> = fields.next().unwrap_or("").split_whitespace().collect();
-        let author = fields.next().unwrap_or("").trim();
-        let email = fields.next().unwrap_or("").trim();
-        let date = fields.next().unwrap_or("").trim();
-        let decorations = fields.next().unwrap_or("");
-        let message = fields
+        let Some((_, stats)) = commits.last_mut() else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(record);
+        let mut fields = text.splitn(3, '\t');
+        let added = fields
             .next()
-            .ok_or_else(|| "Git 日志记录字段不足".to_string())?;
-        let mut lines = message.lines();
-        let subject = lines.next().unwrap_or("").trim();
-        let body = lines.collect::<Vec<_>>().join("\n").trim().to_string();
-        commits.push(json!({
-            "hash": hash,
-            "short": &hash[..hash.len().min(7)],
-            "parents": parents,
-            "subject": subject,
-            "body": body,
-            "author": author,
-            "email": email,
-            "date": date,
-            "refs": parse_refs(decorations),
-        }));
+            .ok_or_else(|| "Git numstat 记录缺少插入数".to_string())?;
+        let deleted = fields
+            .next()
+            .ok_or_else(|| "Git numstat 记录缺少删除数".to_string())?;
+        let path = fields
+            .next()
+            .ok_or_else(|| "Git numstat 记录缺少路径".to_string())?;
+        if path.is_empty() {
+            // Rename/copy: consume the two extra NUL-delimited path records.
+            if index + 2 > records.len() {
+                return Err("Git numstat 重命名记录缺少路径字段".to_string());
+            }
+            index += 2;
+        }
+        let added = git::parse_numstat_count(added)?;
+        let deleted = git::parse_numstat_count(deleted)?;
+        stats.add_numstat(added, deleted)?;
     }
-    Ok(commits)
+
+    let mut result = Vec::with_capacity(commits.len());
+    for (mut meta, stats) in commits {
+        meta["stats"] = json!(stats);
+        result.push(meta);
+    }
+    Ok(result)
 }
 
 async fn git_timeline(
@@ -1304,7 +1587,7 @@ async fn git_commit(
             "show",
             "-s",
             "--date=iso-strict",
-            "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%ad%x1f%s%x1f%b",
+            "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%cn%x1f%cI%x1f%s%x1f%b",
             &hash,
         ],
     )
@@ -1313,8 +1596,9 @@ async fn git_commit(
         return Err(StatusCode::NOT_FOUND);
     }
     let meta_text = String::from_utf8_lossy(&meta.stdout);
-    let mut fields = meta_text.splitn(7, '\x1f');
+    let mut fields = meta_text.splitn(10, '\x1f');
     let full_hash = fields.next().unwrap_or("").trim().to_string();
+    let short = fields.next().unwrap_or("").trim().to_string();
     let parents: Vec<String> = fields
         .next()
         .unwrap_or("")
@@ -1323,7 +1607,9 @@ async fn git_commit(
         .collect();
     let author = fields.next().unwrap_or("").trim().to_string();
     let email = fields.next().unwrap_or("").trim().to_string();
-    let date = fields.next().unwrap_or("").trim().to_string();
+    let author_date = fields.next().unwrap_or("").trim().to_string();
+    let committer = fields.next().unwrap_or("").trim().to_string();
+    let committer_date = fields.next().unwrap_or("").trim().to_string();
     let subject = fields.next().unwrap_or("").trim().to_string();
     let body = fields.next().unwrap_or("").trim().to_string();
 
@@ -1462,13 +1748,16 @@ async fn git_commit(
 
     Ok(Json(json!({
         "hash": full_hash,
-        "short": &full_hash[..full_hash.len().min(7)],
+        "short": if short.is_empty() { &full_hash[..full_hash.len().min(7)] } else { &short },
         "parents": parents,
         "subject": subject,
         "body": body,
         "author": author,
         "email": email,
-        "date": date,
+        "date": author_date,
+        "authorDate": author_date,
+        "committer": committer,
+        "committerDate": committer_date,
         "files": files,
     })))
 }
@@ -1495,6 +1784,7 @@ mod tests {
             std::process::id(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ));
+        let tls = Arc::new(TlsMaterial::load_or_create(&config, &[]).unwrap());
         let pairing = PairingManager::new("12345".into());
         let local_token = pairing.issue_token(ClientRole::Local).unwrap();
         let remote_token = pairing.issue_token(ClientRole::Remote).unwrap();
@@ -1506,8 +1796,8 @@ mod tests {
             })),
             home,
             config,
-            None,
-            Transport::Http,
+            Some(tls),
+            Transport::Https,
             3000,
             8888,
             PathBuf::from("frontend/dist"),
@@ -1550,6 +1840,24 @@ mod tests {
         request.body(Body::empty()).unwrap()
     }
 
+    fn api_json_request_for(
+        endpoint: EndpointKind,
+        path: &str,
+        method: axum::http::Method,
+        token: Option<&str>,
+        body: Value,
+    ) -> Request<Body> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", host_for(endpoint))
+            .header("content-type", "application/json");
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        request.body(Body::from(body.to_string())).unwrap()
+    }
+
     #[tokio::test]
     async fn every_sensitive_api_rejects_missing_or_invalid_token() {
         let context = test_context(EndpointKind::Local);
@@ -1585,7 +1893,7 @@ mod tests {
         let request = Request::builder()
             .uri("/api/remote/info")
             .header("host", "127.0.0.1:3000")
-            .header("origin", "http://attacker.example:3000")
+            .header("origin", "https://attacker.example:3000")
             .header("authorization", format!("Bearer {}", context.local_token))
             .body(Body::empty())
             .unwrap();
@@ -1601,6 +1909,7 @@ mod tests {
             ("/api/remote/settings", axum::http::Method::GET),
             ("/api/pick-folder", axum::http::Method::POST),
             ("/api/git", axum::http::Method::GET),
+            ("/api/local/projects", axum::http::Method::POST),
         ] {
             let response = app
                 .clone()
@@ -1637,7 +1946,7 @@ mod tests {
             .header("host", host_for(EndpointKind::Local))
             .header(
                 "origin",
-                format!("http://{}", host_for(EndpointKind::Local)),
+                format!("https://{}", host_for(EndpointKind::Local)),
             )
             .body(Body::empty())
             .unwrap();
@@ -1662,7 +1971,7 @@ mod tests {
             .method(axum::http::Method::POST)
             .uri("/api/local/session")
             .header("host", host_for(EndpointKind::Local))
-            .header("origin", "http://attacker.example:3000")
+            .header("origin", "https://attacker.example:3000")
             .body(Body::empty())
             .unwrap();
         let response = app.oneshot(request).await.unwrap();
@@ -1677,7 +1986,7 @@ mod tests {
             .method(axum::http::Method::POST)
             .uri("/api/local/session")
             .header("host", host_for(EndpointKind::Lan))
-            .header("origin", format!("http://{}", host_for(EndpointKind::Lan)))
+            .header("origin", format!("https://{}", host_for(EndpointKind::Lan)))
             .body(Body::empty())
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
@@ -1698,6 +2007,50 @@ mod tests {
             .unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert!(value.get("pin").is_none());
+        assert!(value.get("connectedDevices").is_none());
+    }
+
+    #[tokio::test]
+    async fn local_remote_info_reports_connected_remote_devices() {
+        let context = test_context(EndpointKind::Local);
+        let phone = context
+            .state
+            .runtime
+            .connect_remote_device("192.168.1.20".parse().unwrap(), "phone");
+        let second_phone = context
+            .state
+            .runtime
+            .connect_remote_device("192.168.1.20".parse().unwrap(), "phone");
+        let computer = context
+            .state
+            .runtime
+            .connect_remote_device("192.168.1.8".parse().unwrap(), "computer");
+        let app = build_router(context.state.clone());
+        let response = app
+            .oneshot(api_request(
+                "/api/remote/info",
+                axum::http::Method::GET,
+                Some(&context.local_token),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["connectedDevices"].as_array().unwrap().len(), 2);
+        assert!(
+            value["connectedDevices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|device| device["kind"] == "phone" && device["address"] == "192.168.1.20")
+        );
+        drop(second_phone);
+        drop(phone);
+        drop(computer);
+        assert!(context.state.runtime.connected_devices().is_empty());
     }
 
     #[tokio::test]
@@ -1708,7 +2061,7 @@ mod tests {
             .method(axum::http::Method::POST)
             .uri("/api/pair")
             .header("host", host_for(EndpointKind::Lan))
-            .header("origin", format!("http://{}", host_for(EndpointKind::Lan)))
+            .header("origin", format!("https://{}", host_for(EndpointKind::Lan)))
             .header("content-type", "application/json")
             .body(Body::from(r#"{"pin":"12 345"}"#))
             .unwrap();
@@ -1729,7 +2082,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_info_reports_http_transport_while_https_is_disabled() {
+    async fn remote_info_reports_https_and_certificate_metadata() {
         let context = test_context(EndpointKind::Local);
         let home = context.state.home.to_string_lossy().into_owned();
         let app = build_router(context.state);
@@ -1748,11 +2101,16 @@ mod tests {
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["homePath"], home);
         assert_eq!(value["homeLabel"], home_label());
-        assert_eq!(value["transport"], "HTTP / WS");
+        assert_eq!(value["transport"], "HTTPS / WSS");
         assert_eq!(value["port"], LAN_PORT);
         assert_eq!(value["pin"], "12345");
-        assert_eq!(value["certificateUrl"], "");
-        assert_eq!(value["certificateFingerprint"], "");
+        assert_eq!(value["certificateUrl"], "/ca.crt");
+        assert!(
+            value["certificateFingerprint"]
+                .as_str()
+                .unwrap()
+                .contains(':')
+        );
     }
 
     #[tokio::test]
@@ -1783,8 +2141,84 @@ mod tests {
         assert_eq!(value["sessions"].as_array().unwrap().len(), 1);
         assert_eq!(value["sessions"][0]["id"], session_id);
         assert_eq!(value["sessions"][0]["directory"], home_label());
+        assert_eq!(
+            value["sessions"][0]["projectPath"],
+            context.state.home.to_string_lossy().as_ref()
+        );
+        assert_eq!(value["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(value["projects"][0]["name"], home_label());
         session.end();
         assert!(context.state.sessions.alive_sessions().is_empty());
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn local_project_sync_groups_terminals_for_remote_clients() {
+        let context = test_context(EndpointKind::Local);
+        let project_path = context.state.home.join(format!(
+            "remote-project-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&project_path).unwrap();
+        let canonical = dunce::canonicalize(&project_path).unwrap();
+        let local_app = build_router(context.state.clone());
+        let response = local_app
+            .oneshot(api_json_request_for(
+                EndpointKind::Local,
+                "/api/local/projects",
+                axum::http::Method::POST,
+                Some(&context.local_token),
+                json!({
+                    "projects": [{ "path": canonical.to_string_lossy() }],
+                    "activePath": canonical.to_string_lossy(),
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let registered = context.state.open_projects();
+        assert_eq!(registered.len(), 1);
+        assert_eq!(registered[0].path, canonical);
+        assert!(registered[0].active);
+
+        let session = context.state.sessions.create(canonical.clone()).unwrap();
+        let remote_state = AppState {
+            runtime: Arc::clone(&context.state.runtime),
+            endpoint: EndpointKind::Lan,
+        };
+        let remote_app = build_router(remote_state);
+        let response = remote_app
+            .oneshot(api_request_for(
+                EndpointKind::Lan,
+                "/api/remote/sessions",
+                axum::http::Method::GET,
+                Some(&context.remote_token),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value["projects"][0]["path"],
+            canonical.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            value["projects"][0]["name"],
+            canonical.file_name().unwrap().to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            value["sessions"][0]["projectPath"],
+            canonical.to_string_lossy().as_ref()
+        );
+        session.end();
+        let _ = std::fs::remove_dir_all(&project_path);
     }
 
     #[test]
@@ -1812,16 +2246,76 @@ mod tests {
     }
 
     #[test]
+    fn lan_links_hide_container_bridges_and_virtual_adapters() {
+        let address = |text: &str| text.parse::<IpAddr>().unwrap();
+        let selected = select_lan_addresses(vec![
+            ("docker0".to_string(), address("172.17.0.1")),
+            ("br-8b9e98186291".to_string(), address("172.18.0.1")),
+            ("br-c2cc616184be".to_string(), address("172.28.0.1")),
+            ("virbr0".to_string(), address("192.168.122.1")),
+            ("wlan0".to_string(), address("192.168.0.106")),
+            ("eth0".to_string(), address("10.0.0.8")),
+            ("vEthernet (WSL)".to_string(), address("172.24.0.1")),
+        ]);
+        assert_eq!(
+            selected
+                .iter()
+                .map(|(interface, ip)| (interface.as_str(), *ip))
+                .collect::<Vec<_>>(),
+            vec![
+                ("wlan0", address("192.168.0.106")),
+                ("eth0", address("10.0.0.8")),
+            ]
+        );
+        assert!(is_virtual_lan_interface("docker0"));
+        assert!(is_virtual_lan_interface("br-8b9e98186291"));
+        assert!(is_virtual_lan_interface("virbr0"));
+        assert!(is_virtual_lan_interface("veth1a2b3c"));
+        assert!(is_virtual_lan_interface("VMware Network Adapter VMnet8"));
+        assert!(!is_virtual_lan_interface("wlan0"));
+        assert!(!is_virtual_lan_interface("enp3s0"));
+        assert!(!is_virtual_lan_interface("Wi-Fi"));
+    }
+
+    #[test]
+    fn lan_links_fall_back_to_detected_addresses_when_every_interface_looks_virtual() {
+        let selected =
+            select_lan_addresses(vec![("docker0".to_string(), "172.17.0.1".parse().unwrap())]);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].0, "docker0");
+    }
+
+    #[test]
     fn parses_nul_delimited_timeline_records() {
-        let stdout = b"abc1234\x1fparent1 parent2\x1fAlice\x1falice@example.com\x1f2026-01-01T00:00:00+08:00\x1fHEAD -> main, tag: v1\x1fSubject\n\nBody\n\x00\n";
+        let stdout = b"C\x1fabc1234567890abcdef1234567890abcdef12345\x1fabc1234\x1fparent1 parent2\x1fAlice\x1falice@example.com\x1f2026-01-01T00:00:00+08:00\x1fBob\x1f2026-01-02T01:02:03+08:00\x1fHEAD -> main, tag: v1\x1fSubject\n\nBody\n\x00\x00\n2\t1\tplain.txt\x00-\t-\tblob.bin\x000\t0\t\x00old.txt\x00new.txt\x00C\x1fdef1234567890abcdef1234567890abcdef12345\x1fdef1234\x1f\x1fAlice\x1falice@example.com\x1f2026-01-01T00:00:00+08:00\x1fAlice\x1f2026-01-01T00:00:00+08:00\x1f\x1fEmpty commit\x00\x00";
         let commits = parse_timeline_records(stdout).unwrap();
-        assert_eq!(commits.len(), 1);
-        assert_eq!(commits[0]["hash"], "abc1234");
+        assert_eq!(commits.len(), 2);
+        assert_eq!(
+            commits[0]["hash"],
+            "abc1234567890abcdef1234567890abcdef12345"
+        );
+        assert_eq!(commits[0]["short"], "abc1234");
         assert_eq!(commits[0]["subject"], "Subject");
         assert_eq!(commits[0]["body"], "Body");
         assert_eq!(commits[0]["parents"], json!(["parent1", "parent2"]));
+        assert_eq!(commits[0]["authorDate"], "2026-01-01T00:00:00+08:00");
+        assert_eq!(commits[0]["date"], "2026-01-01T00:00:00+08:00");
+        assert_eq!(commits[0]["committer"], "Bob");
+        assert_eq!(commits[0]["committerDate"], "2026-01-02T01:02:03+08:00");
         assert_eq!(commits[0]["refs"][0]["kind"], "head");
         assert_eq!(commits[0]["refs"][1]["kind"], "tag");
+        assert_eq!(commits[0]["stats"]["files"], 3);
+        assert_eq!(commits[0]["stats"]["insertions"], 2);
+        assert_eq!(commits[0]["stats"]["deletions"], 1);
+        assert_eq!(commits[0]["stats"]["binaryFiles"], 1);
+        assert_eq!(
+            commits[1]["hash"],
+            "def1234567890abcdef1234567890abcdef12345"
+        );
+        assert_eq!(commits[1]["subject"], "Empty commit");
+        assert_eq!(commits[1]["stats"]["files"], 0);
+        assert_eq!(commits[1]["stats"]["insertions"], 0);
+        assert_eq!(commits[1]["stats"]["deletions"], 0);
     }
 
     #[test]
@@ -1918,5 +2412,121 @@ mod tests {
         });
         assert!(args.iter().any(|arg| arg == "--all"));
         assert!(!args.iter().any(|arg| arg.starts_with("--decorate-refs")));
+    }
+
+    fn timeline_test_git(root: &std::path::Path, args: &[&str]) -> String {
+        let output = git::run_git(root, args).unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn timeline_test_commit(root: &std::path::Path, extra: &[&str]) {
+        let mut args = vec!["-c", "commit.gpgsign=false", "commit", "-q"];
+        args.extend_from_slice(extra);
+        timeline_test_git(root, &args);
+    }
+
+    #[test]
+    fn timeline_bulk_numstat_matches_git_diff_for_root_rename_binary_empty_and_merge() {
+        let root = std::env::temp_dir().join(format!(
+            "myserver-timeline-bulk-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        timeline_test_git(&root, &["init", "-q"]);
+        timeline_test_git(&root, &["config", "user.name", "Timeline Test"]);
+        timeline_test_git(&root, &["config", "user.email", "timeline@example.com"]);
+
+        std::fs::write(root.join("a.txt"), b"one\n").unwrap();
+        std::fs::write(root.join("blob.bin"), [0_u8, 1, 2, 3]).unwrap();
+        timeline_test_git(&root, &["add", "-A"]);
+        timeline_test_commit(&root, &["-m", "root"]);
+
+        std::fs::rename(root.join("a.txt"), root.join("b.txt")).unwrap();
+        timeline_test_git(&root, &["add", "-A"]);
+        timeline_test_commit(&root, &["-m", "rename"]);
+
+        std::fs::write(root.join("blob.bin"), [0_u8, 5, 6, 7, 8]).unwrap();
+        timeline_test_git(&root, &["add", "-A"]);
+        timeline_test_commit(&root, &["-m", "binary"]);
+        timeline_test_commit(&root, &["--allow-empty", "-m", "empty"]);
+
+        let main_branch = timeline_test_git(&root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        timeline_test_git(&root, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(root.join("feature.txt"), b"f1\nf2\nf3\n").unwrap();
+        timeline_test_git(&root, &["add", "feature.txt"]);
+        timeline_test_commit(&root, &["-m", "feature"]);
+        timeline_test_git(&root, &["checkout", "-q", &main_branch]);
+        std::fs::write(root.join("main.txt"), b"main\n").unwrap();
+        timeline_test_git(&root, &["add", "main.txt"]);
+        timeline_test_commit(&root, &["-m", "main"]);
+        timeline_test_git(
+            &root,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "merge",
+                "-q",
+                "--no-ff",
+                "feature",
+                "-m",
+                "merge feature",
+            ],
+        );
+
+        let args = timeline_args(TimelineSpec {
+            scope: "current",
+            first_parent: false,
+            skip: 0,
+            limit: 50,
+            revision: Some("HEAD"),
+            refs: &[],
+            branch: None,
+        });
+        assert!(args.iter().any(|arg| arg == "--numstat"));
+        assert!(args.iter().any(|arg| arg == "--diff-merges=first-parent"));
+        assert!(args.iter().any(|arg| arg == "--root"));
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = git::run_git(&root, &arg_refs).unwrap();
+        assert!(
+            output.status.success(),
+            "git log failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let commits = parse_timeline_records(&output.stdout).unwrap();
+        assert_eq!(commits.len(), 7);
+
+        for commit in &commits {
+            let hash = commit["hash"].as_str().unwrap();
+            let first_parent = commit["parents"]
+                .as_array()
+                .and_then(|parents| parents.first())
+                .and_then(Value::as_str);
+            let expected = git::commit_diff_stats(&root, hash, first_parent).unwrap();
+            assert_eq!(commit["stats"]["files"], expected.files, "{hash}");
+            assert_eq!(commit["stats"]["insertions"], expected.insertions, "{hash}");
+            assert_eq!(commit["stats"]["deletions"], expected.deletions, "{hash}");
+            assert_eq!(
+                commit["stats"]["binaryFiles"], expected.binary_files,
+                "{hash}"
+            );
+        }
+
+        let merge = commits
+            .iter()
+            .find(|commit| commit["subject"] == "merge feature")
+            .unwrap();
+        assert_eq!(merge["stats"]["files"], 1);
+        assert_eq!(merge["stats"]["insertions"], 3);
+        assert_eq!(merge["stats"]["deletions"], 0);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

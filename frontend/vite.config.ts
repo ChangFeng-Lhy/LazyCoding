@@ -6,7 +6,7 @@ import { defineConfig, type Plugin } from 'vite'
 import { brandMarkSvg } from './src/brandMark'
 
 const backendPort = process.env.MYSERVER_BACKEND_PORT || '3000'
-const httpsEnabled = ['1', 'true', 'yes', 'on'].includes((process.env.MYSERVER_HTTPS || '').toLowerCase())
+const httpsEnabled = !['1', 'true', 'yes', 'on'].includes((process.env.MYSERVER_HTTP || '').toLowerCase())
 
 function configDir() {
   if (process.env.MYSERVER_CONFIG_DIR) return process.env.MYSERVER_CONFIG_DIR

@@ -26,6 +26,49 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_COMMIT_HASH_LEN: usize = 4;
 const MAX_COMMIT_HASH_LEN: usize = 64;
 
+/// 聚合后的提交 diff 统计。文件数与行数必须来自同一次 `--numstat` 解析。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CommitDiffStats {
+    pub files: usize,
+    pub insertions: u64,
+    pub deletions: u64,
+    pub binary_files: usize,
+}
+
+impl CommitDiffStats {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            files: 0,
+            insertions: 0,
+            deletions: 0,
+            binary_files: 0,
+        }
+    }
+
+    pub(crate) fn add_numstat(
+        &mut self,
+        added: Option<u64>,
+        deleted: Option<u64>,
+    ) -> Result<(), String> {
+        self.files += 1;
+        match (added, deleted) {
+            (Some(added), Some(deleted)) => {
+                self.insertions = self
+                    .insertions
+                    .checked_add(added)
+                    .ok_or_else(|| "Git 插入行数溢出".to_string())?;
+                self.deletions = self
+                    .deletions
+                    .checked_add(deleted)
+                    .ok_or_else(|| "Git 删除行数溢出".to_string())?;
+            }
+            _ => self.binary_files += 1,
+        }
+        Ok(())
+    }
+}
+
 #[derive(serde::Deserialize)]
 pub struct RepoQuery {
     pub path: Option<String>,
@@ -208,6 +251,108 @@ pub(crate) fn run_git(root: &Path, args: &[&str]) -> std::io::Result<Output> {
 pub(crate) fn is_valid_commit_hash(hash: &str) -> bool {
     (MIN_COMMIT_HASH_LEN..=MAX_COMMIT_HASH_LEN).contains(&hash.len())
         && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// 以第一父提交为基线读取真实 Git diff 统计。
+///
+/// - 普通提交与合并提交：`git diff <first-parent> <commit>`；
+/// - 根提交：`git diff-tree --root`，其语义等同于与空树比较；
+/// - 重命名：显式传 `-M`，一条重命名记录只计一个文件；
+/// - 二进制：Git 输出 `-` 行数，文件仍计数，但插入/删除按 0 聚合；
+/// - 空提交/空 diff：没有 numstat 记录，结果为全 0。
+#[cfg(test)]
+pub(crate) fn commit_diff_stats(
+    root: &Path,
+    hash: &str,
+    first_parent: Option<&str>,
+) -> Result<CommitDiffStats, String> {
+    let args: Vec<String> = if let Some(parent) = first_parent {
+        vec![
+            "diff".to_string(),
+            "--numstat".to_string(),
+            "-z".to_string(),
+            "-M".to_string(),
+            "--no-ext-diff".to_string(),
+            parent.to_string(),
+            hash.to_string(),
+            "--".to_string(),
+        ]
+    } else {
+        vec![
+            "diff-tree".to_string(),
+            "--root".to_string(),
+            "--no-commit-id".to_string(),
+            "-r".to_string(),
+            "--numstat".to_string(),
+            "-z".to_string(),
+            "-M".to_string(),
+            "--no-ext-diff".to_string(),
+            hash.to_string(),
+            "--".to_string(),
+        ]
+    };
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = run_git(root, &arg_refs).map_err(|error| format!("无法执行 git diff：{error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("git diff 退出状态 {}", output.status)
+        } else {
+            stderr
+        });
+    }
+    parse_numstat_z(&output.stdout)
+}
+
+pub(crate) fn parse_numstat_count(raw: &str) -> Result<Option<u64>, String> {
+    if raw == "-" {
+        return Ok(None);
+    }
+    raw.parse::<u64>()
+        .map(Some)
+        .map_err(|_| format!("Git numstat 行数无效：{raw}"))
+}
+
+/// 解析 `git diff --numstat -z` 输出。
+///
+/// 非重命名记录是 `added\tdeleted\tpath\0`；重命名/复制记录是
+/// `added\tdeleted\t\0old\0new\0`。解析时每个顶层记录只计一个文件。
+#[cfg(test)]
+pub(crate) fn parse_numstat_z(stdout: &[u8]) -> Result<CommitDiffStats, String> {
+    let records: Vec<&[u8]> = stdout.split(|byte| *byte == 0).collect();
+    let mut stats = CommitDiffStats::empty();
+    let mut index = 0;
+    while index < records.len() {
+        let record = records[index];
+        index += 1;
+        if record.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(record);
+        let mut fields = text.splitn(3, '\t');
+        let added = fields
+            .next()
+            .ok_or_else(|| "Git numstat 记录缺少插入数".to_string())?;
+        let deleted = fields
+            .next()
+            .ok_or_else(|| "Git numstat 记录缺少删除数".to_string())?;
+        let path = fields
+            .next()
+            .ok_or_else(|| "Git numstat 记录缺少路径".to_string())?;
+
+        if path.is_empty() {
+            // 重命名/复制：随后两个 NUL 字段分别是旧路径和新路径。
+            if index + 2 > records.len() {
+                return Err("Git numstat 重命名记录缺少路径字段".to_string());
+            }
+            index += 2;
+        }
+
+        let additions = parse_numstat_count(added)?;
+        let deletions = parse_numstat_count(deleted)?;
+        stats.add_numstat(additions, deletions)?;
+    }
+    Ok(stats)
 }
 
 fn allowed_path(state: &AppState, raw_path: Option<&str>) -> Result<PathBuf, OpenRepoError> {
@@ -1167,6 +1312,300 @@ mod tests {
         assert_eq!(payload["local"].as_array().map(Vec::len), Some(2));
         assert_eq!(payload["remote"].as_array().map(Vec::len), Some(1));
         assert_eq!(payload["tags"].as_array().map(Vec::len), Some(1));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn git_ok(root: &Path, args: &[&str]) -> String {
+        let output = run_git(root, args).unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn commit_ok(root: &Path, extra_args: &[&str]) {
+        let mut args = vec!["-c", "commit.gpgsign=false", "commit", "-q"];
+        args.extend_from_slice(extra_args);
+        git_ok(root, &args);
+    }
+
+    fn parse_shortstat_oracle(text: &str) -> CommitDiffStats {
+        let mut stats = CommitDiffStats {
+            files: 0,
+            insertions: 0,
+            deletions: 0,
+            binary_files: 0,
+        };
+        for part in text.split(',') {
+            let tokens: Vec<&str> = part.split_whitespace().collect();
+            let Some(value) = tokens.first().and_then(|token| token.parse::<u64>().ok()) else {
+                continue;
+            };
+            if part.contains("file changed") || part.contains("files changed") {
+                stats.files = usize::try_from(value).unwrap();
+            } else if part.contains("insertion") {
+                stats.insertions = value;
+            } else if part.contains("deletion") {
+                stats.deletions = value;
+            }
+        }
+        stats
+    }
+
+    fn parse_plain_numstat_oracle(text: &str) -> CommitDiffStats {
+        let mut stats = CommitDiffStats {
+            files: 0,
+            insertions: 0,
+            deletions: 0,
+            binary_files: 0,
+        };
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            let mut fields = line.splitn(3, '\t');
+            let added = fields.next().unwrap_or("");
+            let deleted = fields.next().unwrap_or("");
+            stats.files += 1;
+            match (
+                parse_numstat_count(added).unwrap(),
+                parse_numstat_count(deleted).unwrap(),
+            ) {
+                (Some(added), Some(deleted)) => {
+                    stats.insertions += added;
+                    stats.deletions += deleted;
+                }
+                _ => stats.binary_files += 1,
+            }
+        }
+        stats
+    }
+
+    fn oracle_diff_args(hash: &str, first_parent: Option<&str>, stat_arg: &str) -> Vec<String> {
+        if let Some(parent) = first_parent {
+            vec![
+                "diff".to_string(),
+                stat_arg.to_string(),
+                "-M".to_string(),
+                parent.to_string(),
+                hash.to_string(),
+                "--".to_string(),
+            ]
+        } else {
+            vec![
+                "diff-tree".to_string(),
+                "--root".to_string(),
+                "--no-commit-id".to_string(),
+                "-r".to_string(),
+                stat_arg.to_string(),
+                hash.to_string(),
+                "--".to_string(),
+            ]
+        }
+    }
+
+    fn assert_stats_match_git_oracle(root: &Path, hash: &str, first_parent: Option<&str>) {
+        let stats = commit_diff_stats(root, hash, first_parent).unwrap();
+
+        let shortstat_args = oracle_diff_args(hash, first_parent, "--shortstat");
+        let shortstat_refs: Vec<&str> = shortstat_args.iter().map(String::as_str).collect();
+        let shortstat_output = run_git(root, &shortstat_refs).unwrap();
+        assert!(shortstat_output.status.success());
+        let shortstat_oracle =
+            parse_shortstat_oracle(&String::from_utf8_lossy(&shortstat_output.stdout));
+        assert_eq!(
+            (stats.files, stats.insertions, stats.deletions),
+            (
+                shortstat_oracle.files,
+                shortstat_oracle.insertions,
+                shortstat_oracle.deletions,
+            ),
+            "shortstat oracle mismatch for {hash}"
+        );
+
+        let numstat_args = oracle_diff_args(hash, first_parent, "--numstat");
+        let numstat_refs: Vec<&str> = numstat_args.iter().map(String::as_str).collect();
+        let numstat_output = run_git(root, &numstat_refs).unwrap();
+        assert!(numstat_output.status.success());
+        let numstat_oracle =
+            parse_plain_numstat_oracle(&String::from_utf8_lossy(&numstat_output.stdout));
+        assert_eq!(stats, numstat_oracle, "numstat oracle mismatch for {hash}");
+    }
+
+    #[test]
+    fn parses_numstat_records_for_renames_binaries_and_empty_diffs() {
+        assert_eq!(
+            parse_numstat_z(b"").unwrap(),
+            CommitDiffStats {
+                files: 0,
+                insertions: 0,
+                deletions: 0,
+                binary_files: 0,
+            }
+        );
+        assert_eq!(
+            parse_numstat_z(b"2\t1\tplain.txt\0-\t-\tblob.bin\00\t0\t\0old.txt\0new.txt\0")
+                .unwrap(),
+            CommitDiffStats {
+                files: 3,
+                insertions: 2,
+                deletions: 1,
+                binary_files: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn diff_stats_match_git_oracle_for_root_empty_rename_binary_and_merges() {
+        let root = temp_repo();
+        git_ok(&root, &["config", "commit.gpgsign", "false"]);
+
+        std::fs::write(root.join("alpha.txt"), b"one\ntwo\n").unwrap();
+        std::fs::write(root.join("blob.bin"), [0_u8, 1, 2, 3]).unwrap();
+        std::fs::write(root.join("empty.dat"), b"").unwrap();
+        git_ok(&root, &["add", "-A"]);
+        commit_ok(&root, &["-m", "root"]);
+        let root_hash = git_ok(&root, &["rev-parse", "HEAD"]);
+        let root_stats = commit_diff_stats(&root, &root_hash, None).unwrap();
+        assert_eq!(
+            root_stats,
+            CommitDiffStats {
+                files: 3,
+                insertions: 2,
+                deletions: 0,
+                binary_files: 1,
+            }
+        );
+        assert_stats_match_git_oracle(&root, &root_hash, None);
+
+        std::fs::rename(root.join("alpha.txt"), root.join("renamed.txt")).unwrap();
+        git_ok(&root, &["add", "-A"]);
+        commit_ok(&root, &["-m", "rename only"]);
+        let rename_hash = git_ok(&root, &["rev-parse", "HEAD"]);
+        let rename_parent = git_ok(&root, &["rev-parse", "HEAD^"]);
+        let rename_stats = commit_diff_stats(&root, &rename_hash, Some(&rename_parent)).unwrap();
+        assert_eq!(
+            rename_stats,
+            CommitDiffStats {
+                files: 1,
+                insertions: 0,
+                deletions: 0,
+                binary_files: 0,
+            }
+        );
+        assert_stats_match_git_oracle(&root, &rename_hash, Some(&rename_parent));
+
+        std::fs::rename(root.join("renamed.txt"), root.join("beta.txt")).unwrap();
+        std::fs::write(root.join("beta.txt"), b"one\ntwo\nthree\n").unwrap();
+        git_ok(&root, &["add", "-A"]);
+        commit_ok(&root, &["-m", "rename and edit"]);
+        let edited_hash = git_ok(&root, &["rev-parse", "HEAD"]);
+        let edited_parent = git_ok(&root, &["rev-parse", "HEAD^"]);
+        let edited_stats = commit_diff_stats(&root, &edited_hash, Some(&edited_parent)).unwrap();
+        assert_eq!(edited_stats.files, 1);
+        assert_eq!(edited_stats.binary_files, 0);
+        assert_stats_match_git_oracle(&root, &edited_hash, Some(&edited_parent));
+
+        std::fs::write(root.join("blob.bin"), [0_u8, 9, 8, 7, 6]).unwrap();
+        git_ok(&root, &["add", "-A"]);
+        commit_ok(&root, &["-m", "binary"]);
+        let binary_hash = git_ok(&root, &["rev-parse", "HEAD"]);
+        let binary_parent = git_ok(&root, &["rev-parse", "HEAD^"]);
+        let binary_stats = commit_diff_stats(&root, &binary_hash, Some(&binary_parent)).unwrap();
+        assert_eq!(
+            binary_stats,
+            CommitDiffStats {
+                files: 1,
+                insertions: 0,
+                deletions: 0,
+                binary_files: 1,
+            }
+        );
+        assert_stats_match_git_oracle(&root, &binary_hash, Some(&binary_parent));
+
+        commit_ok(&root, &["--allow-empty", "-m", "empty"]);
+        let empty_hash = git_ok(&root, &["rev-parse", "HEAD"]);
+        let empty_parent = git_ok(&root, &["rev-parse", "HEAD^"]);
+        assert_eq!(
+            commit_diff_stats(&root, &empty_hash, Some(&empty_parent)).unwrap(),
+            CommitDiffStats {
+                files: 0,
+                insertions: 0,
+                deletions: 0,
+                binary_files: 0,
+            }
+        );
+        assert_stats_match_git_oracle(&root, &empty_hash, Some(&empty_parent));
+
+        let main_branch = git_ok(&root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(root.join("feature.txt"), b"f1\nf2\nf3\n").unwrap();
+        git_ok(&root, &["add", "feature.txt"]);
+        commit_ok(&root, &["-m", "feature"]);
+        git_ok(&root, &["checkout", "-q", &main_branch]);
+        std::fs::write(root.join("main.txt"), b"m1\nm2\n").unwrap();
+        git_ok(&root, &["add", "main.txt"]);
+        commit_ok(&root, &["-m", "main"]);
+        let main_hash = git_ok(&root, &["rev-parse", "HEAD"]);
+        git_ok(
+            &root,
+            &["merge", "-q", "--no-ff", "feature", "-m", "merge feature"],
+        );
+        let merge_hash = git_ok(&root, &["rev-parse", "HEAD"]);
+        let merge_parents: Vec<String> = git_ok(&root, &["show", "-s", "--format=%P", &merge_hash])
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            merge_parents.first().map(String::as_str),
+            Some(main_hash.as_str())
+        );
+        let merge_stats = commit_diff_stats(&root, &merge_hash, Some(&main_hash)).unwrap();
+        assert_eq!(
+            merge_stats,
+            CommitDiffStats {
+                files: 1,
+                insertions: 3,
+                deletions: 0,
+                binary_files: 0,
+            }
+        );
+        assert_stats_match_git_oracle(&root, &merge_hash, Some(&main_hash));
+
+        git_ok(&root, &["checkout", "-q", "-b", "empty-side"]);
+        std::fs::write(root.join("side2.txt"), b"side\n").unwrap();
+        git_ok(&root, &["add", "side2.txt"]);
+        commit_ok(&root, &["-m", "side2"]);
+        git_ok(&root, &["checkout", "-q", &main_branch]);
+        std::fs::write(root.join("main2.txt"), b"main2\n").unwrap();
+        git_ok(&root, &["add", "main2.txt"]);
+        commit_ok(&root, &["-m", "main2"]);
+        let empty_merge_parent = git_ok(&root, &["rev-parse", "HEAD"]);
+        git_ok(
+            &root,
+            &[
+                "merge",
+                "-q",
+                "--no-ff",
+                "-s",
+                "ours",
+                "empty-side",
+                "-m",
+                "empty merge",
+            ],
+        );
+        let empty_merge = git_ok(&root, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            commit_diff_stats(&root, &empty_merge, Some(&empty_merge_parent)).unwrap(),
+            CommitDiffStats {
+                files: 0,
+                insertions: 0,
+                deletions: 0,
+                binary_files: 0,
+            }
+        );
+        assert_stats_match_git_oracle(&root, &empty_merge, Some(&empty_merge_parent));
+
         let _ = std::fs::remove_dir_all(root);
     }
 }

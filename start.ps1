@@ -122,8 +122,8 @@ try {
   }
   if (-not $frontendReady) { throw '等待前端服务启动超时。' }
 
-  $httpsEnabled = @('1', 'true', 'yes', 'on') -contains "$($env:MYSERVER_HTTPS)".ToLowerInvariant()
-  $scheme = if ($httpsEnabled) { 'https' } else { 'http' }
+  $httpEnabled = @('1', 'true', 'yes', 'on') -contains "$($env:MYSERVER_HTTP)".ToLowerInvariant()
+  $scheme = if ($httpEnabled) { 'http' } else { 'https' }
 
   Write-Host ''
   Write-Host "一键启动完成：${scheme}://127.0.0.1:$appPort"

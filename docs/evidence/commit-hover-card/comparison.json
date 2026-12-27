@@ -1,0 +1,66 @@
+{
+  "fixture": {
+    "description": "91 commits total; first page 50 includes root merge, empty merge, rename, binary, empty commit, long message",
+    "baseline_git_log": {
+      "medianMs": 2.61,
+      "p95Ms": 2.92,
+      "bytes": 14395
+    },
+    "bulk_git_log_with_numstat": {
+      "medianMs": 3.7,
+      "p95Ms": 5.54,
+      "bytes": 15336
+    },
+    "bulk_http_timeline": {
+      "medianMs": 34.69,
+      "p95Ms": 35.5,
+      "payloadBytes": 25889
+    }
+  },
+  "heavy_fixture": {
+    "description": "50 commits each changing a 4001-line text file",
+    "baseline_git_log": {
+      "medianMs": 2.43,
+      "p95Ms": 3.06,
+      "bytes": 8764
+    },
+    "bulk_git_log_with_numstat": {
+      "medianMs": 33.18,
+      "p95Ms": 36.79,
+      "bytes": 9417
+    },
+    "one_commit_numstat_medianMs": 2.4
+  },
+  "prototype_on_demand": {
+    "method": "temporary /api/commit/stats endpoint + 512-entry LRU cache, measured in real Chrome against the same 50-row fixture before selecting bulk",
+    "timeline_requests_for_page": 1,
+    "stats_requests_for_6_unique_hovers": 6,
+    "stats_requests_on_repeat_hover_after_cache": 0,
+    "card_ready_ms_range": [
+      102.0,
+      116.6
+    ],
+    "stats_complete_ms_range": [
+      124.1,
+      126.0
+    ],
+    "cache_repeat_complete_ms": 101.9,
+    "scroll_p95_ms": 16.8,
+    "scroll_dropped_frames": 0,
+    "per_stats_http_call_median_ms": 21.89,
+    "naive_50_commit_stats_total_ms": 1095.58
+  },
+  "selected_bulk": {
+    "timeline_requests_for_page": 1,
+    "stats_requests_per_hover": 0,
+    "stats_requests_during_scroll": 0,
+    "card_ready_ms_range": [
+      102.1,
+      108.6
+    ],
+    "stats_present_when_ready": true,
+    "scroll_p95_ms": 16.7,
+    "scroll_dropped_frames": 0
+  },
+  "recommendation": "Use single-command timeline bulk numstat. It keeps hover requests at zero, completes the card ~16-22ms sooner than on-demand first hover, and keeps scroll work unchanged. Reassess only if very large diffs make the 50-commit batch materially slower than one hover."
+}

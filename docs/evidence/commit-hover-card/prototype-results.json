@@ -1,0 +1,42 @@
+{
+  "method": "isolated Teleport/fixed-layer prototype with real Chromium pointer input and 360px card",
+  "open_delay": {
+    "candidates_ms": [0, 60, 100, 140, 200],
+    "measurements": [
+      {"configured_ms": 0, "observed_ready_ms": 14.0, "quick_8_row_scan_opens": 1},
+      {"configured_ms": 60, "observed_ready_ms": 62.4, "quick_8_row_scan_opens": 0},
+      {"configured_ms": 100, "observed_ready_ms": 104.3, "quick_8_row_scan_opens": 0},
+      {"configured_ms": 140, "observed_ready_ms": 143.2, "quick_8_row_scan_opens": 0},
+      {"configured_ms": 200, "observed_ready_ms": 203.4, "quick_8_row_scan_opens": 0}
+    ],
+    "recommended_ms": 100,
+    "reason": "0ms opened during an 8-row rapid scan; 100ms suppresses accidental opens while remaining timely"
+  },
+  "close_delay": {
+    "candidates_ms": [0, 60, 100, 140, 200],
+    "measurements": [
+      {"configured_ms": 0, "observed_hidden_ms": 12.8},
+      {"configured_ms": 60, "observed_hidden_ms": 74.9},
+      {"configured_ms": 100, "observed_hidden_ms": 119.6},
+      {"configured_ms": 140, "observed_hidden_ms": 154.0},
+      {"configured_ms": 200, "observed_hidden_ms": 217.7}
+    ],
+    "recommended_ms": 120,
+    "reason": "allows the pointer to cross the 8px anchor/card gap without flicker and closes promptly after leaving"
+  },
+  "radius_tokens": {
+    "compared": [
+      {"token": "--radius-control", "value_px": 8},
+      {"token": "--radius-component", "value_px": 10},
+      {"token": "--radius-panel", "value_px": 16}
+    ],
+    "recommended": "--radius-panel",
+    "reason": "16px reads as a floating panel at the 360px card width while remaining coherent with existing modal/panel scale"
+  },
+  "placement": {
+    "preferred_order": ["right", "left", "bottom", "top"],
+    "horizontal_shift": "clamp inside viewport with 8px margin",
+    "vertical_shift": "clamp inside viewport; fallback sides use internal body scroll",
+    "reason": "side placement keeps the hover card off the commit graph and expanded file list; desktop layout has space to the right of the 220-420px Git pane"
+  }
+}

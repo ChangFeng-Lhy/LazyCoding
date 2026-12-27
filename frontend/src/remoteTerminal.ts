@@ -13,6 +13,15 @@ export type StorageRemover = Pick<Storage, 'removeItem'>
 export type RemoteConnectionState = 'idle' | 'connecting' | 'connected' | 'disconnected' | 'ended'
 export type QuickballPosition = { edge: 'left' | 'right'; topRatio: number }
 export type DeviceKind = 'phone' | 'tablet' | 'computer'
+export type TerminalSize = { cols: number; rows: number }
+export type RemoteProject = { path: string; name: string; active?: boolean }
+export type RemoteSession = {
+  id: number
+  label: string
+  directory: string
+  projectPath?: string
+  status: 'online'
+}
 export type DeviceDetectionInput = {
   userAgent?: string
   platform?: string
@@ -80,6 +89,35 @@ export function deviceKindLabel(kind: DeviceKind): string {
 
 export function sanitizePinInput(value: string): string {
   return value.replace(/\D/g, '').slice(0, PIN_LENGTH)
+}
+
+export function remoteSessionProjectPath(session: RemoteSession): string {
+  return session.projectPath || session.directory
+}
+
+export function remoteProjectsFromSessions(sessions: RemoteSession[]): RemoteProject[] {
+  const seen = new Set<string>()
+  const projects: RemoteProject[] = []
+  for (const session of sessions) {
+    const path = remoteSessionProjectPath(session)
+    if (!path || seen.has(path)) continue
+    seen.add(path)
+    projects.push({ path, name: session.directory || path, active: projects.length === 0 })
+  }
+  return projects
+}
+
+export function parseTerminalSize(value: unknown): TerminalSize | null {
+  if (!value || typeof value !== 'object') return null
+  const record = value as { cols?: unknown; rows?: unknown }
+  if (typeof record.cols !== 'number' || typeof record.rows !== 'number') return null
+  const cols = record.cols
+  const rows = record.rows
+  if (!Number.isFinite(cols) || !Number.isFinite(rows)) return null
+  return {
+    cols: Math.max(1, Math.min(500, Math.trunc(cols))),
+    rows: Math.max(1, Math.min(200, Math.trunc(rows))),
+  }
 }
 
 export function readSessionToken(storage: StorageReader): string {
@@ -175,16 +213,27 @@ export function createRemoteAuthMessage(
   return { type: 'auth', token, sessionId, deviceKind }
 }
 
+export function createRemoteCreateMessage(
+  token: string,
+  cwd: string,
+  createRequestId: string,
+  deviceKind: DeviceKind = 'computer',
+) {
+  return { type: 'auth', token, cwd, createRequestId, deviceKind }
+}
+
 export function remoteMessageEffect(message: Record<string, unknown>, selectedSessionId: number | null) {
   if (message.type === 'ready') {
-    return message.sessionId === selectedSessionId ? 'ready' as const : 'session-mismatch' as const
+    return selectedSessionId === null || message.sessionId === selectedSessionId
+      ? 'ready' as const
+      : 'session-mismatch' as const
   }
   if (message.type === 'session_missing' || message.type === 'exited' || message.type === 'ended') {
     return 'session-ended' as const
   }
   if (message.type === 'auth_failed') return 'auth-failed' as const
   if (message.type === 'lan_disabled') return 'lan-disabled' as const
-  if (message.type === 'input_rejected' || message.type === 'resize_rejected') return 'control-rejected' as const
+  if (message.type === 'input_rejected' || message.type === 'resize_rejected') return 'rejected' as const
   return 'other' as const
 }
 

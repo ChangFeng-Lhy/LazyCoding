@@ -1,0 +1,9 @@
+{
+  "browser": "Chrome 155.0.8059.84",
+  "card_placement": "right",
+  "pointer_moved_from_row_to_card": "card stayed open",
+  "pointer_moved_outside": "card closed",
+  "configured_open_delay_ms": 100,
+  "configured_close_delay_ms": 120,
+  "focus_steal": false
+}

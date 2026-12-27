@@ -1,0 +1,48 @@
+{
+  "browser": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36",
+  "card": {
+    "id": "commit-hover-card-1",
+    "role": "tooltip",
+    "placement": "right",
+    "text": "F\n作者\nFixture User\n2025年1月1日 09:27\n\nmerge feature branch\n\n0f4f2ca\n·\n1 file\n·\n+3\n-0\n1 个文件，新增 3 行，删除 0 行\nOID\n0f4f2cadfc3c80d6e55df9f8de6ea7b3a9b0db66",
+    "rect": {
+      "x": 370,
+      "y": 451.796875,
+      "right": 730,
+      "bottom": 603.96875,
+      "width": 360,
+      "height": 152.171875
+    },
+    "insideViewport": true,
+    "horizontalOverflow": false,
+    "bodyHorizontalOverflow": false,
+    "bodyScrollHeight": 44,
+    "bodyClientHeight": 44,
+    "computed": {
+      "position": "fixed",
+      "zIndex": "95",
+      "width": "360px",
+      "maxWidth": "1264px",
+      "maxHeight": "153px",
+      "borderTopLeftRadius": "16px",
+      "cornerShape": "superellipse(2)",
+      "clipPath": "none",
+      "overflow": "hidden",
+      "pointerEvents": "auto",
+      "gridTemplateRows": "54.6875px 43.8438px 51.6406px",
+      "subjectOverflowWrap": "anywhere",
+      "subjectWhiteSpace": "pre-wrap",
+      "messageOverflowWrap": null,
+      "messageWhiteSpace": null
+    },
+    "supports": {
+      "cornerShape": true,
+      "clipPathShape": true
+    }
+  },
+  "row": {
+    "nativeTitle": null,
+    "ariaDescribedBy": "commit-hover-card-1"
+  },
+  "timelineContainsStats": true
+}

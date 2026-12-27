@@ -1,0 +1,98 @@
+{
+  "initial": [
+    {
+      "id": "822521.9",
+      "url": "http://127.0.0.1:3123/api/local/session",
+      "method": "POST",
+      "ts": 21112.294496,
+      "response": {
+        "id": "822521.9",
+        "url": "http://127.0.0.1:3123/api/local/session",
+        "status": 200,
+        "mimeType": "application/json",
+        "ts": 21112.370722
+      },
+      "encodedDataLength": 184
+    },
+    {
+      "id": "822521.10",
+      "url": "http://127.0.0.1:3123/api/remote/info",
+      "method": "GET",
+      "ts": 21112.37167,
+      "response": {
+        "id": "822521.10",
+        "url": "http://127.0.0.1:3123/api/remote/info",
+        "status": 200,
+        "mimeType": "application/json",
+        "ts": 21112.377318
+      },
+      "encodedDataLength": 346
+    },
+    {
+      "id": "822521.11",
+      "url": "http://127.0.0.1:3123/api/git?path=%2Fhome%2Flihy%2Fmyserver-hover-fixture-sqql3aef",
+      "method": "GET",
+      "ts": 21112.372351,
+      "response": {
+        "id": "822521.11",
+        "url": "http://127.0.0.1:3123/api/git?path=%2Fhome%2Flihy%2Fmyserver-hover-fixture-sqql3aef",
+        "status": 200,
+        "mimeType": "application/json",
+        "ts": 21112.427007
+      },
+      "encodedDataLength": 611
+    },
+    {
+      "id": "822521.13",
+      "url": "http://127.0.0.1:3123/api/timeline?skip=0&limit=50&scope=current&path=%2Fhome%2Flihy%2Fmyserver-hover-fixture-sqql3aef",
+      "method": "GET",
+      "ts": 21112.427995,
+      "response": {
+        "id": "822521.13",
+        "url": "http://127.0.0.1:3123/api/timeline?skip=0&limit=50&scope=current&path=%2Fhome%2Flihy%2Fmyserver-hover-fixture-sqql3aef",
+        "status": 200,
+        "mimeType": "application/json",
+        "ts": 21112.462698
+      },
+      "encodedDataLength": 26000
+    }
+  ],
+  "hoverPhase": [
+    {
+      "id": "822521.18",
+      "url": "http://127.0.0.1:3123/api/head?path=%2Fhome%2Flihy%2Fmyserver-hover-fixture-sqql3aef",
+      "method": "GET",
+      "ts": 21114.294193
+    },
+    {
+      "id": "822521.19",
+      "url": "http://127.0.0.1:3123/api/head?path=%2Fhome%2Flihy%2Fmyserver-hover-fixture-sqql3aef",
+      "method": "GET",
+      "ts": 21116.294244
+    }
+  ],
+  "hoverPhaseResponses": [
+    {
+      "id": "822521.18",
+      "url": "http://127.0.0.1:3123/api/head?path=%2Fhome%2Flihy%2Fmyserver-hover-fixture-sqql3aef",
+      "status": 200,
+      "mimeType": "application/json",
+      "ts": 21114.316743
+    },
+    {
+      "id": "822521.19",
+      "url": "http://127.0.0.1:3123/api/head?path=%2Fhome%2Flihy%2Fmyserver-hover-fixture-sqql3aef",
+      "status": 200,
+      "mimeType": "application/json",
+      "ts": 21116.316626
+    }
+  ],
+  "statsRequestCount": 0,
+  "summary": {
+    "initialTimelineRequests": 1,
+    "timelineRequestsAcrossEvidenceReloads": 2,
+    "commitStatsRequests": 0,
+    "hoveredDistinctCommits": 6,
+    "extraRequestsCausedByHover": 0
+  }
+}

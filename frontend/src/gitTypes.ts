@@ -20,8 +20,12 @@ export type TimelineCommit = {
   author: string
   email: string
   date: string
+  authorDate?: string
+  committer?: string
+  committerDate?: string
   parents: string[]
   refs: TimelineRef[]
+  stats?: CommitStats
 }
 
 export type CommitFile = {
@@ -41,6 +45,9 @@ export type CommitDetail = {
   author: string
   email: string
   date: string
+  authorDate?: string
+  committer?: string
+  committerDate?: string
   parents: string[]
   files: CommitFile[]
 }
@@ -49,6 +56,14 @@ export type CommitDetailState = {
   loading: boolean
   error: string
   data: CommitDetail | null
+}
+
+/** 与后端同一次 Git numstat 解析得到的聚合统计。 */
+export type CommitStats = {
+  files: number
+  insertions: number
+  deletions: number
+  binaryFiles: number
 }
 
 export type GitRefKind = 'branch' | 'remote' | 'tag'

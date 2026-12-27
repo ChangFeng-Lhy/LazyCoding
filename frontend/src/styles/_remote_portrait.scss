@@ -8,7 +8,7 @@
   --portrait-red: #c75d50;
   --portrait-green: #76b89d;
   min-width: 320px;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto minmax(0, 1fr);
   padding-top: max(env(safe-area-inset-top), 0px);
   background: var(--portrait-chassis);
   color: var(--portrait-text);
@@ -19,15 +19,32 @@
 }
 
 .remote-shell.remote-portrait.is-unpaired .remote-terminal-frame,
-.remote-shell.remote-portrait.is-unpaired .remote-status {
+.remote-shell.remote-portrait.is-unpaired .remote-notice {
   display: none;
 }
 
 .remote-shell.remote-portrait .remote-header {
-  min-height: 52px;
-  padding: 0 max(12px, env(safe-area-inset-right)) 0 max(12px, env(safe-area-inset-left));
+  min-height: 0;
+  padding: 0;
   border-bottom: 1px solid var(--portrait-seam);
   background: var(--portrait-chassis);
+}
+
+.remote-shell.remote-portrait .remote-header-row {
+  min-height: 52px;
+  padding: 0 max(12px, env(safe-area-inset-right)) 0 max(12px, env(safe-area-inset-left));
+}
+
+.remote-shell.remote-portrait .remote-project-picker {
+  padding: 0 max(12px, env(safe-area-inset-right)) 9px max(12px, env(safe-area-inset-left));
+}
+
+.remote-shell.remote-portrait .remote-project-picker select {
+  height: 44px;
+  border-color: var(--portrait-seam);
+  background: var(--portrait-panel);
+  color: var(--portrait-text);
+  font-size: 13px;
 }
 
 .remote-shell.remote-portrait .remote-brand {
@@ -179,7 +196,8 @@
 
 .remote-shell.remote-portrait.is-paired .remote-session-picker {
   min-height: 62px;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  display: flex;
+  align-items: center;
   gap: 7px;
   margin: 10px max(12px, env(safe-area-inset-right)) 0 max(12px, env(safe-area-inset-left));
   padding: 7px 7px 7px 14px;
@@ -191,12 +209,11 @@
 
 .remote-shell.remote-portrait .remote-session-select-wrap {
   min-width: 0;
+  flex: 1;
 }
 
 .remote-shell.remote-portrait .remote-session-label {
-  color: var(--portrait-amber);
-  font: 10px var(--mono);
-  letter-spacing: .05em;
+  display: none;
 }
 
 .remote-shell.remote-portrait .remote-session-select-wrap select {
@@ -211,6 +228,7 @@
 }
 
 .remote-shell.remote-portrait .remote-connect-button,
+.remote-shell.remote-portrait .remote-keyboard-button,
 .remote-shell.remote-portrait .remote-refresh-button {
   min-height: 44px;
   border-color: var(--portrait-seam);
@@ -230,12 +248,26 @@
   color: var(--muted);
 }
 
+.remote-shell.remote-portrait .remote-keyboard-button {
+  min-width: 48px;
+  padding: 0 8px;
+  color: var(--portrait-text);
+  font-size: 12px;
+}
+
+.remote-shell.remote-portrait .remote-keyboard-button.active {
+  border-color: var(--portrait-amber);
+  background: var(--portrait-amber);
+  color: #14201f;
+  font-weight: 680;
+}
+
 .remote-shell.remote-portrait .remote-terminal-frame {
   position: relative;
   margin: 10px max(12px, env(safe-area-inset-right)) 0 max(12px, env(safe-area-inset-left));
   border: 1px solid var(--portrait-seam);
   border-left: 4px solid var(--dim);
-  border-radius: 10px 10px 4px 4px;
+  border-radius: 10px;
   background: var(--portrait-panel-deep);
   overflow: hidden;
 }
@@ -254,57 +286,30 @@
 }
 
 .remote-shell.remote-portrait .remote-terminal-host {
-  padding: 10px 8px 8px 12px;
+  padding: 0;
 }
 
 .remote-shell.remote-portrait .remote-terminal-host .xterm {
-  padding: 0;
+  padding: 10px 8px 8px 12px;
 }
 
 .remote-shell.remote-portrait .remote-terminal-placeholder {
   background: var(--portrait-panel-deep);
 }
 
-.remote-shell.remote-portrait .remote-status {
-  min-height: 54px;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  gap: 6px 9px;
-  margin: 0 max(12px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
-  padding: 8px 10px 8px 13px;
-  border: 1px solid var(--portrait-seam);
-  border-left: 3px solid var(--portrait-amber);
-  border-radius: 4px 10px 10px 10px;
-  background: var(--portrait-panel);
+.remote-shell.remote-portrait .remote-notice {
+  right: 10px;
+  top: 10px;
+  left: 10px;
+  padding: 9px 11px;
+  border-color: #7b4e49;
+  background: #2b1e20ed;
 }
 
-.remote-shell.remote-portrait .remote-connection-label {
-  color: var(--portrait-text);
-  font-size: 11px;
-}
-
-.remote-shell.remote-portrait .remote-control-action {
-  grid-column: auto;
-}
-
-.remote-shell.remote-portrait .remote-control-action button {
-  min-height: 44px;
-  border-color: var(--portrait-amber);
-  background: transparent;
-  color: var(--portrait-amber);
-}
-
-.remote-shell.remote-portrait .remote-status-message {
-  color: var(--muted);
-  font-size: 11px;
-}
-
-.remote-shell.remote-portrait .remote-transport-note {
-  color: var(--portrait-amber);
-  font: 10px var(--mono);
-}
-
-.remote-shell.remote-portrait .remote-transport-note.secure {
-  color: var(--portrait-green);
+.remote-shell.remote-portrait .remote-pair-error {
+  border-color: #6b4543;
+  background: #2c1e20;
+  color: #f0b3aa;
 }
 
 .remote-shell.remote-portrait .remote-quickball {
@@ -379,7 +384,4 @@
     font-size: 27px;
   }
 
-  .remote-shell.remote-portrait .remote-status-message {
-    display: none;
-  }
 }

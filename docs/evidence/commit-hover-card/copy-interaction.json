@@ -1,0 +1,42 @@
+{
+  "before": {
+    "hashText": "df36b77",
+    "fullOid": "df36b77158686334f410bfa468772a8515c5e047bf12be84bfa3a18d9c818ad5",
+    "hashRect": {
+      "x": 406,
+      "y": 496.578125
+    },
+    "hashTag": "CODE",
+    "hashRole": null,
+    "hashTabindex": null,
+    "cardTabindex": null,
+    "activeTag": "BODY",
+    "activeInsideCard": false
+  },
+  "afterClick": {
+    "cardPresent": true,
+    "copyProbe": {
+      "called": true,
+      "value": "df36b77158686334f410bfa468772a8515c5e047bf12be84bfa3a18d9c818ad5",
+      "command": "copy"
+    },
+    "statusText": "已复制完整 OID",
+    "statusRole": "status",
+    "statusLive": "polite",
+    "activeTag": "BODY",
+    "activeInsideCard": false,
+    "hashStillVisible": true
+  },
+  "afterTimer": {
+    "statusPresent": false,
+    "cardPresent": true
+  },
+  "failure": {
+    "statusText": "复制失败",
+    "failedClass": true,
+    "cardPresent": true
+  },
+  "closed": true,
+  "expectedFullOid": "df36b77158686334f410bfa468772a8515c5e047bf12be84bfa3a18d9c818ad5",
+  "copiedMatchesFullOid": true
+}

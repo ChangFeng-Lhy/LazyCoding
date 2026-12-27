@@ -276,6 +276,238 @@
   overflow: hidden;
 }
 
+/* Commit hover card: teleported to body so pane/list clipping cannot cut it off. */
+.commit-hover-card {
+  position: fixed;
+  z-index: 95;
+  top: 0;
+  left: 0;
+  width: min(360px, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  overflow: hidden;
+  border: 1px solid #46545a;
+  border-radius: var(--radius-panel);
+  background: var(--panel2);
+  color: var(--text);
+  box-shadow:
+    0 22px 52px -20px rgb(0 0 0 / 88%),
+    0 9px 22px -13px rgb(0 0 0 / 72%),
+    inset 0 1px 0 rgb(255 255 255 / 9%);
+  pointer-events: auto;
+  user-select: text;
+  visibility: hidden;
+  opacity: 0;
+  transition:
+    opacity 80ms var(--ease-surface),
+    visibility 0s linear 80ms;
+}
+
+.commit-hover-card.ready {
+  visibility: visible;
+  opacity: 1;
+  transition-delay: 0s;
+}
+
+.commit-card-head {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.commit-card-avatar {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border: 1px solid #4a595f;
+  border-radius: var(--radius-control);
+  background: #2b373d;
+  color: var(--amber);
+  font: 700 11px var(--mono);
+}
+
+.commit-card-who {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  gap: 2px;
+}
+
+.commit-card-person {
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.commit-card-role {
+  flex: none;
+  color: var(--dim);
+  font-size: 9px;
+  line-height: 1.3;
+}
+
+.commit-card-author {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 620;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.commit-card-time {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.commit-card-body {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 12px 14px 13px;
+  scrollbar-color: #46555b transparent;
+  scrollbar-width: thin;
+}
+
+.commit-card-subject {
+  margin: 0;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 630;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.commit-card-message {
+  margin: 7px 0 0;
+  color: #b8c3c2;
+  font-size: 11px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.commit-card-foot {
+  min-width: 0;
+  display: grid;
+  gap: 5px;
+  padding: 9px 14px 10px;
+  border-top: 1px solid var(--line-soft);
+  background: #1b2327;
+  color: var(--muted);
+}
+
+.commit-card-summary {
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  font: 10px/1.45 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.commit-card-hash {
+  color: var(--amber);
+  font: inherit;
+  cursor: pointer;
+  user-select: none;
+  text-decoration: underline;
+  text-decoration-color: transparent;
+  text-underline-offset: 2px;
+  transition:
+    filter 120ms ease-out,
+    text-decoration-color 120ms ease-out;
+}
+
+.commit-card-hash:hover {
+  filter: brightness(1.15);
+  text-decoration-color: currentColor;
+}
+
+.commit-card-copy-status {
+  color: var(--green);
+  font: 9px/1.4 var(--mono);
+  white-space: nowrap;
+}
+
+.commit-card-copy-status.failed {
+  color: var(--red);
+}
+
+.commit-card-stats {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+
+.commit-card-sep {
+  flex: none;
+  color: var(--dim);
+}
+
+.commit-card-added {
+  color: var(--green);
+}
+
+.commit-card-deleted {
+  color: var(--red);
+}
+
+.commit-card-stats-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--dim);
+  font: 9px/1.4 var(--mono);
+  white-space: normal;
+}
+
+.commit-card-stats-state.error {
+  color: #c9857c;
+}
+
+.commit-card-oid-line {
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  color: var(--dim);
+  font: 9px/1.35 var(--mono);
+}
+
+.commit-card-oid-label {
+  flex: none;
+  color: var(--dim);
+  font-size: 8px;
+  letter-spacing: .08em;
+}
+
+.commit-card-full-oid {
+  min-width: 0;
+  color: #7d8c8e;
+  font: inherit;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
 .no-project {
   min-height: 0;
   margin: 0 10px 8px;
@@ -412,7 +644,8 @@ button:focus-visible,
     .diff-state .diff-retry,
     .link-button,
     .end-action,
-    .open-button
+    .open-button,
+    .commit-hover-card
   ) {
     corner-shape: superellipse(2);
   }
@@ -425,6 +658,9 @@ button:focus-visible,
     }
     :is(.folder-modal) {
       --continuous-corner-radius: var(--radius-modal);
+    }
+    :is(.commit-hover-card) {
+      --continuous-corner-radius: var(--radius-panel);
     }
     :is(
       .topbar,
@@ -496,7 +732,8 @@ button:focus-visible,
       .diff-state .diff-retry,
       .link-button,
       .end-action,
-      .open-button
+      .open-button,
+      .commit-hover-card
     ) {
       @include design.continuous-shape
     }
@@ -555,8 +792,10 @@ button:focus-visible,
 
 @media (prefers-reduced-motion: reduce) {
   .folder-modal,
-  .terminal-context-menu {
+  .terminal-context-menu,
+  .commit-hover-card {
     animation: none;
+    transition: none;
   }
   .term-item,
   .main-tab,

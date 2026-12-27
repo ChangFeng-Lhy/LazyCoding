@@ -1,0 +1,70 @@
+{
+  "shapeCases": [
+    {
+      "needle": "empty merge diff",
+      "placement": "right",
+      "text": "F | 作者 | Fixture User | 2025年1月1日 09:30 |  | empty merge diff |  | e6f32b8 | · | 0 files | · | +0 | -0 | 0 个文件，新增 0 行，删除 0 行 | OID | e6f32b8374684a3cf41c1d5f08ec70df2d35f0d5",
+      "readyMs": 103.4
+    },
+    {
+      "needle": "merge feature branch",
+      "placement": "right",
+      "text": "F | 作者 | Fixture User | 2025年1月1日 09:27 |  | merge feature branch |  | 0f4f2ca | · | 1 file | · | +3 | -0 | 1 个文件，新增 3 行，删除 0 行 | OID | 0f4f2cadfc3c80d6e55df9f8de6ea7b3a9b0db66",
+      "readyMs": 102
+    },
+    {
+      "needle": "binary change",
+      "placement": "right",
+      "text": "F | 作者 | Fixture User | 2025年1月1日 09:22 |  | binary change |  | d295c48 | · | 1 file | · | +0 | -0 | 1 个文件，新增 0 行，删除 0 行，其中 1 个二进制文件 | OID | d295c484437b6a95ee69651b5cc33ef229ba8d56",
+      "readyMs": 102.3
+    },
+    {
+      "needle": "rename only",
+      "placement": "right",
+      "text": "F | 作者 | Fixture User | 2025年1月1日 09:21 |  | rename only |  | d0e1ac5 | · | 1 file | · | +0 | -0 | 1 个文件，新增 0 行，删除 0 行 | OID | d0e1ac5d4c5c6d79eb111b354f229c619edff4d9",
+      "readyMs": 102.5
+    },
+    {
+      "needle": "empty commit",
+      "placement": "right",
+      "text": "F | 作者 | Fixture User | 2025年1月1日 09:23 |  | empty commit |  | 344acdf | · | 0 files | · | +0 | -0 | 0 个文件，新增 0 行，删除 0 行 | OID | 344acdf8e1b4df9a815ff08f3dc307eea3f03a9d",
+      "readyMs": 102.1
+    }
+  ],
+  "longCase": {
+    "readyMs": 109.3,
+    "placement": "right",
+    "insideViewport": true,
+    "horizontalOverflow": false,
+    "bodyHorizontalOverflow": false,
+    "bodyScrollHeight": 1096,
+    "bodyClientHeight": 676,
+    "scrollTopPreserved": true,
+    "plainTextSafe": true,
+    "computed": {
+      "position": "fixed",
+      "zIndex": "95",
+      "width": "360px",
+      "maxWidth": "1264px",
+      "maxHeight": "784px",
+      "borderTopLeftRadius": "16px",
+      "cornerShape": "superellipse(2)",
+      "clipPath": "none",
+      "overflow": "hidden",
+      "pointerEvents": "auto",
+      "gridTemplateRows": "54.6875px 675.672px 51.6406px",
+      "subjectOverflowWrap": "anywhere",
+      "subjectWhiteSpace": "pre-wrap",
+      "messageOverflowWrap": "anywhere",
+      "messageWhiteSpace": "pre-wrap"
+    }
+  },
+  "hoverLatencyMs": [
+    118.6,
+    103.4,
+    102,
+    102.3,
+    102.5,
+    102.1
+  ]
+}

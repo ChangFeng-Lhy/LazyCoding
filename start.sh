@@ -3,9 +3,9 @@ set -Eeuo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 APP_PORT="${MYSERVER_APP_PORT:-8888}"
-SCHEME="http"
-case "${MYSERVER_HTTPS:-}" in
-  1|true|TRUE|yes|YES|on|ON) SCHEME="https" ;;
+SCHEME="https"
+case "${MYSERVER_HTTP:-}" in
+  1|true|TRUE|yes|YES|on|ON) SCHEME="http" ;;
 esac
 BACKEND_PORT=3000
 BACKEND_PID=""

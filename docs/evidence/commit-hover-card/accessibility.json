@@ -1,0 +1,26 @@
+{
+  "focusState": {
+    "matchesFocusVisible": true,
+    "activeIsRow": true,
+    "cardPresent": true,
+    "cardId": "commit-hover-card-1",
+    "rowDescribedBy": "commit-hover-card-1",
+    "cardRole": "tooltip",
+    "cardHasTabindex": false
+  },
+  "rowAX": {
+    "role": "button",
+    "name": "› merge feature branch Fixture User",
+    "description": "作者 Fixture User 2025年1月1日 09:27 merge feature branch 唯一短哈希 0f4f2ca 1 个文件，新增 3 行，删除 0 行 OID 0f4f2cadfc3c80d6e55df9f8de6ea7b3a9b0db66",
+    "focused": true
+  },
+  "tooltipAX": {
+    "role": "tooltip",
+    "name": "merge feature branch 唯一短哈希 0f4f2ca 1 个文件，新增 3 行，删除 0 行 OID 0f4f2cadfc3c80d6e55df9f8de6ea7b3a9b0db66",
+    "ignored": false
+  },
+  "afterEscape": {
+    "cardPresent": false,
+    "activeIsRow": true
+  }
+}

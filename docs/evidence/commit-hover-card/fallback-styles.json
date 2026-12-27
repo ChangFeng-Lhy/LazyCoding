@@ -1,0 +1,24 @@
+{
+  "browser": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/138.0.0.0 Safari/537.36",
+  "supports": {
+    "cornerShape": false,
+    "clipPathShape": true
+  },
+  "placement": "right",
+  "rect": {
+    "x": 250,
+    "y": 384.296875,
+    "right": 610,
+    "bottom": 536.46875,
+    "width": 360,
+    "height": 152.171875
+  },
+  "computed": {
+    "borderTopLeftRadius": "16px",
+    "clipPath": "shape(from 16px 0px, hline to calc(100% - 16px), curve to 100% 16px with calc(100% - 1.44px) 0px / 100% 1.44px, vline to calc(100% - 16px), curve to calc(100% - 16px) 100% with 100% calc(100% - 1.44px) / calc(100% - 1.44px) 100%, hline to 16px, curve to 0px calc(100% - 16px) with 14.56px 100% / 0px calc(100% - 1.44px), vline to 16px, curve to 16px 0px with 0px 1.44px / 1.44px 0px, close)",
+    "position": "fixed",
+    "zIndex": "95",
+    "width": "360px",
+    "overflow": "hidden"
+  }
+}

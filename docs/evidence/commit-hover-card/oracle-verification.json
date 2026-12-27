@@ -1,0 +1,134 @@
+{
+  "repo": "/home/lihy/myserver-hover-fixture-sqql3aef",
+  "commitsChecked": 91,
+  "mismatches": [],
+  "sampleCases": [
+    {
+      "subject": "empty merge diff",
+      "short": "e6f32b8",
+      "parents": 2,
+      "oracleShortstat": "(empty)",
+      "oracleNumstat": {
+        "files": 0,
+        "insertions": 0,
+        "deletions": 0,
+        "binaryFiles": 0
+      },
+      "apiStats": {
+        "binaryFiles": 0,
+        "deletions": 0,
+        "files": 0,
+        "insertions": 0
+      }
+    },
+    {
+      "subject": "merge feature branch",
+      "short": "0f4f2ca",
+      "parents": 2,
+      "oracleShortstat": "1 file changed, 3 insertions(+)",
+      "oracleNumstat": {
+        "files": 1,
+        "insertions": 3,
+        "deletions": 0,
+        "binaryFiles": 0
+      },
+      "apiStats": {
+        "binaryFiles": 0,
+        "deletions": 0,
+        "files": 1,
+        "insertions": 3
+      }
+    },
+    {
+      "subject": "超长提交说明 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA_<i",
+      "short": "e28d973",
+      "parents": 1,
+      "oracleShortstat": "1 file changed, 2 insertions(+)",
+      "oracleNumstat": {
+        "files": 1,
+        "insertions": 2,
+        "deletions": 0,
+        "binaryFiles": 0
+      },
+      "apiStats": {
+        "binaryFiles": 0,
+        "deletions": 0,
+        "files": 1,
+        "insertions": 2
+      }
+    },
+    {
+      "subject": "empty commit",
+      "short": "344acdf",
+      "parents": 1,
+      "oracleShortstat": "(empty)",
+      "oracleNumstat": {
+        "files": 0,
+        "insertions": 0,
+        "deletions": 0,
+        "binaryFiles": 0
+      },
+      "apiStats": {
+        "binaryFiles": 0,
+        "deletions": 0,
+        "files": 0,
+        "insertions": 0
+      }
+    },
+    {
+      "subject": "binary change",
+      "short": "d295c48",
+      "parents": 1,
+      "oracleShortstat": "1 file changed, 0 insertions(+), 0 deletions(-)",
+      "oracleNumstat": {
+        "files": 1,
+        "insertions": 0,
+        "deletions": 0,
+        "binaryFiles": 1
+      },
+      "apiStats": {
+        "binaryFiles": 1,
+        "deletions": 0,
+        "files": 1,
+        "insertions": 0
+      }
+    },
+    {
+      "subject": "rename only",
+      "short": "d0e1ac5",
+      "parents": 1,
+      "oracleShortstat": "1 file changed, 0 insertions(+), 0 deletions(-)",
+      "oracleNumstat": {
+        "files": 1,
+        "insertions": 0,
+        "deletions": 0,
+        "binaryFiles": 0
+      },
+      "apiStats": {
+        "binaryFiles": 0,
+        "deletions": 0,
+        "files": 1,
+        "insertions": 0
+      }
+    },
+    {
+      "subject": "root commit",
+      "short": "ef262f5",
+      "parents": 0,
+      "oracleShortstat": "3 files changed, 62 insertions(+)",
+      "oracleNumstat": {
+        "files": 3,
+        "insertions": 62,
+        "deletions": 0,
+        "binaryFiles": 1
+      },
+      "apiStats": {
+        "binaryFiles": 1,
+        "deletions": 0,
+        "files": 3,
+        "insertions": 62
+      }
+    }
+  ],
+  "allMatched": true
+}

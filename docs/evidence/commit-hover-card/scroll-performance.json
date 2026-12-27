@@ -1,0 +1,22 @@
+{
+  "elapsedMs": 1975.2000000029802,
+  "rows": 50,
+  "p50": 16.699999999999818,
+  "p95": 16.700000000000728,
+  "max": 16.800000000000182,
+  "droppedOver25ms": 0,
+  "scrollHeight": 1139,
+  "clientHeight": 303,
+  "apiRequestsDuringScroll": [
+    {
+      "url": "http://127.0.0.1:3123/api/head?path=%2Fhome%2Flihy%2Fmyserver-hover-fixture-sqql3aef",
+      "response": {
+        "id": "822521.20",
+        "url": "http://127.0.0.1:3123/api/head?path=%2Fhome%2Flihy%2Fmyserver-hover-fixture-sqql3aef",
+        "status": 200,
+        "mimeType": "application/json",
+        "ts": 21118.316963
+      }
+    }
+  ]
+}

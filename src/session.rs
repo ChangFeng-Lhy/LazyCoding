@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::{Read, Write},
     path::PathBuf,
     sync::{
@@ -15,6 +15,8 @@ use tokio::sync::broadcast;
 
 const HISTORY_BYTES: usize = 128 * 1024;
 const EVENT_CAPACITY: usize = 512;
+const INITIAL_COLS: u16 = 100;
+const INITIAL_ROWS: u16 = 32;
 
 #[derive(Debug, Clone)]
 pub struct ShellSpec {
@@ -30,102 +32,92 @@ pub struct HistoryChunk {
 
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
-    Output {
-        seq: u64,
-        data: Vec<u8>,
-    },
-    ControlChanged {
-        owner: Option<(u64, String)>,
-        pending: Option<(u64, String)>,
-        resolved: Option<(u64, bool)>,
-    },
+    Output { seq: u64, data: Vec<u8> },
+    Resized { cols: u16, rows: u16 },
     Exited,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ControlState {
-    pub owner: Option<(u64, String)>,
-    pub pending: Option<(u64, String)>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewportPriority {
+    Local,
+    Remote,
 }
 
-#[derive(Debug, Default)]
-struct ControlLease {
-    owner: Option<(u64, String)>,
-    pending: Option<(u64, String)>,
+/// 多个客户端共享同一个 PTY。本机连接存在时，以本机连接的最小行列数为准，
+/// 防止手机等远端接入反向压缩本机 Codex CLI 的显示高度和宽度；没有本机连接时，
+/// 才由所有远端连接中的最小行列数决定共享 PTY 尺寸。
+#[derive(Debug)]
+struct ViewportSet {
+    local_sizes: HashMap<u64, (u16, u16)>,
+    remote_sizes: HashMap<u64, (u16, u16)>,
+    current: (u16, u16),
 }
 
-impl ControlLease {
-    fn acquire(&mut self, connection_id: u64, client_name: &str) -> bool {
-        if self.owner.is_none() {
-            self.owner = Some((connection_id, client_name.to_string()));
+impl ViewportSet {
+    fn new(cols: u16, rows: u16) -> Self {
+        Self {
+            local_sizes: HashMap::new(),
+            remote_sizes: HashMap::new(),
+            current: (cols, rows),
         }
-        self.owner
-            .as_ref()
-            .is_some_and(|(owner, _)| *owner == connection_id)
     }
 
-    fn request(&mut self, connection_id: u64, client_name: &str) -> Option<u64> {
-        if self
-            .owner
-            .as_ref()
-            .is_some_and(|(owner, _)| *owner == connection_id)
+    fn current(&self) -> (u16, u16) {
+        self.current
+    }
+
+    fn minimum(sizes: &HashMap<u64, (u16, u16)>) -> Option<(u16, u16)> {
+        if sizes.is_empty() {
+            return None;
+        }
+        let cols = sizes.values().map(|(cols, _)| *cols).min().unwrap_or(1);
+        let rows = sizes.values().map(|(_, rows)| *rows).min().unwrap_or(1);
+        Some((cols, rows))
+    }
+
+    fn effective(&self) -> (u16, u16) {
+        Self::minimum(&self.local_sizes)
+            .or_else(|| Self::minimum(&self.remote_sizes))
+            .unwrap_or(self.current)
+    }
+
+    fn insert(
+        &mut self,
+        connection_id: u64,
+        priority: ViewportPriority,
+        cols: u16,
+        rows: u16,
+    ) -> Option<(u16, u16)> {
+        match priority {
+            ViewportPriority::Local => {
+                self.remote_sizes.remove(&connection_id);
+                self.local_sizes.insert(connection_id, (cols, rows));
+            }
+            ViewportPriority::Remote => {
+                self.local_sizes.remove(&connection_id);
+                self.remote_sizes.insert(connection_id, (cols, rows));
+            }
+        }
+        let next = self.effective();
+        if next == self.current {
+            return None;
+        }
+        self.current = next;
+        Some(next)
+    }
+
+    fn remove(&mut self, connection_id: u64) -> Option<(u16, u16)> {
+        if self.local_sizes.remove(&connection_id).is_none()
+            && self.remote_sizes.remove(&connection_id).is_none()
         {
-            return Some(connection_id);
+            return None;
         }
-        let Some((owner, _)) = self.owner.as_ref() else {
-            self.owner = Some((connection_id, client_name.to_string()));
-            return Some(connection_id);
-        };
-        if self.pending.is_none() {
-            self.pending = Some((connection_id, client_name.to_string()));
+        let next = self.effective();
+        if next == self.current {
+            return None;
         }
-        Some(*owner)
-    }
-
-    fn resolve(&mut self, owner_id: u64, requester_id: u64, approved: bool) -> bool {
-        let owns_control = self
-            .owner
-            .as_ref()
-            .is_some_and(|(owner, _)| *owner == owner_id);
-        let is_pending = self
-            .pending
-            .as_ref()
-            .is_some_and(|(requester, _)| *requester == requester_id);
-        if !owns_control || !is_pending {
-            return false;
-        }
-        if approved {
-            self.owner = self.pending.take();
-        } else {
-            self.pending = None;
-        }
-        true
-    }
-
-    fn disconnect(&mut self, connection_id: u64) -> bool {
-        let pending_disconnected = self
-            .pending
-            .as_ref()
-            .is_some_and(|(requester, _)| *requester == connection_id);
-        if pending_disconnected {
-            self.pending = None;
-        }
-        if !self
-            .owner
-            .as_ref()
-            .is_some_and(|(owner, _)| *owner == connection_id)
-        {
-            return pending_disconnected;
-        }
-        self.owner = self.pending.take();
-        true
-    }
-
-    fn state(&self) -> ControlState {
-        ControlState {
-            owner: self.owner.clone(),
-            pending: self.pending.clone(),
-        }
+        self.current = next;
+        Some(next)
     }
 }
 
@@ -203,14 +195,14 @@ pub struct Session {
     history: Arc<Mutex<OutputRing>>,
     events: broadcast::Sender<SessionEvent>,
     alive: Arc<AtomicBool>,
-    control: Mutex<ControlLease>,
+    viewport: Mutex<ViewportSet>,
 }
 
 impl Session {
     fn spawn(id: u64, spec: &ShellSpec) -> Result<Self> {
         let pty = native_pty_system().openpty(PtySize {
-            rows: 32,
-            cols: 100,
+            rows: INITIAL_ROWS,
+            cols: INITIAL_COLS,
             pixel_width: 0,
             pixel_height: 0,
         })?;
@@ -262,7 +254,7 @@ impl Session {
             history,
             events,
             alive,
-            control: Mutex::new(ControlLease::default()),
+            viewport: Mutex::new(ViewportSet::new(INITIAL_COLS, INITIAL_ROWS)),
         })
     }
 
@@ -278,89 +270,55 @@ impl Session {
         &self.cwd
     }
 
-    pub fn control_state(&self) -> ControlState {
-        lock(&self.control).state()
+    pub fn viewport_size(&self) -> (u16, u16) {
+        lock(&self.viewport).current()
     }
 
-    pub fn is_control_owner(&self, connection_id: u64) -> bool {
-        lock(&self.control)
-            .owner
-            .as_ref()
-            .is_some_and(|(owner, _)| *owner == connection_id)
-    }
-
-    pub fn acquire_control(&self, connection_id: u64, client_name: &str) -> bool {
-        let mut control = lock(&self.control);
-        let acquired = control.acquire(connection_id, client_name);
-        if acquired {
-            self.publish_control(&control, None);
+    /// 记录连接端希望的终端尺寸。本机连接存在时始终优先采用本机尺寸；
+    /// 没有本机连接时，远端连接之间才取最小行列数。
+    pub fn set_viewport(
+        &self,
+        connection_id: u64,
+        priority: ViewportPriority,
+        cols: u16,
+        rows: u16,
+    ) -> Result<()> {
+        let cols = cols.clamp(1, 500);
+        let rows = rows.clamp(1, 200);
+        let updated = lock(&self.viewport).insert(connection_id, priority, cols, rows);
+        if let Some((cols, rows)) = updated {
+            // 先广播新尺寸，再触发 PTY resize。否则全屏 TUI 收到 SIGWINCH 后立刻重绘，
+            // 新尺寸下的输出可能先于尺寸通知到达客户端，导致渲染错位。
+            let _ = self.events.send(SessionEvent::Resized { cols, rows });
+            self.apply_resize(cols, rows)?;
         }
-        acquired
+        Ok(())
     }
 
-    pub fn request_control(&self, connection_id: u64, client_name: &str) -> Option<u64> {
-        let mut control = lock(&self.control);
-        let owner = control.request(connection_id, client_name)?;
-        self.publish_control(&control, None);
-        Some(owner)
+    /// 连接断开后移除它的尺寸约束，并按本机优先规则重新计算共享 PTY 尺寸。
+    pub fn detach(&self, connection_id: u64) {
+        let updated = lock(&self.viewport).remove(connection_id);
+        let Some((cols, rows)) = updated else {
+            return;
+        };
+        let _ = self.events.send(SessionEvent::Resized { cols, rows });
+        let _ = self.apply_resize(cols, rows);
     }
 
-    pub fn resolve_control(&self, owner_id: u64, requester_id: u64, approved: bool) -> bool {
-        let mut control = lock(&self.control);
-        if !control.resolve(owner_id, requester_id, approved) {
-            return false;
-        }
-        self.publish_control(&control, Some((requester_id, approved)));
-        true
-    }
-
-    pub fn release_control(&self, connection_id: u64) {
-        let mut control = lock(&self.control);
-        if control.disconnect(connection_id) {
-            self.publish_control(&control, None);
-        }
-    }
-
-    fn publish_control(&self, control: &ControlLease, resolved: Option<(u64, bool)>) {
-        let _ = self.events.send(SessionEvent::ControlChanged {
-            owner: control.owner.clone(),
-            pending: control.pending.clone(),
-            resolved,
-        });
-    }
-
-    pub fn write(&self, connection_id: u64, data: &[u8]) -> std::io::Result<()> {
-        let control = lock(&self.control);
-        if !control
-            .owner
-            .as_ref()
-            .is_some_and(|(owner, _)| *owner == connection_id)
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "终端当前由其他客户端控制",
-            ));
-        }
-        let mut input = lock(&self.input);
-        input.write_all(data)?;
-        input.flush()
-    }
-
-    pub fn resize(&self, connection_id: u64, cols: u16, rows: u16) -> Result<()> {
-        let control = lock(&self.control);
-        if !control
-            .owner
-            .as_ref()
-            .is_some_and(|(owner, _)| *owner == connection_id)
-        {
-            anyhow::bail!("终端当前由其他客户端控制");
-        }
+    fn apply_resize(&self, cols: u16, rows: u16) -> Result<()> {
         lock(&self.master).resize(PtySize {
-            rows: rows.clamp(1, 200),
-            cols: cols.clamp(1, 500),
+            rows,
+            cols,
             pixel_width: 0,
             pixel_height: 0,
         })
+    }
+
+    /// 所有已认证并附加到会话的客户端都可以直接写入终端。
+    pub fn write(&self, data: &[u8]) -> std::io::Result<()> {
+        let mut input = lock(&self.input);
+        input.write_all(data)?;
+        input.flush()
     }
 
     pub fn attach(&self) -> (Vec<HistoryChunk>, u64, broadcast::Receiver<SessionEvent>) {
@@ -544,5 +502,39 @@ mod tests {
         assert_eq!(last_seq, 3);
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].seq, 2);
+    }
+
+    #[test]
+    fn local_viewport_is_not_reduced_by_remote_clients_and_falls_back_on_detach() {
+        let mut viewports = ViewportSet::new(100, 32);
+        assert_eq!(viewports.current(), (100, 32));
+        assert_eq!(
+            viewports.insert(1, ViewportPriority::Remote, 90, 30),
+            Some((90, 30))
+        );
+        assert_eq!(
+            viewports.insert(2, ViewportPriority::Remote, 70, 25),
+            Some((70, 25))
+        );
+
+        // 本机连接出现后成为共享 PTY 的唯一尺寸来源，远端连接不能继续压缩它。
+        assert_eq!(
+            viewports.insert(3, ViewportPriority::Local, 140, 48),
+            Some((140, 48))
+        );
+        assert_eq!(viewports.insert(2, ViewportPriority::Remote, 40, 18), None);
+        assert_eq!(viewports.current(), (140, 48));
+
+        // 本机尺寸变化仍然立即生效。
+        assert_eq!(
+            viewports.insert(3, ViewportPriority::Local, 160, 52),
+            Some((160, 52))
+        );
+
+        // 本机断开后，才回退到剩余远端连接中的最小尺寸。
+        assert_eq!(viewports.remove(3), Some((40, 18)));
+        assert_eq!(viewports.remove(2), Some((90, 30)));
+        assert_eq!(viewports.remove(1), None);
+        assert_eq!(viewports.current(), (90, 30));
     }
 }

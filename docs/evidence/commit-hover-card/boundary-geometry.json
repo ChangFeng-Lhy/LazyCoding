@@ -1,0 +1,78 @@
+[
+  {
+    "label": "narrow-top",
+    "state": {
+      "placement": "right",
+      "card": {
+        "x": 247.59375,
+        "y": 239.796875,
+        "right": 607.59375,
+        "bottom": 391.96875,
+        "width": 360,
+        "height": 152.171875
+      },
+      "anchor": {
+        "x": 18,
+        "y": 305.296875,
+        "right": 239.59375,
+        "bottom": 327.296875
+      },
+      "viewport": {
+        "width": 720,
+        "height": 480
+      },
+      "inside": true,
+      "overlapsList": false,
+      "overlapsAnchor": false
+    }
+  },
+  {
+    "label": "narrow-bottom",
+    "state": {
+      "placement": "right",
+      "card": {
+        "x": 247.59375,
+        "y": 319,
+        "right": 607.59375,
+        "bottom": 471.171875,
+        "width": 360,
+        "height": 152.171875
+      },
+      "anchor": {
+        "x": 18,
+        "y": 406.296875,
+        "right": 239.59375,
+        "bottom": 428.296875
+      },
+      "viewport": {
+        "width": 720,
+        "height": 480
+      },
+      "inside": true,
+      "overlapsList": false,
+      "overlapsAnchor": false
+    }
+  },
+  {
+    "label": "zoom-150",
+    "state": {
+      "placement": "top",
+      "card": {
+        "x": 8,
+        "y": 222.796875,
+        "right": 368,
+        "bottom": 374.96875,
+        "width": 360,
+        "height": 152.171875
+      },
+      "visualViewport": {
+        "width": 600,
+        "height": 433.3333435058594,
+        "offsetLeft": 0,
+        "offsetTop": 0,
+        "scale": 1.5
+      },
+      "insideVisual": true
+    }
+  }
+]

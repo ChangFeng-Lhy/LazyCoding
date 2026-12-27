@@ -1,0 +1,45 @@
+{
+  "commands": [
+    {
+      "command": "cargo fmt -- --check",
+      "exit_code": 0
+    },
+    {
+      "command": "cargo test",
+      "exit_code": 0,
+      "passed": 48,
+      "failed": 0
+    },
+    {
+      "command": "npm test",
+      "exit_code": 0,
+      "passed": 75,
+      "failed": 0
+    },
+    {
+      "command": "npm run build",
+      "exit_code": 0,
+      "warning": "Vite reports the existing >500 kB main chunk warning"
+    }
+  ],
+  "browser_evidence": {
+    "supporting_corner_shape": {
+      "browser": "Chrome 155.0.8059.84",
+      "computed_border_radius": "16px",
+      "computed_corner_shape": "superellipse(2)",
+      "computed_clip_path": "none",
+      "screenshot": "desktop-card.png"
+    },
+    "fallback_clip_path": {
+      "browser": "Chromium 138.0.7204.23",
+      "computed_border_radius": "16px",
+      "computed_clip_path": "shape(from 16px 0px, ... close)",
+      "screenshot": "fallback-shape.png"
+    }
+  },
+  "git_oracle": {
+    "commits_checked": 91,
+    "mismatches": 0,
+    "evidence": "oracle-verification.json"
+  }
+}

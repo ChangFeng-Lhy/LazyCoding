@@ -1,17 +1,17 @@
 use std::{
-    net::IpAddr,
-    path::PathBuf,
-    time::{Duration, Instant},
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+    time::Duration,
 };
 
 use axum::{
     extract::{
-        State, WebSocketUpgrade,
+        ConnectInfo, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{
         HeaderMap, StatusCode,
-        header::{HOST, ORIGIN, USER_AGENT},
+        header::{HOST, ORIGIN},
     },
     response::{IntoResponse, Response},
 };
@@ -23,96 +23,11 @@ use url::Url;
 
 use crate::{
     pairing::ClientRole,
-    session::{ControlState, HistoryChunk, SessionEvent},
+    session::{HistoryChunk, SessionEvent, ViewportPriority},
     state::{AppState, EndpointKind, LanRuntime},
 };
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
-const CONTROL_HEARTBEAT_CHECK: Duration = Duration::from_secs(5);
-const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DeviceKind {
-    Phone,
-    Tablet,
-    Computer,
-}
-
-impl DeviceKind {
-    fn from_client(value: &str) -> Option<Self> {
-        match value {
-            "phone" => Some(Self::Phone),
-            "tablet" => Some(Self::Tablet),
-            "computer" => Some(Self::Computer),
-            _ => None,
-        }
-    }
-
-    fn from_headers(headers: &HeaderMap) -> Self {
-        let user_agent = headers
-            .get(USER_AGENT)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("");
-        let mobile_hint = headers
-            .get("sec-ch-ua-mobile")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| match value.trim() {
-                "?1" => Some(true),
-                "?0" => Some(false),
-                _ => None,
-            });
-        let platform = headers
-            .get("sec-ch-ua-platform")
-            .and_then(|value| value.to_str().ok());
-        detect_device_kind(user_agent, mobile_hint, platform)
-    }
-
-    fn display_name(self) -> &'static str {
-        match self {
-            Self::Phone => "手机",
-            Self::Tablet => "平板",
-            Self::Computer => "电脑",
-        }
-    }
-}
-
-fn detect_device_kind(
-    user_agent: &str,
-    mobile_hint: Option<bool>,
-    platform_hint: Option<&str>,
-) -> DeviceKind {
-    let user_agent = user_agent.to_ascii_lowercase();
-    let platform = platform_hint
-        .unwrap_or("")
-        .trim_matches('"')
-        .to_ascii_lowercase();
-
-    if user_agent.contains("ipad") {
-        return DeviceKind::Tablet;
-    }
-    if user_agent.contains("iphone")
-        || user_agent.contains("ipod")
-        || user_agent.contains("windows phone")
-        || user_agent.contains("iemobile")
-        || user_agent.contains("blackberry")
-    {
-        return DeviceKind::Phone;
-    }
-
-    let android = user_agent.contains("android") || platform == "android";
-    if android {
-        if mobile_hint == Some(true) || user_agent.contains("mobile") || user_agent.contains("mobi")
-        {
-            return DeviceKind::Phone;
-        }
-        return DeviceKind::Tablet;
-    }
-
-    if mobile_hint == Some(true) || user_agent.contains("mobi") {
-        return DeviceKind::Phone;
-    }
-    DeviceKind::Computer
-}
 
 pub fn is_private_lan_address(ip: IpAddr) -> bool {
     match ip {
@@ -125,6 +40,7 @@ pub fn is_private_lan_address(ip: IpAddr) -> bool {
 
 pub async fn websocket_handler(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -135,8 +51,7 @@ pub async fn websocket_handler(
         return StatusCode::FORBIDDEN.into_response();
     }
 
-    let header_device = DeviceKind::from_headers(&headers);
-    ws.on_upgrade(move |socket| handle_socket(socket, state, header_device))
+    ws.on_upgrade(move |socket| handle_socket(socket, state, peer))
 }
 
 #[cfg(test)]
@@ -247,7 +162,7 @@ fn host_is_reachable(host: &str, state: &AppState) -> bool {
     }
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState, header_device: DeviceKind) {
+async fn handle_socket(socket: WebSocket, state: AppState, peer: SocketAddr) {
     let (mut sender, mut receiver) = socket.split();
 
     let auth_message = timeout(AUTH_TIMEOUT, receiver.next()).await;
@@ -269,17 +184,14 @@ async fn handle_socket(socket: WebSocket, state: AppState, header_device: Device
         return;
     }
 
+    let _device_connection = (state.endpoint == EndpointKind::Lan).then(|| {
+        state.runtime.connect_remote_device(
+            peer.ip(),
+            remote_device_kind(value.get("deviceKind").and_then(Value::as_str)),
+        )
+    });
+
     let can_manage_local = can_manage_local(role, state.endpoint);
-    let client_device = value
-        .get("deviceKind")
-        .and_then(Value::as_str)
-        .and_then(DeviceKind::from_client)
-        .unwrap_or(header_device);
-    let client_name = if can_manage_local {
-        DeviceKind::Computer.display_name()
-    } else {
-        client_device.display_name()
-    };
     let requested_id = value.get("sessionId").and_then(Value::as_u64);
     let create_request_id = value.get("createRequestId").and_then(Value::as_str);
     if create_request_id.is_some_and(|id| {
@@ -307,14 +219,6 @@ async fn handle_socket(socket: WebSocket, state: AppState, header_device: Device
         };
         session
     } else {
-        if !can_manage_local {
-            let _ = close_with(
-                &mut sender,
-                json!({ "type": "session_missing", "message": "请先从在线终端列表选择会话" }),
-            )
-            .await;
-            return;
-        }
         let cwd = value
             .get("cwd")
             .and_then(Value::as_str)
@@ -332,6 +236,17 @@ async fn handle_socket(socket: WebSocket, state: AppState, header_device: Device
             let _ = close_with(
                 &mut sender,
                 json!({ "type": "error", "message": "项目目录必须是 HOME 下的现有文件夹" }),
+            )
+            .await;
+            return;
+        }
+        if !session_creation_allowed(&state, can_manage_local, &cwd) {
+            let _ = close_with(
+                &mut sender,
+                json!({
+                    "type": "error",
+                    "message": "只能在电脑当前打开的项目文件夹中新建终端",
+                }),
             )
             .await;
             return;
@@ -364,42 +279,36 @@ async fn handle_socket(socket: WebSocket, state: AppState, header_device: Device
     };
 
     let connection_id = state.runtime.sessions.next_connection_id();
+    let viewport_priority = if can_manage_local {
+        ViewportPriority::Local
+    } else {
+        ViewportPriority::Remote
+    };
     let (backlog, mut last_seq, mut events) = session.attach();
-    session.acquire_control(connection_id, client_name);
+    let (cols, rows) = session.viewport_size();
     if send_json(
         &mut sender,
         json!({
             "type": "ready",
             "sessionId": session.id(),
-            "control": control_state_json(&session.control_state(), connection_id),
+            "size": { "cols": cols, "rows": rows },
         }),
     )
     .await
     .is_err()
     {
-        session.release_control(connection_id);
+        session.detach(connection_id);
         return;
     }
     if send_chunks(&mut sender, backlog).await.is_err() {
-        session.release_control(connection_id);
+        session.detach(connection_id);
         return;
     }
 
     let lan_watch = (state.endpoint == EndpointKind::Lan).then(|| state.runtime.lan.subscribe());
-    let mut last_client_activity = Instant::now();
-    let mut control_heartbeat = tokio::time::interval(CONTROL_HEARTBEAT_CHECK);
-    control_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    control_heartbeat.tick().await;
 
     loop {
         tokio::select! {
-            _ = control_heartbeat.tick() => {
-                if control_lease_expired(last_client_activity, Instant::now())
-                    && session.is_control_owner(connection_id)
-                {
-                    session.release_control(connection_id);
-                }
-            }
             _lan_disabled = async {
                 if let Some(receiver) = lan_watch.as_ref() {
                     LanRuntime::wait_until_disabled(receiver.clone()).await;
@@ -415,7 +324,6 @@ async fn handle_socket(socket: WebSocket, state: AppState, header_device: Device
             }
             incoming = receiver.next() => match incoming {
                 Some(Ok(Message::Text(text))) => {
-                    last_client_activity = Instant::now();
                     let Ok(value) = serde_json::from_str::<Value>(&text) else {
                         let _ = send_json(&mut sender, json!({ "type": "error", "message": "无效消息" })).await;
                         continue;
@@ -423,7 +331,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, header_device: Device
                     match value.get("type").and_then(Value::as_str) {
                         Some("input") => {
                             if let Some(data) = value.get("data").and_then(Value::as_str)
-                                && session.write(connection_id, data.as_bytes()).is_err()
+                                && session.write(data.as_bytes()).is_err()
                             {
                                 let _ = send_json(&mut sender, json!({ "type": "input_rejected" })).await;
                             }
@@ -432,26 +340,15 @@ async fn handle_socket(socket: WebSocket, state: AppState, header_device: Device
                             if let (Some(cols), Some(rows)) = (
                                 value.get("cols").and_then(Value::as_u64),
                                 value.get("rows").and_then(Value::as_u64),
-                            ) && session.resize(
+                            ) && session.set_viewport(
                                 connection_id,
+                                viewport_priority,
                                 cols.clamp(1, 500) as u16,
                                 rows.clamp(1, 200) as u16,
                             ).is_err() {
                                 let _ = send_json(&mut sender, json!({ "type": "resize_rejected" })).await;
                             }
                         }
-                        Some("request_control") => {
-                            let _ = session.request_control(connection_id, client_name);
-                        }
-                        Some("control_response") => {
-                            if let (Some(requester), Some(approved)) = (
-                                value.get("requesterId").and_then(Value::as_u64),
-                                value.get("approved").and_then(Value::as_bool),
-                            ) {
-                                session.resolve_control(connection_id, requester, approved);
-                            }
-                        }
-                        Some("release_control") => session.release_control(connection_id),
                         Some("heartbeat") => {}
                         Some("end") if can_manage_local => {
                             state.runtime.sessions.end(session.id());
@@ -476,16 +373,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, header_device: Device
                         }
                     }
                 }
-                Ok(SessionEvent::ControlChanged { owner, pending, resolved }) => {
-                    let control = ControlState { owner, pending };
-                    if send_json(&mut sender, control_state_json(&control, connection_id)).await.is_err() {
+                Ok(SessionEvent::Resized { cols, rows }) => {
+                    if send_json(&mut sender, json!({ "type": "size", "cols": cols, "rows": rows })).await.is_err() {
                         break;
-                    }
-                    if let Some((requester_id, approved)) = resolved
-                        && requester_id == connection_id
-                        && !approved
-                    {
-                        let _ = send_json(&mut sender, json!({ "type": "control_denied" })).await;
                     }
                 }
                 Ok(SessionEvent::Exited) => {
@@ -503,26 +393,34 @@ async fn handle_socket(socket: WebSocket, state: AppState, header_device: Device
             }
         }
     }
-    session.release_control(connection_id);
+    session.detach(connection_id);
+}
+
+fn remote_device_kind(value: Option<&str>) -> &'static str {
+    match value {
+        Some("phone") => "phone",
+        Some("tablet") => "tablet",
+        _ => "computer",
+    }
 }
 
 fn can_manage_local(role: ClientRole, endpoint: EndpointKind) -> bool {
     role == ClientRole::Local && endpoint == EndpointKind::Local
 }
 
-fn control_lease_expired(last_activity: Instant, now: Instant) -> bool {
-    now.saturating_duration_since(last_activity) >= CONTROL_IDLE_TIMEOUT
-}
-
-fn control_state_json(control: &ControlState, connection_id: u64) -> Value {
-    json!({
-        "type": "control_state",
-        "ownerName": control.owner.as_ref().map(|(_, name)| name),
-        "youControl": control.owner.as_ref().is_some_and(|(owner, _)| *owner == connection_id),
-        "requestPending": control.pending.as_ref().is_some_and(|(requester, _)| *requester == connection_id),
-        "pendingName": control.pending.as_ref().map(|(_, name)| name),
-        "pendingConnectionId": control.pending.as_ref().map(|(requester, _)| requester),
-    })
+/// 远程设备可在电脑当前打开的项目里新建终端，但不能自行指定 HOME 下任意目录。
+fn session_creation_allowed(state: &AppState, can_manage_local: bool, cwd: &Path) -> bool {
+    if can_manage_local {
+        return true;
+    }
+    state.endpoint == EndpointKind::Lan
+        && (state.runtime.is_open_project(cwd)
+            || state
+                .runtime
+                .sessions
+                .alive_sessions()
+                .iter()
+                .any(|session| session.cwd() == cwd))
 }
 
 async fn send_json(
@@ -568,13 +466,13 @@ mod tests {
     use crate::{
         pairing::PairingManager,
         session::{SessionManager, ShellSpec},
-        state::{Runtime, Transport},
+        state::{OpenProject, Runtime, Transport},
     };
 
     static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
 
     fn state(endpoint: EndpointKind) -> AppState {
-        state_with_transport(endpoint, Transport::Http)
+        state_with_transport(endpoint, Transport::Https)
     }
 
     fn state_with_transport(endpoint: EndpointKind, transport: Transport) -> AppState {
@@ -623,6 +521,15 @@ mod tests {
     }
 
     #[test]
+    fn remote_device_kind_accepts_only_known_client_groups() {
+        assert_eq!(remote_device_kind(Some("phone")), "phone");
+        assert_eq!(remote_device_kind(Some("tablet")), "tablet");
+        assert_eq!(remote_device_kind(Some("computer")), "computer");
+        assert_eq!(remote_device_kind(Some("unknown")), "computer");
+        assert_eq!(remote_device_kind(None), "computer");
+    }
+
+    #[test]
     fn local_capabilities_require_both_a_local_token_and_the_local_listener() {
         assert!(can_manage_local(ClientRole::Local, EndpointKind::Local));
         assert!(!can_manage_local(ClientRole::Local, EndpointKind::Lan));
@@ -631,27 +538,60 @@ mod tests {
     }
 
     #[test]
-    fn accepts_only_matching_same_host_http_origins_by_default() {
+    #[cfg(unix)]
+    fn remote_session_creation_is_limited_to_open_projects_or_live_project_directories() {
+        let state = state(EndpointKind::Lan);
+        let project_root = state.runtime.home.join(format!(
+            "myserver-ws-projects-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed),
+        ));
+        let open_project = project_root.join("open-project");
+        let other_project = project_root.join("other-project");
+        std::fs::create_dir_all(&open_project).unwrap();
+        std::fs::create_dir_all(&other_project).unwrap();
+        state.runtime.replace_open_projects(vec![OpenProject {
+            path: open_project.clone(),
+            name: "open-project".into(),
+            active: true,
+        }]);
+
+        assert!(session_creation_allowed(&state, false, &open_project));
+        assert!(!session_creation_allowed(&state, false, &other_project));
+        assert!(session_creation_allowed(&state, true, &other_project));
+
+        let session = state
+            .runtime
+            .sessions
+            .create(other_project.clone())
+            .unwrap();
+        assert!(session_creation_allowed(&state, false, &other_project));
+        session.end();
+        let _ = std::fs::remove_dir_all(&project_root);
+    }
+
+    #[test]
+    fn accepts_only_matching_same_host_https_origins_by_default() {
         let state = state(EndpointKind::Local);
         let mut headers = HeaderMap::new();
         headers.insert(HOST, "127.0.0.1:3000".parse().unwrap());
         assert!(origin_matches_host(
-            "http://127.0.0.1:3000",
-            &headers,
-            &state
-        ));
-        assert!(!origin_matches_host(
             "https://127.0.0.1:3000",
             &headers,
             &state
         ));
         assert!(!origin_matches_host(
-            "http://example.com:3000",
+            "http://127.0.0.1:3000",
             &headers,
             &state
         ));
         assert!(!origin_matches_host(
-            "http://127.0.0.1:3001",
+            "https://example.com:3000",
+            &headers,
+            &state
+        ));
+        assert!(!origin_matches_host(
+            "https://127.0.0.1:3001",
             &headers,
             &state
         ));
@@ -664,17 +604,17 @@ mod tests {
     }
 
     #[test]
-    fn https_origin_is_accepted_only_when_https_transport_is_enabled() {
-        let state = state_with_transport(EndpointKind::Local, Transport::Https);
+    fn http_origin_is_accepted_only_when_http_transport_is_configured() {
+        let state = state_with_transport(EndpointKind::Local, Transport::Http);
         let mut headers = HeaderMap::new();
         headers.insert(HOST, "127.0.0.1:3000".parse().unwrap());
         assert!(origin_matches_host(
-            "https://127.0.0.1:3000",
+            "http://127.0.0.1:3000",
             &headers,
             &state
         ));
         assert!(!origin_matches_host(
-            "http://127.0.0.1:3000",
+            "https://127.0.0.1:3000",
             &headers,
             &state
         ));
@@ -700,62 +640,6 @@ mod tests {
     }
 
     #[test]
-    fn connected_clients_are_grouped_as_phone_tablet_or_computer() {
-        assert_eq!(
-            DeviceKind::from_client("phone").unwrap().display_name(),
-            "手机"
-        );
-        assert_eq!(
-            DeviceKind::from_client("tablet").unwrap().display_name(),
-            "平板"
-        );
-        assert_eq!(
-            DeviceKind::from_client("computer").unwrap().display_name(),
-            "电脑"
-        );
-        assert_eq!(DeviceKind::from_client("watch"), None);
-    }
-
-    #[test]
-    fn device_hints_fall_back_to_phone_tablet_or_computer() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            USER_AGENT,
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148"
-                .parse()
-                .unwrap(),
-        );
-        assert_eq!(DeviceKind::from_headers(&headers), DeviceKind::Phone);
-
-        headers.insert(
-            USER_AGENT,
-            "Mozilla/5.0 (Linux; Android 14; SM-X700) AppleWebKit/537.36"
-                .parse()
-                .unwrap(),
-        );
-        headers.insert("sec-ch-ua-mobile", "?0".parse().unwrap());
-        headers.insert("sec-ch-ua-platform", r#""Android""#.parse().unwrap());
-        assert_eq!(DeviceKind::from_headers(&headers), DeviceKind::Tablet);
-
-        headers.insert(
-            USER_AGENT,
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-                .parse()
-                .unwrap(),
-        );
-        headers.insert("sec-ch-ua-mobile", "?0".parse().unwrap());
-        headers.insert("sec-ch-ua-platform", r#""Windows""#.parse().unwrap());
-        assert_eq!(DeviceKind::from_headers(&headers), DeviceKind::Computer);
-    }
-
-    #[test]
-    fn control_lease_times_out_after_45_seconds_without_client_activity() {
-        let now = Instant::now();
-        assert!(!control_lease_expired(now, now + Duration::from_secs(44)));
-        assert!(control_lease_expired(now, now + Duration::from_secs(45)));
-    }
-
-    #[test]
     #[cfg(unix)]
     fn attaching_an_existing_session_does_not_create_another_shell() {
         let state = state(EndpointKind::Local);
@@ -773,34 +657,33 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn only_the_control_owner_can_write_or_resize_and_release_unlocks_the_session() {
+    fn any_attached_client_can_write_without_remote_clients_shrinking_the_local_viewport() {
         let state = state(EndpointKind::Local);
         let session = state.runtime.sessions.create(std::env::temp_dir()).unwrap();
 
-        assert!(session.acquire_control(10, "本机工作台"));
-        assert!(session.is_control_owner(10));
-        assert!(!session.is_control_owner(11));
-        assert!(!session.acquire_control(11, "远程设备"));
-        assert!(session.write(11, b"echo rejected\n").is_err());
-        assert!(session.resize(11, 40, 12).is_err());
-        assert_eq!(session.request_control(11, "远程设备"), Some(10));
-        assert!(session.resolve_control(10, 11, true));
-        assert!(
-            session
-                .write(10, b"echo rejected-after-transfer\n")
-                .is_err()
-        );
-        assert!(session.resize(10, 80, 24).is_err());
-        assert!(
-            session
-                .write(11, b"printf 'remote-control-ok\\n'\n")
-                .is_ok()
-        );
-        assert!(session.resize(11, 40, 12).is_ok());
+        assert_eq!(session.viewport_size(), (100, 32));
+        assert!(session.write(b"printf 'remote-input-ok\\n'\n").is_ok());
 
-        session.release_control(11);
-        assert!(session.control_state().owner.is_none());
-        assert!(session.acquire_control(12, "另一台设备"));
+        session
+            .set_viewport(10, ViewportPriority::Local, 120, 40)
+            .unwrap();
+        assert_eq!(session.viewport_size(), (120, 40));
+        session
+            .set_viewport(11, ViewportPriority::Remote, 48, 24)
+            .unwrap();
+        assert_eq!(session.viewport_size(), (120, 40));
+
+        // 手机接入不会改变本机 Codex CLI 的高度；本机视口变化仍可正常生效。
+        session
+            .set_viewport(10, ViewportPriority::Local, 160, 50)
+            .unwrap();
+        assert_eq!(session.viewport_size(), (160, 50));
+
+        // 本机连接断开后，远端尺寸才会接管共享 PTY。
+        session.detach(10);
+        assert_eq!(session.viewport_size(), (48, 24));
+        session.detach(11);
+        assert_eq!(session.viewport_size(), (48, 24));
         session.end();
     }
 }

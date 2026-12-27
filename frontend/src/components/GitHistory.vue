@@ -1,8 +1,18 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import CommitHoverCard from './CommitHoverCard.vue'
 import FileIcon from './FileIcon.vue'
 import { createBurstScheduler } from '../burstScheduler'
-import type { CommitDetailState, CommitFile, TimelineCommit } from '../gitTypes'
+import {
+  HOVER_CARD_CLOSE_DELAY_MS,
+  HOVER_CARD_OPEN_DELAY_MS,
+  nextCommitTooltipId,
+} from '../commitHoverCard'
+import type {
+  CommitDetailState,
+  CommitFile,
+  TimelineCommit,
+} from '../gitTypes'
 import {
   buildHistoryGraph,
   graphNodeIndex,
@@ -38,6 +48,14 @@ const emit = defineEmits<{
 
 const listRef = ref<HTMLDivElement | null>(null)
 const loadMoreScheduler = createBurstScheduler(HISTORY_SCROLL_LOAD_DELAY_MS)
+const tooltipId = nextCommitTooltipId()
+const activeCommit = ref<TimelineCommit | null>(null)
+const activeAnchor = ref<HTMLElement | null>(null)
+let hoverAnchor: HTMLElement | null = null
+let focusVisibleAnchor: HTMLElement | null = null
+let cardHovered = false
+let openTimer: ReturnType<typeof setTimeout> | undefined
+let closeTimer: ReturnType<typeof setTimeout> | undefined
 
 function maybeLoadMore() {
   const list = listRef.value
@@ -49,8 +67,6 @@ function maybeLoadMore() {
 function onHistoryScroll() {
   loadMoreScheduler.schedule(maybeLoadMore)
 }
-
-onBeforeUnmount(() => loadMoreScheduler.cancel())
 
 type HistoryRow = {
   model: HistoryGraphModel
@@ -72,19 +88,6 @@ const rows = computed<HistoryRow[]>(() => {
     }
   })
 })
-
-function commitTitle(commit: TimelineCommit, hiddenParentCount = 0) {
-  const parts = [
-    `${commit.short} · ${commit.subject}`,
-    `${commit.author} <${commit.email}>`,
-    commit.date,
-  ]
-  if (hiddenParentCount > 0) {
-    parts.push('', `仅第一父提交：已隐藏 ${hiddenParentCount} 个侧分支父提交`)
-  }
-  if (commit.body?.trim()) parts.push('', commit.body.trim())
-  return parts.join('\n')
-}
 
 function refGlyph(kind: string) {
   if (kind === 'tag') return '⚑'
@@ -142,11 +145,136 @@ function detailFiles(hash: string): CommitFile[] {
   return props.details[hash]?.data?.files ?? []
 }
 
+function clearOpenTimer() {
+  if (openTimer !== undefined) {
+    clearTimeout(openTimer)
+    openTimer = undefined
+  }
+}
+
+function clearCloseTimer() {
+  if (closeTimer !== undefined) {
+    clearTimeout(closeTimer)
+    closeTimer = undefined
+  }
+}
+
+function showTooltip(commit: TimelineCommit, anchor: HTMLElement) {
+  clearCloseTimer()
+  activeCommit.value = commit
+  activeAnchor.value = anchor
+}
+
+function openTooltip(commit: TimelineCommit, anchor: HTMLElement, immediate = false) {
+  if (!anchor.isConnected) return
+  if (activeCommit.value?.hash === commit.hash && activeAnchor.value === anchor) return
+  clearOpenTimer()
+  clearCloseTimer()
+  if (immediate) {
+    showTooltip(commit, anchor)
+    return
+  }
+  openTimer = setTimeout(() => {
+    openTimer = undefined
+    showTooltip(commit, anchor)
+  }, HOVER_CARD_OPEN_DELAY_MS)
+}
+
+function closeTooltipNow() {
+  clearOpenTimer()
+  clearCloseTimer()
+  cardHovered = false
+  hoverAnchor = null
+  focusVisibleAnchor = null
+  activeCommit.value = null
+  activeAnchor.value = null
+}
+
+function shouldKeepTooltipOpen() {
+  return cardHovered
+    || (focusVisibleAnchor !== null && focusVisibleAnchor === activeAnchor.value)
+    || (hoverAnchor !== null && hoverAnchor === activeAnchor.value)
+}
+
+function scheduleClose() {
+  clearOpenTimer()
+  clearCloseTimer()
+  closeTimer = setTimeout(() => {
+    closeTimer = undefined
+    if (!shouldKeepTooltipOpen()) {
+      activeCommit.value = null
+      activeAnchor.value = null
+    }
+  }, HOVER_CARD_CLOSE_DELAY_MS)
+}
+
+function onCommitPointerEnter(event: PointerEvent, commit: TimelineCommit) {
+  // 触摸端不显示 hover card，保留点击展开/文件列表作为降级路径。
+  if (event.pointerType !== 'mouse') return
+  const anchor = event.currentTarget as HTMLElement
+  hoverAnchor = anchor
+  openTooltip(commit, anchor)
+}
+
+function onCommitPointerLeave(event: PointerEvent) {
+  if (event.pointerType !== 'mouse') return
+  if (hoverAnchor === event.currentTarget) hoverAnchor = null
+  scheduleClose()
+}
+
+function onCommitFocus(event: FocusEvent, commit: TimelineCommit) {
+  const anchor = event.currentTarget as HTMLElement
+  // 鼠标点击也会让带 tabindex 的行获得焦点；仅在键盘焦点可见时展示 tooltip。
+  if (!anchor.matches(':focus-visible')) return
+  focusVisibleAnchor = anchor
+  openTooltip(commit, anchor, true)
+}
+
+function onCommitBlur(event: FocusEvent) {
+  if (focusVisibleAnchor === event.currentTarget) focusVisibleAnchor = null
+  scheduleClose()
+}
+
+function onCardPointerEnter() {
+  cardHovered = true
+  clearCloseTimer()
+}
+
+function onCardPointerLeave() {
+  cardHovered = false
+  scheduleClose()
+}
+
+function onWindowKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || !activeCommit.value) return
+  event.preventDefault()
+  event.stopPropagation()
+  closeTooltipNow()
+}
+
 function onCommitKeydown(event: KeyboardEvent, commit: TimelineCommit) {
   if (event.key !== 'Enter' && event.key !== ' ') return
   event.preventDefault()
+  // 展开行会立即在其下方插入文件列表；先收起浮层，避免文件行被卡片遮挡。
+  closeTooltipNow()
   emit('toggle', commit)
 }
+
+function onCommitClick(commit: TimelineCommit) {
+  closeTooltipNow()
+  emit('toggle', commit)
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onWindowKeydown)
+})
+
+onBeforeUnmount(() => {
+  loadMoreScheduler.cancel()
+  clearOpenTimer()
+  clearCloseTimer()
+  window.removeEventListener('keydown', onWindowKeydown)
+})
 </script>
 
 <template>
@@ -172,9 +300,13 @@ function onCommitKeydown(event: KeyboardEvent, commit: TimelineCommit) {
           :class="{ expanded: expanded[row.model.commit.hash], current: row.model.kind === 'head' }"
           role="button"
           tabindex="0"
-          :title="commitTitle(row.model.commit, row.model.hiddenParentCount)"
           :aria-expanded="!!expanded[row.model.commit.hash]"
-          @click="emit('toggle', row.model.commit)"
+          :aria-describedby="activeCommit?.hash === row.model.commit.hash ? tooltipId : undefined"
+          @click="onCommitClick(row.model.commit)"
+          @pointerenter="onCommitPointerEnter($event, row.model.commit)"
+          @pointerleave="onCommitPointerLeave"
+          @focus="onCommitFocus($event, row.model.commit)"
+          @blur="onCommitBlur"
           @keydown="onCommitKeydown($event, row.model.commit)"
         >
           <span class="history-graph" :style="{ width: `${row.graph.width}px` }">
@@ -278,5 +410,16 @@ function onCommitKeydown(event: KeyboardEvent, commit: TimelineCommit) {
         {{ loadingMore ? '正在加载…' : '继续向下滚动加载' }}
       </div>
     </div>
+
+    <CommitHoverCard
+      v-if="activeCommit && activeAnchor"
+      :key="activeCommit.hash"
+      :commit="activeCommit"
+      :anchor="activeAnchor"
+      :tooltip-id="tooltipId"
+      @pointerenter="onCardPointerEnter"
+      @pointerleave="onCardPointerLeave"
+      @dismiss="closeTooltipNow"
+    />
   </div>
 </template>

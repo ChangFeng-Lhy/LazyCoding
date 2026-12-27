@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import {
   DEVICE_KIND_LABELS,
   PIN_LENGTH,
@@ -8,14 +9,18 @@ import {
   SESSION_TOKEN_KEY,
   clearSessionToken,
   createRemoteAuthMessage,
+  createRemoteCreateMessage,
   detectDeviceKind,
   deviceKindLabel,
+  parseTerminalSize,
   quickKeyData,
   readQuickballEnabled,
   readQuickballPosition,
   readSessionToken,
   remoteCloseState,
   remoteMessageEffect,
+  remoteProjectsFromSessions,
+  remoteSessionProjectPath,
   sanitizePinInput,
   sendQuickKey,
   writeQuickballEnabled,
@@ -144,7 +149,7 @@ test('device detection groups clients into phone, tablet, and computer', () => {
   assert.equal(deviceKindLabel('computer'), '电脑')
 })
 
-test('remote authentication uses the session token and always attaches the selected session', () => {
+test('remote authentication attaches a selected session or creates in an allowed project', () => {
   const first = createRemoteAuthMessage('session-token', 42, 'phone')
   const reconnect = createRemoteAuthMessage('session-token', 42, 'phone')
   assert.deepEqual(first, reconnect)
@@ -154,16 +159,65 @@ test('remote authentication uses the session token and always attaches the selec
   assert.equal(createRemoteAuthMessage('session-token', 42).deviceKind, 'computer')
   assert.equal('clientKind' in first, false)
   assert.equal('cwd' in first, false)
+
+  const created = createRemoteCreateMessage('session-token', '/home/me/project', 'create-1', 'tablet')
+  assert.deepEqual(created, {
+    type: 'auth',
+    token: 'session-token',
+    cwd: '/home/me/project',
+    createRequestId: 'create-1',
+    deviceKind: 'tablet',
+  })
+  assert.equal('sessionId' in created, false)
 })
 
 test('pairing, dead-session, and control failures map to explicit states', () => {
   assert.equal(remoteMessageEffect({ type: 'auth_failed' }, 42), 'auth-failed')
   assert.equal(remoteMessageEffect({ type: 'lan_disabled' }, 42), 'lan-disabled')
   assert.equal(remoteMessageEffect({ type: 'session_missing' }, 42), 'session-ended')
-  assert.equal(remoteMessageEffect({ type: 'input_rejected' }, 42), 'control-rejected')
+  assert.equal(remoteMessageEffect({ type: 'input_rejected' }, 42), 'rejected')
   assert.equal(remoteMessageEffect({ type: 'ready', sessionId: 42 }, 42), 'ready')
+  assert.equal(remoteMessageEffect({ type: 'ready', sessionId: 77 }, null), 'ready')
   assert.equal(remoteMessageEffect({ type: 'ready', sessionId: 43 }, 42), 'session-mismatch')
   assert.equal(remoteCloseState('connected'), 'disconnected')
   assert.equal(remoteCloseState('connecting'), 'disconnected')
   assert.equal(remoteCloseState('ended'), 'ended')
+})
+
+test('shared terminal sizes are parsed and clamped before use', () => {
+  assert.deepEqual(parseTerminalSize({ cols: 48, rows: 24 }), { cols: 48, rows: 24 })
+  assert.deepEqual(parseTerminalSize({ cols: 999, rows: 0 }), { cols: 500, rows: 1 })
+  assert.equal(parseTerminalSize({ cols: 'foo', rows: 24 }), null)
+  assert.equal(parseTerminalSize(null), null)
+  assert.equal(parseTerminalSize('48x24'), null)
+})
+
+test('remote sessions group under project folders with a legacy directory fallback', () => {
+  const sessions = [
+    { id: 1, label: '终端 #1', directory: 'myserver', projectPath: '/home/me/myserver', status: 'online' },
+    { id: 2, label: '终端 #2', directory: 'myserver', projectPath: '/home/me/myserver', status: 'online' },
+    { id: 3, label: '终端 #3', directory: 'legacy', status: 'online' },
+  ]
+  assert.equal(remoteSessionProjectPath(sessions[0]), '/home/me/myserver')
+  assert.equal(remoteSessionProjectPath(sessions[2]), 'legacy')
+  assert.deepEqual(remoteProjectsFromSessions(sessions), [
+    { path: '/home/me/myserver', name: 'myserver', active: true },
+    { path: 'legacy', name: 'legacy', active: false },
+  ])
+})
+
+test('remote view keeps the bottom status strip out of the keyboard layout', () => {
+  const component = readFileSync(new URL('../src/components/RemoteTerminal.vue', import.meta.url), 'utf8')
+  const remoteStyles = readFileSync(new URL('../src/styles/_remote.scss', import.meta.url), 'utf8')
+  const portraitStyles = readFileSync(new URL('../src/styles/_remote_portrait.scss', import.meta.url), 'utf8')
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8')
+
+  assert.doesNotMatch(component, /class="remote-status"/)
+  assert.doesNotMatch(remoteStyles, /\.remote-status\b/)
+  assert.doesNotMatch(portraitStyles, /\.remote-status\b/)
+  assert.match(component, /role="status"/)
+  assert.match(component, /class="remote-notice"/)
+  assert.match(remoteStyles, /grid-template-rows: auto auto minmax\(0, 1fr\);/)
+  assert.match(remoteStyles, /\.remote-shell\.keyboard-open/)
+  assert.match(html, /interactive-widget=resizes-visual/)
 })
