@@ -125,6 +125,17 @@ button:focus-visible {
   background: #1a2125;
 }
 
+.remote-service-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+}
+
+.remote-service-heading > div {
+  min-width: 0;
+}
+
 .remote-service-setting h3 {
   margin: 0 0 7px;
   color: var(--text);
@@ -158,8 +169,36 @@ button:focus-visible {
   font: 10px var(--mono);
 }
 
+.remote-certificate-row {
+  display: grid;
+  gap: 4px;
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.remote-certificate-row a {
+  width: fit-content;
+  color: var(--amber);
+  font-size: 10px;
+  font-weight: 600;
+  text-underline-offset: 2px;
+}
+
+.remote-certificate-row code {
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-size: 9px;
+  line-height: 1.45;
+}
+
 .remote-service-setting .remote-service-transport {
   color: #d7b16e;
+}
+
+.remote-service-setting .remote-service-error {
+  color: var(--red);
+  font-size: 11px;
 }
 
 .topbar {

@@ -80,6 +80,7 @@ else
 fi
 
 export MYSERVER_BACKEND_PORT="$BACKEND_PORT"
+export MYSERVER_APP_PORT="$APP_PORT"
 
 echo "正在编译 Rust 服务..."
 cargo build
@@ -117,8 +118,8 @@ fi
 FRONTEND_PID=$!
 
 echo
-echo "一键启动完成：http://127.0.0.1:${APP_PORT}"
-echo "内部后端：http://127.0.0.1:${BACKEND_PORT}"
+echo "一键启动完成：https://127.0.0.1:${APP_PORT}"
+echo "内部后端：https://127.0.0.1:${BACKEND_PORT}"
 echo "按 Ctrl+C 同时停止前后端。"
 echo
 

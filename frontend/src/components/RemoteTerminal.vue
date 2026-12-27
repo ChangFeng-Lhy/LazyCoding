@@ -4,19 +4,22 @@ import { FitAddon } from '@xterm/addon-fit'
 import { Terminal } from '@xterm/xterm'
 import { createBurstScheduler, type BurstScheduler } from '../burstScheduler'
 import {
+  clearSessionToken,
   createRemoteAuthMessage,
-  readPairingCode,
   readQuickballEnabled,
   readQuickballPosition,
+  readSessionToken,
   remoteCloseState,
   remoteMessageEffect,
+  sanitizePinInput,
   sendQuickKey,
-  writePairingCode,
   writeQuickballEnabled,
   writeQuickballPosition,
+  writeSessionToken,
   type QuickKey,
   type QuickballPosition,
 } from '../remoteTerminal'
+import { BRAND_MARK, BRAND_MARK_COLORS, BRAND_MARK_VIEWBOX } from '../brandMark'
 
 type RemoteSession = {
   id: number
@@ -45,8 +48,10 @@ const QUICK_ACTIONS: Array<{ key: QuickKey; label: string; name: string }> = [
   { key: 'enter', label: 'Enter', name: 'Enter' },
 ]
 
-const pairingCode = ref(readPairingCode(sessionStorage))
-const pairingCodeInput = ref(pairingCode.value)
+const sessionToken = ref(readSessionToken(sessionStorage))
+const pinInput = ref('')
+const secureTransport = location.protocol === 'https:'
+const isPortrait = ref(window.matchMedia('(orientation: portrait)').matches)
 const quickballEnabled = ref(readQuickballEnabled(localStorage))
 const quickballPosition = ref(readQuickballPosition(localStorage))
 const quickballOpen = ref(false)
@@ -58,7 +63,7 @@ const canControl = ref(false)
 const controllerName = ref('')
 const controlPending = ref(false)
 const pairingState = ref<'unpaired' | 'checking' | 'paired' | 'error'>('unpaired')
-const message = ref('输入电脑终端显示的配对码。')
+const message = ref('输入电脑终端窗口显示的五位数字 PIN。')
 const refreshing = ref(false)
 const statusHeight = ref(50)
 
@@ -83,7 +88,9 @@ const terminal = new Terminal({
 const fitAddon = new FitAddon()
 const resizeScheduler: BurstScheduler = createBurstScheduler(120)
 let socket: WebSocket | undefined
+let heartbeatTimer: number | undefined
 let visualViewport: VisualViewport | null = null
+let orientationMedia: MediaQueryList | undefined
 let statusObserver: ResizeObserver | undefined
 const visualHeight = ref(window.visualViewport?.height ?? window.innerHeight)
 let lastControlRequestId: number | null = null
@@ -104,12 +111,30 @@ const quickballTop = computed(() => {
   const maximum = Math.max(minimum, visualHeight.value - statusHeight.value - 64)
   return minimum + (maximum - minimum) * quickballPosition.value.topRatio
 })
-const quickballStyle = computed(() => ({
-  top: `${quickballTop.value}px`,
-  left: quickballPosition.value.edge === 'left' ? 'max(12px, env(safe-area-inset-left))' : 'auto',
-  right: quickballPosition.value.edge === 'right' ? 'max(12px, env(safe-area-inset-right))' : 'auto',
-}))
+const quickballStyle = computed(() => {
+  const horizontal = {
+    left: quickballPosition.value.edge === 'left' ? 'max(12px, env(safe-area-inset-left))' : 'auto',
+    right: quickballPosition.value.edge === 'right' ? 'max(12px, env(safe-area-inset-right))' : 'auto',
+  }
+  if (isPortrait.value) {
+    return {
+      ...horizontal,
+      top: 'auto',
+      bottom: `calc(${statusHeight.value + 12}px + env(safe-area-inset-bottom))`,
+    }
+  }
+  return { ...horizontal, top: `${quickballTop.value}px` }
+})
 const quickPanelStyle = computed(() => {
+  if (isPortrait.value) {
+    return {
+      left: 'max(12px, env(safe-area-inset-left))',
+      right: 'max(12px, env(safe-area-inset-right))',
+      top: 'auto',
+      bottom: `calc(${statusHeight.value + 72}px + env(safe-area-inset-bottom))`,
+      maxHeight: `${Math.max(144, visualHeight.value - statusHeight.value - 132)}px`,
+    }
+  }
   const opensUpward = quickballTop.value > visualHeight.value / 2
   const availableHeight = opensUpward
     ? quickballTop.value - 112
@@ -129,17 +154,23 @@ const quickPanelStyle = computed(() => {
   return style
 })
 
-function apiHeaders(code = pairingCode.value) {
-  return { 'x-pairing-code': code }
+function apiHeaders(token = sessionToken.value) {
+  return { Authorization: `Bearer ${token}` }
 }
 
-async function loadSessions(code = pairingCode.value) {
+function onPinInput(event: Event) {
+  pinInput.value = sanitizePinInput((event.currentTarget as HTMLInputElement).value)
+}
+
+async function loadSessions(token = sessionToken.value) {
   refreshing.value = true
   try {
-    const response = await fetch('/api/remote/sessions', { headers: apiHeaders(code), cache: 'no-store' })
+    const response = await fetch('/api/remote/sessions', { headers: apiHeaders(token), cache: 'no-store' })
     if (response.status === 401) {
       pairingState.value = 'error'
-      message.value = '配对码无效，请重新输入。'
+      sessionToken.value = ''
+      clearSessionToken(sessionStorage)
+      message.value = '会话令牌已失效，请重新输入五位数字 PIN。'
       return false
     }
     if (!response.ok) {
@@ -161,7 +192,7 @@ async function loadSessions(code = pairingCode.value) {
     return true
   } catch {
     pairingState.value = 'error'
-    message.value = '无法连接电脑服务，请检查局域网和服务状态。'
+    message.value = '无法连接电脑服务，请检查 HTTPS 证书、局域网和电脑状态。'
     return false
   } finally {
     refreshing.value = false
@@ -169,16 +200,46 @@ async function loadSessions(code = pairingCode.value) {
 }
 
 async function pair() {
-  const submittedCode = pairingCodeInput.value.trim()
-  if (!submittedCode) {
-    message.value = '请输入电脑终端显示的配对码。'
+  const submittedPin = sanitizePinInput(pinInput.value)
+  if (submittedPin.length !== 5) {
+    message.value = '请输入电脑终端窗口显示的五位数字 PIN。'
     return
   }
   pairingState.value = 'checking'
-  message.value = '正在验证配对码…'
-  if (await loadSessions(submittedCode)) {
-    pairingCode.value = submittedCode
-    writePairingCode(sessionStorage, submittedCode)
+  message.value = '正在验证 PIN…'
+  try {
+    const response = await fetch('/api/pair', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin: submittedPin }),
+    })
+    const body = await response.json().catch(() => null) as { token?: string; error?: string; retryAfterSeconds?: number } | null
+    if (response.status === 401) {
+      pairingState.value = 'error'
+      message.value = 'PIN 不正确，请检查电脑上的五位数字。'
+      return
+    }
+    if (response.status === 429) {
+      pairingState.value = 'error'
+      message.value = body?.retryAfterSeconds
+        ? `尝试次数过多，请在 ${body.retryAfterSeconds} 秒后重试。`
+        : (body?.error || '尝试次数过多，请稍后重试。')
+      return
+    }
+    if (!response.ok || typeof body?.token !== 'string') {
+      pairingState.value = 'error'
+      message.value = body?.error || `服务返回错误（HTTP ${response.status}）。`
+      return
+    }
+    sessionToken.value = body.token
+    writeSessionToken(sessionStorage, body.token)
+    pinInput.value = ''
+    if (await loadSessions(body.token)) {
+      message.value = sessions.value.length ? '已连接电脑服务。' : '已连接，但电脑上没有在线终端。'
+    }
+  } catch {
+    pairingState.value = 'error'
+    message.value = '无法连接电脑服务，请检查 HTTPS 证书、局域网和电脑状态。'
   }
 }
 
@@ -199,7 +260,7 @@ function chooseSession(event: Event) {
 }
 
 function connectSelectedSession() {
-  if (!pairingCode.value || selectedSessionId.value === null || !selectedSession.value) return
+  if (!sessionToken.value || selectedSessionId.value === null || !selectedSession.value) return
   if (socket && (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN)) return
 
   const sessionId = selectedSessionId.value
@@ -213,7 +274,7 @@ function connectSelectedSession() {
   activeSocket.binaryType = 'arraybuffer'
   activeSocket.onopen = () => {
     if (socket !== activeSocket) return
-    activeSocket.send(JSON.stringify(createRemoteAuthMessage(pairingCode.value, sessionId)))
+    activeSocket.send(JSON.stringify(createRemoteAuthMessage(sessionToken.value, sessionId)))
   }
   activeSocket.onmessage = event => {
     if (socket !== activeSocket) return
@@ -278,7 +339,20 @@ function connectSelectedSession() {
     if (effect === 'auth-failed') {
       pairingState.value = 'error'
       connectionState.value = 'idle'
-      message.value = '配对码无效，请重新输入。'
+      sessionToken.value = ''
+      clearSessionToken(sessionStorage)
+      message.value = '会话令牌已失效，请重新输入五位数字 PIN。'
+      closeSocket()
+      return
+    }
+    if (effect === 'lan-disabled') {
+      pairingState.value = 'unpaired'
+      connectionState.value = 'ended'
+      canControl.value = false
+      attachedSessionId.value = null
+      sessionToken.value = ''
+      clearSessionToken(sessionStorage)
+      message.value = '电脑已关闭局域网访问，连接已中断。'
       closeSocket()
       return
     }
@@ -299,7 +373,7 @@ function connectSelectedSession() {
     }
   }
   activeSocket.onerror = () => {
-    if (socket === activeSocket) message.value = '无法连接电脑服务，请检查局域网和服务状态。'
+    if (socket === activeSocket) message.value = '无法连接电脑服务，请检查 HTTPS 证书、局域网和电脑状态。'
   }
 }
 
@@ -393,6 +467,13 @@ function moveQuickball(event: PointerEvent) {
   if (!quickballDrag || quickballDrag.pointerId !== event.pointerId) return
   if (!quickballDrag.moved && Math.hypot(event.clientX - quickballDrag.startX, event.clientY - quickballDrag.startY) < 8) return
   quickballDrag.moved = true
+  if (isPortrait.value) {
+    quickballPosition.value = {
+      edge: event.clientX < window.innerWidth / 2 ? 'left' : 'right',
+      topRatio: 1,
+    }
+    return
+  }
   const rootTop = remoteShell.value?.getBoundingClientRect().top ?? 0
   const maximum = Math.max(58, visualHeight.value - statusHeight.value - 64)
   const top = Math.min(maximum, Math.max(58, event.clientY - rootTop - 26))
@@ -445,7 +526,18 @@ function handlePageHide() {
   }
 }
 
+function updateOrientation(event: MediaQueryListEvent | MediaQueryList) {
+  isPortrait.value = event.matches
+  void nextTick(() => {
+    fitAddon.fit()
+    if (canControl.value) resizeScheduler.schedule(sendResize)
+  })
+}
+
 onMounted(() => {
+  orientationMedia = window.matchMedia('(orientation: portrait)')
+  isPortrait.value = orientationMedia.matches
+  orientationMedia.addEventListener('change', updateOrientation)
   terminal.loadAddon(fitAddon)
   if (terminalHost.value) terminal.open(terminalHost.value)
   terminal.options.disableStdin = true
@@ -465,17 +557,23 @@ onMounted(() => {
   document.addEventListener('pointerdown', handleDocumentPointer)
   document.addEventListener('keydown', handleEscape, true)
   window.addEventListener('pagehide', handlePageHide)
+  heartbeatTimer = window.setInterval(() => {
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: 'heartbeat' }))
+    }
+  }, 10_000)
   updateVisualViewport()
 
-  if (pairingCode.value) {
-    pairingCodeInput.value = pairingCode.value
+  if (sessionToken.value) {
     pairingState.value = 'checking'
-    message.value = '正在验证配对码…'
+    message.value = '正在验证会话令牌…'
     void loadSessions()
   }
 })
 
 onBeforeUnmount(() => {
+  if (heartbeatTimer !== undefined) window.clearInterval(heartbeatTimer)
+  orientationMedia?.removeEventListener('change', updateOrientation)
   visualViewport?.removeEventListener('resize', updateVisualViewport)
   visualViewport?.removeEventListener('scroll', updateVisualViewport)
   statusObserver?.disconnect()
@@ -494,12 +592,27 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <main ref="remoteShell" class="remote-shell">
+  <main ref="remoteShell" class="remote-shell" :class="[isPortrait ? 'remote-portrait' : 'remote-landscape', pairingState === 'paired' ? 'is-paired' : 'is-unpaired']">
     <header class="remote-header">
-      <div class="remote-brand"><span class="remote-brand-mark" aria-hidden="true">›_</span><span>远程终端</span></div>
+      <div class="remote-brand">
+        <span v-if="isPortrait" class="remote-portrait-brand-mark" aria-hidden="true">
+          <svg :viewBox="BRAND_MARK_VIEWBOX" focusable="false">
+            <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" :r="BRAND_MARK.outerRadius" :stroke="BRAND_MARK_COLORS.amber" stroke-width="1.25" />
+              <polygon :points="BRAND_MARK.starUp" :stroke="BRAND_MARK_COLORS.crimson" stroke-width="1.35" />
+              <polygon :points="BRAND_MARK.starDown" :stroke="BRAND_MARK_COLORS.crimson" stroke-width="1.35" />
+              <circle cx="12" cy="12" :r="BRAND_MARK.coreRadius" :stroke="BRAND_MARK_COLORS.amber" stroke-width="1" />
+            </g>
+          </svg>
+        </span>
+        <span v-else class="remote-brand-mark" aria-hidden="true">›_</span>
+        <span>远程终端</span>
+      </div>
       <div class="remote-header-actions">
-        <span class="remote-pair-state" :class="pairingState"><i aria-hidden="true"></i>{{ pairingState === 'paired' ? '已配对' : pairingState === 'checking' ? '验证中' : pairingState === 'error' ? '配对失败' : '待配对' }}</span>
+        <span v-if="isPortrait" class="remote-https-badge" :class="{ secure: secureTransport }"><i aria-hidden="true"></i>HTTPS</span>
+        <span class="remote-pair-state" :class="pairingState"><i aria-hidden="true"></i>{{ pairingState === 'paired' ? (isPortrait ? '已验证' : '已配对') : pairingState === 'checking' ? '验证中' : pairingState === 'error' ? '需重试' : '需 PIN' }}</span>
         <button
+          v-if="pairingState === 'paired' || !isPortrait"
           class="remote-quickball-switch"
           type="button"
           role="switch"
@@ -514,28 +627,35 @@ onBeforeUnmount(() => {
 
     <section v-if="pairingState !== 'paired'" class="remote-pairing">
       <div class="remote-pairing-copy">
-        <h1>连接电脑上的终端</h1>
-        <p>配对码显示在电脑启动 myserver 时的终端窗口中。</p>
+        <h1>{{ isPortrait ? '连上电脑里的终端' : '连接电脑上的终端' }}</h1>
+        <p v-if="isPortrait">输入电脑终端窗口显示的五位数字 PIN。PIN 只用于换取本次服务有效的会话令牌。</p>
+        <p v-else>五位数字 PIN 显示在电脑启动 myserver 时的终端窗口中。</p>
       </div>
       <form class="remote-pair-form" @submit.prevent="pair">
-        <label for="remote-pairing-code">配对码</label>
+        <label for="remote-pin-input">五位数字 PIN</label>
         <input
-          id="remote-pairing-code"
-          v-model="pairingCodeInput"
-          autocomplete="off"
+          id="remote-pin-input"
+          :value="pinInput"
+          autocomplete="one-time-code"
           autocapitalize="off"
           spellcheck="false"
-          inputmode="text"
-          type="password"
-          placeholder="粘贴配对码"
+          inputmode="numeric"
+          maxlength="5"
+          type="text"
+          placeholder="输入 5 位数字"
+          @input="onPinInput"
         />
         <button type="submit" :disabled="pairingState === 'checking'">{{ pairingState === 'checking' ? '正在验证…' : '连接电脑' }}</button>
       </form>
+      <div class="remote-trust-note">
+        <span>浏览器提示证书不受信任时，可先继续一次并下载本地 CA 证书；安装信任后即可无警告连接。</span>
+        <a href="/ca.crt" download>下载 CA 证书</a>
+      </div>
     </section>
 
     <section v-else class="remote-session-picker">
       <label class="remote-session-select-wrap" for="remote-session-select">
-        <span class="remote-session-label">终端</span>
+        <span class="remote-session-label">{{ isPortrait ? '在线终端' : '终端' }}</span>
         <select id="remote-session-select" :value="selectedSessionId ?? ''" @change="chooseSession">
           <option value="">选择在线终端</option>
           <option v-for="session in sessions" :key="session.id" :value="session.id">
@@ -558,7 +678,7 @@ onBeforeUnmount(() => {
       <button class="remote-refresh-button" type="button" :disabled="refreshing" aria-label="刷新在线终端" @click="loadSessions()">{{ refreshing ? '…' : '↻' }}</button>
     </section>
 
-    <section class="remote-terminal-frame">
+    <section class="remote-terminal-frame" :class="`state-${connectionState}`">
       <div ref="terminalHost" class="remote-terminal-host" :aria-label="selectedSession ? `${selectedSession.label}终端输出` : '终端输出'" />
       <div v-if="connectionState !== 'connected' && pairingState === 'paired'" class="remote-terminal-placeholder">
         <span aria-hidden="true">›_</span>
@@ -573,7 +693,7 @@ onBeforeUnmount(() => {
         <button type="button" :disabled="controlPending" @click="requestControl">{{ controlPending ? '等待确认' : '申请控制' }}</button>
       </span>
       <span class="remote-status-message">{{ message }}</span>
-      <span class="remote-transport-note">局域网 HTTP 为明文传输</span>
+      <span class="remote-transport-note">{{ secureTransport ? 'HTTPS / WSS 已加密' : '当前连接未使用 HTTPS' }}</span>
     </footer>
 
     <template v-if="quickballEnabled && pairingState === 'paired'">
@@ -581,28 +701,41 @@ onBeforeUnmount(() => {
         v-if="quickballOpen"
         id="remote-quick-panel"
         class="remote-quick-panel"
-        :class="{ unavailable: !canUseQuickKeys }"
+        :class="{ unavailable: !canUseQuickKeys, 'portrait-thumb-deck': isPortrait }"
         :style="quickPanelStyle"
         role="group"
         aria-label="终端快捷键"
       >
         <div class="remote-quick-panel-heading">
-          <span>快捷键</span>
+          <span>{{ isPortrait ? '拇指键区' : '快捷键' }}</span>
           <span v-if="!canUseQuickKeys">{{ connectionState === 'connected' ? '当前只读' : '先连接终端' }}</span>
         </div>
-        <div class="remote-quick-direction-grid" role="group" aria-label="方向键">
-          <span class="remote-quick-empty" aria-hidden="true"></span>
+        <div v-if="isPortrait" class="remote-portrait-thumb-grid" role="group" aria-label="终端快捷键">
+          <button type="button" :disabled="!canUseQuickKeys" aria-label="Escape" @click="sendShortcut('escape')">Esc</button>
           <button ref="firstQuickAction" type="button" :disabled="!canUseQuickKeys" aria-label="上方向键" @click="sendShortcut('up')">↑</button>
-          <span class="remote-quick-empty" aria-hidden="true"></span>
+          <button type="button" :disabled="!canUseQuickKeys" aria-label="Tab" @click="sendShortcut('tab')">Tab</button>
           <button type="button" :disabled="!canUseQuickKeys" aria-label="左方向键" @click="sendShortcut('left')">←</button>
           <button type="button" :disabled="!canUseQuickKeys" aria-label="下方向键" @click="sendShortcut('down')">↓</button>
           <button type="button" :disabled="!canUseQuickKeys" aria-label="右方向键" @click="sendShortcut('right')">→</button>
+          <button type="button" :disabled="!canUseQuickKeys" aria-label="Ctrl+C，中断当前命令" @click="sendShortcut('ctrl-c')">Ctrl+C</button>
+          <button type="button" :disabled="!canUseQuickKeys" aria-label="Ctrl+D，发送 EOF" @click="sendShortcut('ctrl-d')">Ctrl+D</button>
+          <button type="button" :disabled="!canUseQuickKeys" aria-label="Enter" @click="sendShortcut('enter')">Enter</button>
         </div>
-        <div class="remote-quick-control-grid" role="group" aria-label="控制键">
-          <button v-for="action in QUICK_ACTIONS.slice(4)" :key="action.key" type="button" :disabled="!canUseQuickKeys" :aria-label="action.name" @click="sendShortcut(action.key)">
-            {{ action.label }}
-          </button>
-        </div>
+        <template v-else>
+          <div class="remote-quick-direction-grid" role="group" aria-label="方向键">
+            <span class="remote-quick-empty" aria-hidden="true"></span>
+            <button ref="firstQuickAction" type="button" :disabled="!canUseQuickKeys" aria-label="上方向键" @click="sendShortcut('up')">↑</button>
+            <span class="remote-quick-empty" aria-hidden="true"></span>
+            <button type="button" :disabled="!canUseQuickKeys" aria-label="左方向键" @click="sendShortcut('left')">←</button>
+            <button type="button" :disabled="!canUseQuickKeys" aria-label="下方向键" @click="sendShortcut('down')">↓</button>
+            <button type="button" :disabled="!canUseQuickKeys" aria-label="右方向键" @click="sendShortcut('right')">→</button>
+          </div>
+          <div class="remote-quick-control-grid" role="group" aria-label="控制键">
+            <button v-for="action in QUICK_ACTIONS.slice(4)" :key="action.key" type="button" :disabled="!canUseQuickKeys" :aria-label="action.name" @click="sendShortcut(action.key)">
+              {{ action.label }}
+            </button>
+          </div>
+        </template>
       </section>
       <button
         ref="quickballButton"
@@ -611,11 +744,11 @@ onBeforeUnmount(() => {
         aria-label="快捷球"
         aria-controls="remote-quick-panel"
         :aria-expanded="quickballOpen"
-          :style="quickballStyle"
-          @pointerdown.prevent="beginQuickballDrag"
-          @pointermove="moveQuickball"
-          @pointerup="finishQuickballDrag"
-          @pointercancel="finishQuickballDrag"
+        :style="quickballStyle"
+        @pointerdown.prevent="beginQuickballDrag"
+        @pointermove="moveQuickball"
+        @pointerup="finishQuickballDrag"
+        @pointercancel="finishQuickballDrag"
         @click="toggleQuickballPanel"
       >
         <span aria-hidden="true">{{ quickballOpen ? '×' : '⌘' }}</span>

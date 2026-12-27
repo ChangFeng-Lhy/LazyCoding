@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import FileIcon from './FileIcon.vue'
 import type { GitFile } from '../gitTypes'
+import { nextStagedGroupExpanded, resolveStagedGroupDisplay } from '../gitChangesState'
 
 const props = defineProps<{
   changes: GitFile[]
@@ -158,6 +159,32 @@ function flattenTree(entries: TreeEntry[], depth = 0, rows: VisibleRow[] = []): 
 
 const stagedRows = computed(() => props.flat ? flatRows(props.staged, 'staged') : flattenTree(stagedTree.value))
 const changesRows = computed(() => props.flat ? flatRows(props.changes, 'change') : flattenTree(changesTree.value))
+const stagedGroup = computed(() => resolveStagedGroupDisplay(props.staged.length, stagedExpanded.value))
+const rootEl = ref<HTMLElement | null>(null)
+
+watch(() => props.staged.length, async (next, previous) => {
+  stagedExpanded.value = nextStagedGroupExpanded(previous, next, stagedExpanded.value)
+  if (previous <= 0 || next > 0) return
+
+  const active = document.activeElement as HTMLElement | null
+  if (!active?.closest('[data-git-group="staged"]')) return
+  const focusedPath = active.closest<HTMLElement>('.sc-tree-row')?.dataset.path
+
+  await nextTick()
+  const currentFocus = document.activeElement
+  if (currentFocus && currentFocus !== document.body && currentFocus !== document.documentElement) return
+
+  const root = rootEl.value
+  if (!root) return
+  let target: HTMLElement | null = null
+  if (focusedPath) {
+    target = [...root.querySelectorAll<HTMLElement>('[data-git-group="change"] .sc-tree-row')]
+      .find(row => row.dataset.path === focusedPath) ?? null
+  }
+  target ??= root.querySelector<HTMLElement>('[data-git-group="change"] .sc-group-head')
+  target ??= document.querySelector<HTMLElement>('.pane-heading button[title="刷新 Git 状态"]')
+  target?.focus()
+})
 
 function fileKey(file: GitFile) {
   return `${file.staged ? 'staged' : 'change'}:${file.path}`
@@ -219,7 +246,7 @@ async function copyDiagnostics() {
 </script>
 
 <template>
-  <div class="sc-body">
+  <div ref="rootEl" class="sc-body">
     <div v-if="error" class="sc-error-state" role="alert">
       <div class="sc-error-icon">!</div>
       <strong>无法读取 Git 状态</strong>
@@ -254,19 +281,20 @@ async function copyDiagnostics() {
         <p>没有可显示的变更</p>
       </div>
       <div v-else class="sc-groups" :class="{ under: loading }">
-        <section class="sc-group">
-          <button class="sc-group-head" type="button" :aria-expanded="stagedExpanded" @click="stagedExpanded = !stagedExpanded">
-            <span class="sc-chevron" :class="{ open: stagedExpanded }">›</span>
+        <section v-if="stagedGroup.visible" class="sc-group" data-git-group="staged">
+          <button class="sc-group-head" type="button" :aria-expanded="stagedGroup.expanded" @click="stagedExpanded = !stagedExpanded">
+            <span class="sc-chevron" :class="{ open: stagedGroup.expanded }">›</span>
             <span class="sc-group-title">暂存的更改</span>
             <span class="sc-group-count">{{ staged.length }}</span>
           </button>
-          <div v-if="stagedExpanded && stagedRows.length" class="sc-tree">
+          <div v-if="stagedGroup.rowsVisible" class="sc-tree">
             <button
               v-for="row in stagedRows"
               :key="row.key"
               class="sc-tree-row"
               :class="{ folder: row.kind === 'folder', flat, selected: row.file && selectedKey === fileKey(row.file) }"
               :style="{ paddingLeft: `${7 + row.depth * 12}px` }"
+              :data-path="row.path"
               type="button"
               :title="row.file ? fileTitle(row.file) : row.path"
               @click="row.kind === 'folder' ? toggleFolder(row.key) : row.file && emit('select', { ...row.file, staged: true })"
@@ -289,10 +317,9 @@ async function copyDiagnostics() {
               </template>
             </button>
           </div>
-          <p v-else-if="!staged.length" class="sc-group-empty">没有暂存的更改</p>
         </section>
 
-        <section class="sc-group">
+        <section class="sc-group" data-git-group="change">
           <button class="sc-group-head" type="button" :aria-expanded="changesExpanded" @click="changesExpanded = !changesExpanded">
             <span class="sc-chevron" :class="{ open: changesExpanded }">›</span>
             <span class="sc-group-title">更改</span>
@@ -305,6 +332,7 @@ async function copyDiagnostics() {
               class="sc-tree-row"
               :class="{ folder: row.kind === 'folder', flat, selected: row.file && selectedKey === fileKey(row.file) }"
               :style="{ paddingLeft: `${7 + row.depth * 12}px` }"
+              :data-path="row.path"
               type="button"
               :title="row.file ? fileTitle(row.file) : row.path"
               @click="row.kind === 'folder' ? toggleFolder(row.key) : row.file && emit('select', { ...row.file, staged: false })"

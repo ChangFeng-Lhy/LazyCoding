@@ -92,16 +92,46 @@
 }
 
 .app-shell.wallpaper-mode :is(
-  .sc-tree-row:hover,
   .sc-group-head:hover,
   .sc-step:hover:not(:disabled),
   .sc-zone-head .zone-action:hover,
-  .history-row:hover,
-  .history-child-row.file:hover,
-  .history-load-more:hover:not(:disabled),
-  .term-item:hover
+  .history-load-more:hover:not(:disabled)
 ) {
   background: rgb(255 255 255 / 5%);
+}
+
+.app-shell.wallpaper-mode .term-item {
+  --term-capsule-bg: rgb(255 255 255 / 15%);
+  --term-capsule-accent: 0 0 #0000;
+  --term-capsule-shadow:
+    0 18px 34px -12px rgb(0 0 0 / 72%),
+    0 8px 18px -9px rgb(0 0 0 / 52%),
+    inset 0 1px 0 rgb(255 255 255 / 22%),
+    inset 0 0 0 1px rgb(255 255 255 / 20%);
+}
+
+.app-shell.wallpaper-mode .term-item.selected {
+  --term-capsule-bg: rgb(110 181 232 / 20%);
+  --term-capsule-accent: inset 3px 0 0 rgb(226 173 79 / 95%);
+}
+
+.app-shell.wallpaper-mode :is(.sc-tree-row, .history-row, .history-child-row.file) {
+  --sc-capsule-bg: rgb(255 255 255 / 15%);
+  --sc-capsule-accent: 0 0 #0000;
+  --sc-capsule-shadow:
+    0 14px 30px -10px rgb(0 0 0 / 68%),
+    0 6px 14px -8px rgb(0 0 0 / 48%),
+    inset 0 1px 0 rgb(255 255 255 / 22%),
+    inset 0 0 0 1px rgb(255 255 255 / 20%);
+}
+
+.app-shell.wallpaper-mode :is(.sc-tree-row.selected, .history-row.expanded, .history-child-row.file.selected) {
+  --sc-capsule-bg: rgb(110 181 232 / 20%);
+  --sc-capsule-accent: inset 3px 0 0 rgb(111 190 244 / 90%);
+}
+
+.app-shell.wallpaper-mode :is(.sc-tree-row:hover, .history-row:hover, .history-child-row.file:hover) {
+  background-color: var(--sc-capsule-bg);
 }
 
 .app-shell.wallpaper-mode .settings-button {

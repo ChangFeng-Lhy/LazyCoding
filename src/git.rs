@@ -14,7 +14,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 
-use crate::ws::AppState;
+use crate::state::AppState;
 
 /// 单侧内容大小上限（512 KiB）：超过后不返回正文，避免把大文件整段送进浏览器。
 const MAX_SIDE_BYTES: u64 = 512 * 1024;
@@ -97,7 +97,7 @@ fn json_value(value: Value) -> Response {
 }
 
 fn require_auth(headers: &HeaderMap, state: &AppState) -> Result<(), Response> {
-    if crate::authorized(headers, &state.token) {
+    if crate::authorized(headers, state) {
         Ok(())
     } else {
         Err(api_error(StatusCode::UNAUTHORIZED, "配对码无效"))

@@ -1,31 +1,45 @@
 import type { Terminal } from '@xterm/xterm'
 
-export const REMOTE_PAIRING_KEY = 'myserver.pairing-code'
+export const SESSION_TOKEN_KEY = 'myserver.session-token'
 export const QUICKBALL_ENABLED_KEY = 'myserver.remote-quickball-enabled'
 export const QUICKBALL_POSITION_KEY = 'myserver.remote-quickball-position'
+export const PIN_LENGTH = 5
 
 export type QuickKey = 'up' | 'down' | 'left' | 'right' | 'escape' | 'ctrl-c' | 'ctrl-d' | 'tab' | 'enter'
 
 export type StorageReader = Pick<Storage, 'getItem'>
 export type StorageWriter = Pick<Storage, 'setItem'>
+export type StorageRemover = Pick<Storage, 'removeItem'>
 export type RemoteConnectionState = 'idle' | 'connecting' | 'connected' | 'disconnected' | 'ended'
 export type QuickballPosition = { edge: 'left' | 'right'; topRatio: number }
 
 const DEFAULT_QUICKBALL_POSITION: QuickballPosition = { edge: 'right', topRatio: 1 }
 
-export function readPairingCode(storage: StorageReader): string {
+export function sanitizePinInput(value: string): string {
+  return value.replace(/\D/g, '').slice(0, PIN_LENGTH)
+}
+
+export function readSessionToken(storage: StorageReader): string {
   try {
-    return storage.getItem(REMOTE_PAIRING_KEY) ?? ''
+    return storage.getItem(SESSION_TOKEN_KEY) ?? ''
   } catch {
     return ''
   }
 }
 
-export function writePairingCode(storage: StorageWriter, code: string): void {
+export function writeSessionToken(storage: StorageWriter, token: string): void {
   try {
-    storage.setItem(REMOTE_PAIRING_KEY, code)
+    storage.setItem(SESSION_TOKEN_KEY, token)
   } catch {
-    // 当前标签页仍可使用输入值，浏览器存储不可用时不阻断配对。
+    // 当前标签页仍可使用令牌，浏览器存储不可用时不阻断配对。
+  }
+}
+
+export function clearSessionToken(storage: StorageRemover): void {
+  try {
+    storage.removeItem(SESSION_TOKEN_KEY)
+  } catch {
+    // 忽略禁用的浏览器存储。
   }
 }
 
@@ -91,7 +105,7 @@ export function sendQuickKey(terminal: Pick<Terminal, 'input' | 'modes'>, key: Q
 }
 
 export function createRemoteAuthMessage(token: string, sessionId: number) {
-  return { type: 'auth', token, sessionId, clientKind: 'remote' as const }
+  return { type: 'auth', token, sessionId }
 }
 
 export function remoteMessageEffect(message: Record<string, unknown>, selectedSessionId: number | null) {
@@ -102,6 +116,7 @@ export function remoteMessageEffect(message: Record<string, unknown>, selectedSe
     return 'session-ended' as const
   }
   if (message.type === 'auth_failed') return 'auth-failed' as const
+  if (message.type === 'lan_disabled') return 'lan-disabled' as const
   if (message.type === 'input_rejected' || message.type === 'resize_rejected') return 'control-rejected' as const
   return 'other' as const
 }

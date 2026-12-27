@@ -282,6 +282,13 @@ impl Session {
         lock(&self.control).state()
     }
 
+    pub fn is_control_owner(&self, connection_id: u64) -> bool {
+        lock(&self.control)
+            .owner
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == connection_id)
+    }
+
     pub fn acquire_control(&self, connection_id: u64, client_name: &str) -> bool {
         let mut control = lock(&self.control);
         let acquired = control.acquire(connection_id, client_name);

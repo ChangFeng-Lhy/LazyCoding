@@ -1,8 +1,37 @@
+import { existsSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import vue from '@vitejs/plugin-vue'
 import { defineConfig, type Plugin } from 'vite'
 import { brandMarkSvg } from './src/brandMark'
 
 const backendPort = process.env.MYSERVER_BACKEND_PORT || '3000'
+
+function configDir() {
+  if (process.env.MYSERVER_CONFIG_DIR) return process.env.MYSERVER_CONFIG_DIR
+  if (process.platform === 'win32') {
+    return join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'myserver')
+  }
+  if (process.platform === 'darwin') {
+    return join(homedir(), 'Library', 'Application Support', 'myserver')
+  }
+  return join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'myserver')
+}
+
+function devTls() {
+  const identity = join(configDir(), 'identity')
+  const certPath = join(identity, 'server-cert.pem')
+  const keyPath = join(identity, 'server-key.pem')
+  if (!existsSync(certPath) || !existsSync(keyPath)) {
+    throw new Error(
+      `未找到 HTTPS 开发证书：${certPath}。请先启动一次 Rust 服务生成证书，或设置 MYSERVER_CONFIG_DIR。`,
+    )
+  }
+  return {
+    cert: readFileSync(certPath),
+    key: readFileSync(keyPath),
+  }
+}
 
 // favicon 与顶栏品牌符号共用 src/brandMark.ts 的几何，不单独维护静态副本。
 function brandMarkFavicon(): Plugin {
@@ -25,20 +54,27 @@ function brandMarkFavicon(): Plugin {
   }
 }
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   plugins: [vue(), brandMarkFavicon()],
   server: {
     host: '127.0.0.1',
     port: 8888,
     strictPort: true,
+    https: command === 'serve' ? devTls() : undefined,
     proxy: {
       '/ws': {
-        target: `ws://127.0.0.1:${backendPort}`,
+        target: `wss://127.0.0.1:${backendPort}`,
         ws: true,
+        secure: false,
       },
       '/api': {
-        target: `http://127.0.0.1:${backendPort}`,
+        target: `https://127.0.0.1:${backendPort}`,
+        secure: false,
+      },
+      '/ca.crt': {
+        target: `https://127.0.0.1:${backendPort}`,
+        secure: false,
       },
     },
   },
-})
+}))

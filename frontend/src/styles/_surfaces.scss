@@ -108,14 +108,60 @@
 }
 
 .term-item {
+  --term-capsule-bg: #2f3d44;
+  --term-capsule-accent: 0 0 #0000;
+  --term-capsule-shadow:
+    0 16px 30px -12px rgb(0 0 0 / 82%),
+    0 7px 16px -8px rgb(0 0 0 / 64%),
+    inset 0 1px 0 rgb(255 255 255 / 14%),
+    inset 0 0 0 1px rgb(158 190 200 / 18%);
   border-radius: var(--radius-control);
-  transition: background-color 150ms var(--ease-surface), color 150ms var(--ease-surface);
+  position: relative;
+  z-index: 0;
+  transform: translateY(0) scale(1);
+  transform-origin: 50% 50%;
+  backface-visibility: hidden;
+  transition:
+    transform 180ms cubic-bezier(.2, .75, .25, 1),
+    box-shadow 200ms ease-out,
+    border-radius 180ms ease-out,
+    background-color 160ms ease-out,
+    color 150ms var(--ease-surface);
+}
+
+.term-item.selected {
+  --term-capsule-bg: #35556e;
+  --term-capsule-accent: inset 3px 0 0 var(--amber);
 }
 
 .term-item.selected:before {
   top: 12px;
   bottom: 12px;
   width: 3px;
+  transition: opacity 120ms ease-out;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .term-list:not(.term-dragging) .term-item:not(.renaming):not(.dragging):hover {
+    z-index: 8;
+    border-radius: var(--radius-pill);
+    corner-shape: round;
+    clip-path: none;
+    background-color: var(--term-capsule-bg);
+    box-shadow: var(--term-capsule-accent), var(--term-capsule-shadow);
+    transform: translateY(-3px) scale(1.035);
+    transition-duration: 250ms, 270ms, 200ms, 170ms, 150ms;
+    transition-timing-function:
+      var(--ease-surface),
+      var(--ease-surface),
+      var(--ease-surface),
+      ease-out,
+      var(--ease-surface);
+  }
+
+  .term-list:not(.term-dragging) .term-item.selected:not(.renaming):not(.dragging):hover::before {
+    opacity: 0;
+  }
 }
 
 .terminal-icon,
@@ -173,6 +219,58 @@
 .history-load-more,
 .commit-file-row {
   border-radius: var(--radius-row);
+}
+
+.sc-tree-row,
+.history-row,
+.history-child-row.file {
+  --sc-capsule-bg: #303d43;
+  --sc-capsule-accent: 0 0 #0000;
+  --sc-capsule-shadow:
+    0 12px 24px -9px rgb(0 0 0 / 78%),
+    0 5px 10px -6px rgb(0 0 0 / 62%),
+    inset 0 1px 0 rgb(255 255 255 / 13%),
+    inset 0 0 0 1px rgb(158 190 200 / 18%);
+  position: relative;
+  z-index: 0;
+  transform: translateY(0) scale(1);
+  transform-origin: 50% 50%;
+  backface-visibility: hidden;
+  transition:
+    transform 170ms cubic-bezier(.2, .75, .25, 1),
+    box-shadow 180ms ease-out,
+    border-radius 160ms ease-out,
+    background-color 140ms ease-out,
+    color 140ms var(--ease-surface);
+}
+
+.sc-tree-row.selected,
+.history-child-row.file.selected {
+  --sc-capsule-bg: #345269;
+  --sc-capsule-accent: inset 3px 0 0 #63b3eb;
+}
+
+.history-row.expanded {
+  --sc-capsule-bg: #2f414a;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :is(.sc-tree-row, .history-row, .history-child-row.file):hover {
+    z-index: 8;
+    border-radius: var(--radius-pill);
+    corner-shape: round;
+    clip-path: none;
+    background-color: var(--sc-capsule-bg);
+    box-shadow: var(--sc-capsule-accent), var(--sc-capsule-shadow);
+    transform: translateY(-2px) scale(1.04);
+    transition-duration: 240ms, 260ms, 190ms, 160ms, 140ms;
+    transition-timing-function:
+      var(--ease-surface),
+      var(--ease-surface),
+      var(--ease-surface),
+      ease-out,
+      var(--ease-surface);
+  }
 }
 
 .history-ref {
@@ -344,7 +442,6 @@ button:focus-visible,
       .settings-button,
       .main-tab,
       .terminal-hosts,
-      .term-item,
       .terminal-icon,
       .term-rename-input,
       .terminal-context-menu button,
@@ -367,13 +464,7 @@ button:focus-visible,
     ) {
       --continuous-corner-radius: var(--radius-control);
     }
-    :is(
-      .sc-tree-row,
-      .history-row,
-      .history-child-row,
-      .history-load-more,
-      .commit-file-row
-    ) {
+    :is(.history-load-more, .commit-file-row) {
       --continuous-corner-radius: var(--radius-row);
     }
     :is(
@@ -387,7 +478,6 @@ button:focus-visible,
       .term-pane,
       .main-tab.active,
       .terminal-hosts:not(.split),
-      .term-item,
       .terminal-icon,
       .term-rename-input,
       .terminal-context-menu,
@@ -401,9 +491,6 @@ button:focus-visible,
       .no-project .primary,
       .terminal-empty button,
       .welcome-mark,
-      .sc-tree-row,
-      .history-row,
-      .history-child-row,
       .history-load-more,
       .commit-file-row,
       .diff-back,
@@ -480,5 +567,13 @@ button:focus-visible,
   .history-load-more,
   .terminal-context-menu button {
     transition: none;
+  }
+
+  :is(.sc-tree-row, .history-row, .history-child-row.file):hover {
+    transform: none;
+  }
+
+  .term-list:not(.term-dragging) .term-item:not(.renaming):not(.dragging):hover {
+    transform: none;
   }
 }

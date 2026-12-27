@@ -1,20 +1,23 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  PIN_LENGTH,
   QUICKBALL_ENABLED_KEY,
   QUICKBALL_POSITION_KEY,
-  REMOTE_PAIRING_KEY,
+  SESSION_TOKEN_KEY,
+  clearSessionToken,
   createRemoteAuthMessage,
   quickKeyData,
-  readPairingCode,
   readQuickballEnabled,
   readQuickballPosition,
+  readSessionToken,
   remoteCloseState,
   remoteMessageEffect,
+  sanitizePinInput,
   sendQuickKey,
-  writePairingCode,
   writeQuickballEnabled,
   writeQuickballPosition,
+  writeSessionToken,
 } from '../src/remoteTerminal.ts'
 
 function memoryStorage(initial = {}) {
@@ -25,6 +28,9 @@ function memoryStorage(initial = {}) {
     },
     setItem(key, value) {
       values.set(key, String(value))
+    },
+    removeItem(key) {
+      values.delete(key)
     },
   }
 }
@@ -37,19 +43,27 @@ test('quickball is off by default and persists only the device setting', () => {
   assert.equal(readQuickballEnabled(storage), true)
   writeQuickballEnabled(storage, false)
   assert.equal(readQuickballEnabled(storage), false)
-  assert.equal(storage.getItem(REMOTE_PAIRING_KEY), null)
+  assert.equal(storage.getItem(SESSION_TOKEN_KEY), null)
   assert.deepEqual(readQuickballPosition(storage), { edge: 'right', topRatio: 1 })
   writeQuickballPosition(storage, { edge: 'left', topRatio: 0.35 })
   assert.deepEqual(readQuickballPosition(storage), { edge: 'left', topRatio: 0.35 })
   assert.equal(storage.getItem(QUICKBALL_POSITION_KEY), '{"edge":"left","topRatio":0.35}')
 })
 
-test('pairing code storage uses a separate session-scoped key', () => {
+test('session token storage is separate from device preferences and can be cleared', () => {
   const storage = memoryStorage()
-  writePairingCode(storage, 'pair-code')
-  assert.equal(storage.getItem(REMOTE_PAIRING_KEY), 'pair-code')
-  assert.equal(readPairingCode(storage), 'pair-code')
+  writeSessionToken(storage, 'session-token')
+  assert.equal(storage.getItem(SESSION_TOKEN_KEY), 'session-token')
+  assert.equal(readSessionToken(storage), 'session-token')
   assert.equal(storage.getItem(QUICKBALL_ENABLED_KEY), null)
+  clearSessionToken(storage)
+  assert.equal(readSessionToken(storage), '')
+})
+
+test('PIN input keeps at most five digits and ignores separators', () => {
+  assert.equal(PIN_LENGTH, 5)
+  assert.equal(sanitizePinInput(' 04-217 99'), '04217')
+  assert.equal(sanitizePinInput('abc'), '')
 })
 
 test('normal cursor keys match xterm keyboard data and application cursor mode', () => {
@@ -88,17 +102,19 @@ test('one quick action enters xterm once and reaches its input event once', () =
   assert.deepEqual(websocketInput, ['\u0003'])
 })
 
-test('remote authentication always attaches the selected existing session', () => {
-  const first = createRemoteAuthMessage('pair-code', 42)
-  const reconnect = createRemoteAuthMessage('pair-code', 42)
+test('remote authentication uses the session token and always attaches the selected session', () => {
+  const first = createRemoteAuthMessage('session-token', 42)
+  const reconnect = createRemoteAuthMessage('session-token', 42)
   assert.deepEqual(first, reconnect)
+  assert.equal(first.token, 'session-token')
   assert.equal(first.sessionId, 42)
-  assert.equal(first.clientKind, 'remote')
+  assert.equal('clientKind' in first, false)
   assert.equal('cwd' in first, false)
 })
 
 test('pairing, dead-session, and control failures map to explicit states', () => {
   assert.equal(remoteMessageEffect({ type: 'auth_failed' }, 42), 'auth-failed')
+  assert.equal(remoteMessageEffect({ type: 'lan_disabled' }, 42), 'lan-disabled')
   assert.equal(remoteMessageEffect({ type: 'session_missing' }, 42), 'session-ended')
   assert.equal(remoteMessageEffect({ type: 'input_rejected' }, 42), 'control-rejected')
   assert.equal(remoteMessageEffect({ type: 'ready', sessionId: 42 }, 42), 'ready')

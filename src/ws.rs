@@ -1,8 +1,7 @@
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     path::PathBuf,
-    sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -22,20 +21,23 @@ use tokio::sync::broadcast;
 use tokio::time::timeout;
 use url::Url;
 
-use crate::session::{ControlState, HistoryChunk, SessionEvent, SessionManager};
+use crate::{
+    pairing::ClientRole,
+    session::{ControlState, HistoryChunk, SessionEvent},
+    state::{AppState, EndpointKind, LanRuntime},
+};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+const CONTROL_HEARTBEAT_CHECK: Duration = Duration::from_secs(5);
+const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
-pub fn bind_is_allowed(ip: IpAddr) -> bool {
-    ip.is_loopback() || ip.is_unspecified() || is_private_lan_address(ip)
-}
-
-#[derive(Clone)]
-pub struct AppState {
-    pub token: Arc<str>,
-    pub sessions: Arc<SessionManager>,
-    pub home: PathBuf,
-    pub listen: SocketAddr,
+pub fn is_private_lan_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(address) => {
+            address.is_private() || address.is_link_local() || address.is_loopback()
+        }
+        IpAddr::V6(address) => address.is_loopback() || (address.segments()[0] & 0xfe00) == 0xfc00,
+    }
 }
 
 pub async fn websocket_handler(
@@ -53,28 +55,53 @@ pub async fn websocket_handler(
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 
+#[cfg(test)]
 pub fn request_host_allowed(headers: &HeaderMap, state: &AppState) -> bool {
-    let Some(host) = headers.get(HOST).and_then(|value| value.to_str().ok()) else {
+    request_host_allowed_with_authority(headers, None, state)
+}
+
+pub fn request_host_allowed_with_authority(
+    headers: &HeaderMap,
+    authority: Option<&str>,
+    state: &AppState,
+) -> bool {
+    let Some(host) = request_authority(headers, authority) else {
         return false;
     };
     parse_authority(host).is_some_and(|(host, port)| {
-        valid_port(port, state) && host_is_reachable(&host, state.listen.ip())
+        valid_port(port, state) && host_is_reachable(&host, state)
     })
 }
 
 pub fn origin_matches_host(origin: &str, headers: &HeaderMap, state: &AppState) -> bool {
+    origin_matches_host_with_authority(origin, headers, None, state)
+}
+
+pub fn origin_matches_host_with_authority(
+    origin: &str,
+    headers: &HeaderMap,
+    authority: Option<&str>,
+    state: &AppState,
+) -> bool {
     let Some((origin_host, origin_port, scheme)) = parse_origin(origin) else {
         return false;
     };
-    if scheme != "http" || !valid_port(origin_port, state) {
+    if scheme != "https" || !valid_port(origin_port, state) {
         return false;
     }
-    let Some(host) = headers.get(HOST).and_then(|value| value.to_str().ok()) else {
+    let Some(host) = request_authority(headers, authority) else {
         return false;
     };
     parse_authority(host).is_some_and(|(request_host, request_port)| {
         request_host == origin_host && request_port == origin_port
     })
+}
+
+fn request_authority<'a>(headers: &'a HeaderMap, authority: Option<&'a str>) -> Option<&'a str> {
+    headers
+        .get(HOST)
+        .and_then(|value| value.to_str().ok())
+        .or(authority)
 }
 
 fn parse_origin(origin: &str) -> Option<(String, u16, String)> {
@@ -118,28 +145,24 @@ fn normalize_host(host: &str) -> Option<String> {
 }
 
 fn valid_port(port: u16, state: &AppState) -> bool {
-    port == state.listen.port() || (state.listen.ip().is_loopback() && port == 8888)
+    match state.endpoint {
+        EndpointKind::Local => {
+            port == state.runtime.local_port || port == state.runtime.dev_port
+        }
+        EndpointKind::Lan => port == state.runtime.lan_port,
+    }
 }
 
-fn host_is_reachable(host: &str, bind_ip: IpAddr) -> bool {
+fn host_is_reachable(host: &str, state: &AppState) -> bool {
     if host == "localhost" {
-        return bind_ip.is_loopback() || bind_ip.is_unspecified();
+        return state.endpoint == EndpointKind::Local;
     }
     let Ok(ip) = host.parse::<IpAddr>() else {
         return false;
     };
-    if bind_ip.is_unspecified() {
-        return ip.is_loopback() || is_private_lan_address(ip);
-    }
-    ip == bind_ip
-}
-
-fn is_private_lan_address(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(address) => {
-            address.is_private() || address.is_link_local() || address.is_loopback()
-        }
-        IpAddr::V6(address) => address.is_loopback() || (address.segments()[0] & 0xfe00) == 0xfc00,
+    match state.endpoint {
+        EndpointKind::Local => ip.is_loopback(),
+        EndpointKind::Lan => ip.is_loopback() || is_private_lan_address(ip),
     }
 }
 
@@ -156,22 +179,16 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         return;
     };
     let supplied_token = value.get("token").and_then(Value::as_str).unwrap_or("");
-    if value.get("type").and_then(Value::as_str) != Some("auth")
-        || !token_matches(supplied_token, &state.token)
-    {
+    let Some(role) = state.runtime.pairing.authorize(supplied_token) else {
+        let _ = close_with(&mut sender, json!({ "type": "auth_failed" })).await;
+        return;
+    };
+    if value.get("type").and_then(Value::as_str) != Some("auth") {
         let _ = close_with(&mut sender, json!({ "type": "auth_failed" })).await;
         return;
     }
 
-    let client_kind = match value.get("clientKind").and_then(Value::as_str) {
-        Some("remote") => "remote",
-        _ => "desktop",
-    };
-    let client_name = if client_kind == "remote" {
-        "远程设备"
-    } else {
-        "本机工作台"
-    };
+    let client_name = role.display_name();
     let requested_id = value.get("sessionId").and_then(Value::as_u64);
     let create_request_id = value.get("createRequestId").and_then(Value::as_str);
     if create_request_id.is_some_and(|id| {
@@ -189,7 +206,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         return;
     }
     let session = if let Some(id) = requested_id {
-        let Some(session) = state.sessions.get(id) else {
+        let Some(session) = state.runtime.sessions.get(id) else {
             let _ = close_with(
                 &mut sender,
                 json!({ "type": "session_missing", "message": "这个终端已结束，请刷新会话列表" }),
@@ -199,7 +216,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         };
         session
     } else {
-        if client_kind == "remote" {
+        if role != ClientRole::Local {
             let _ = close_with(
                 &mut sender,
                 json!({ "type": "session_missing", "message": "请先从在线终端列表选择会话" }),
@@ -211,7 +228,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
             .get("cwd")
             .and_then(Value::as_str)
             .map(PathBuf::from)
-            .unwrap_or_else(|| state.home.clone());
+            .unwrap_or_else(|| state.runtime.home.clone());
         let Ok(cwd) = dunce::canonicalize(&cwd) else {
             let _ = close_with(
                 &mut sender,
@@ -220,7 +237,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
             .await;
             return;
         };
-        if !cwd.starts_with(&state.home) || !cwd.is_dir() {
+        if !cwd.starts_with(&state.runtime.home) || !cwd.is_dir() {
             let _ = close_with(
                 &mut sender,
                 json!({ "type": "error", "message": "项目目录必须是 HOME 下的现有文件夹" }),
@@ -229,9 +246,12 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
             return;
         }
         let result = if let Some(request_id) = create_request_id {
-            state.sessions.create_for_request(request_id, cwd)
+            state
+                .runtime
+                .sessions
+                .create_for_request(request_id, cwd)
         } else {
-            state.sessions.create(cwd).map(Some)
+            state.runtime.sessions.create(cwd).map(Some)
         };
         match result {
             Ok(Some(session)) => session,
@@ -255,7 +275,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         }
     };
 
-    let connection_id = state.sessions.next_connection_id();
+    let connection_id = state.runtime.sessions.next_connection_id();
     let (backlog, mut last_seq, mut events) = session.attach();
     session.acquire_control(connection_id, client_name);
     if send_json(
@@ -277,10 +297,38 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         return;
     }
 
+    let lan_watch = (state.endpoint == EndpointKind::Lan)
+        .then(|| state.runtime.lan.subscribe());
+    let mut last_client_activity = Instant::now();
+    let mut control_heartbeat = tokio::time::interval(CONTROL_HEARTBEAT_CHECK);
+    control_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    control_heartbeat.tick().await;
+
     loop {
         tokio::select! {
+            _ = control_heartbeat.tick() => {
+                if control_lease_expired(last_client_activity, Instant::now())
+                    && session.is_control_owner(connection_id)
+                {
+                    session.release_control(connection_id);
+                }
+            }
+            _lan_disabled = async {
+                if let Some(receiver) = lan_watch.as_ref() {
+                    LanRuntime::wait_until_disabled(receiver.clone()).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if lan_watch.is_some() => {
+                let _ = close_with(
+                    &mut sender,
+                    json!({ "type": "lan_disabled", "message": "电脑已关闭局域网访问" }),
+                ).await;
+                break;
+            }
             incoming = receiver.next() => match incoming {
                 Some(Ok(Message::Text(text))) => {
+                    last_client_activity = Instant::now();
                     let Ok(value) = serde_json::from_str::<Value>(&text) else {
                         let _ = send_json(&mut sender, json!({ "type": "error", "message": "无效消息" })).await;
                         continue;
@@ -317,8 +365,9 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                             }
                         }
                         Some("release_control") => session.release_control(connection_id),
-                        Some("end") if client_kind == "desktop" => {
-                            state.sessions.end(session.id());
+                        Some("heartbeat") => {}
+                        Some("end") if role == ClientRole::Local => {
+                            state.runtime.sessions.end(session.id());
                             let _ = close_with(&mut sender, json!({ "type": "ended" })).await;
                             break;
                         }
@@ -370,6 +419,10 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     session.release_control(connection_id);
 }
 
+fn control_lease_expired(last_activity: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_activity) >= CONTROL_IDLE_TIMEOUT
+}
+
 fn control_state_json(control: &ControlState, connection_id: u64) -> Value {
     json!({
         "type": "control_state",
@@ -413,52 +466,66 @@ async fn close_with(
     sender.close().await
 }
 
-pub fn token_matches(supplied: &str, expected: &str) -> bool {
-    let supplied = supplied.as_bytes();
-    let expected = expected.as_bytes();
-    let length = supplied.len().max(expected.len());
-    let mut difference = supplied.len() ^ expected.len();
-    for index in 0..length {
-        let left = supplied.get(index).copied().unwrap_or(0);
-        let right = expected.get(index).copied().unwrap_or(0);
-        difference |= usize::from(left ^ right);
-    }
-    difference == 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 
-    fn state(listen: &str) -> AppState {
-        AppState {
-            token: Arc::from("pair-secret"),
-            sessions: Arc::new(SessionManager::new(crate::session::ShellSpec {
+    use crate::{
+        pairing::PairingManager,
+        session::{SessionManager, ShellSpec},
+        state::Runtime,
+        tls::TlsMaterial,
+    };
+
+    static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
+
+    fn state(endpoint: EndpointKind) -> AppState {
+        let home = PathBuf::from("/tmp");
+        let config = std::env::temp_dir().join(format!(
+            "myserver-ws-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let tls = Arc::new(TlsMaterial::load_or_create(&config, &[]).unwrap());
+        let runtime = Arc::new(Runtime::new(
+            PairingManager::new("12345".into()),
+            Arc::new(SessionManager::new(ShellSpec {
                 program: "/bin/sh".into(),
-                home: PathBuf::from("/tmp"),
+                home: home.clone(),
             })),
-            home: PathBuf::from("/tmp"),
-            listen: listen.parse().unwrap(),
-        }
+            home,
+            config,
+            tls,
+            3000,
+            8888,
+            PathBuf::from("frontend/dist"),
+        ));
+        AppState { runtime, endpoint }
     }
 
     #[test]
-    fn accepts_only_matching_same_host_origins_for_bound_service() {
-        let state = state("127.0.0.1:3000");
+    fn accepts_only_matching_same_host_https_origins_for_bound_service() {
+        let state = state(EndpointKind::Local);
         let mut headers = HeaderMap::new();
         headers.insert(HOST, "127.0.0.1:3000".parse().unwrap());
         assert!(origin_matches_host(
+            "https://127.0.0.1:3000",
+            &headers,
+            &state
+        ));
+        assert!(!origin_matches_host(
             "http://127.0.0.1:3000",
             &headers,
             &state
         ));
         assert!(!origin_matches_host(
-            "http://example.com:3000",
+            "https://example.com:3000",
             &headers,
             &state
         ));
         assert!(!origin_matches_host(
-            "http://127.0.0.1:3001",
+            "https://127.0.0.1:3001",
             &headers,
             &state
         ));
@@ -472,32 +539,41 @@ mod tests {
 
     #[test]
     fn rejects_missing_origin_and_unreachable_hosts() {
-        let state = state("0.0.0.0:3000");
+        let state = state(EndpointKind::Lan);
         assert!(!request_host_allowed(&HeaderMap::new(), &state));
-        for host in ["example.com:3000", "8.8.8.8:3000", "192.168.1.2:3001"] {
+        for host in [
+            "example.com:3443",
+            "8.8.8.8:3443",
+            "192.168.1.2:3001",
+            "192.168.1.2:3000",
+        ] {
             let mut headers = HeaderMap::new();
             headers.insert(HOST, host.parse().unwrap());
             assert!(!request_host_allowed(&headers, &state));
         }
         let mut headers = HeaderMap::new();
-        headers.insert(HOST, "192.168.1.2:3000".parse().unwrap());
+        headers.insert(HOST, "192.168.1.2:3443".parse().unwrap());
         assert!(request_host_allowed(&headers, &state));
     }
 
     #[test]
-    fn compares_pairing_tokens_without_length_shortcuts() {
-        assert!(token_matches("abc", "abc"));
-        assert!(!token_matches("abc", "abd"));
-        assert!(!token_matches("abc", "abcd"));
+    fn control_lease_times_out_after_45_seconds_without_client_activity() {
+        let now = Instant::now();
+        assert!(!control_lease_expired(
+            now,
+            now + Duration::from_secs(44)
+        ));
+        assert!(control_lease_expired(
+            now,
+            now + Duration::from_secs(45)
+        ));
     }
 
     #[test]
     #[cfg(unix)]
     fn attaching_an_existing_session_does_not_create_another_shell() {
-        let manager = SessionManager::new(crate::session::ShellSpec {
-            program: "/bin/sh".into(),
-            home: std::env::temp_dir(),
-        });
+        let state = state(EndpointKind::Local);
+        let manager = &state.runtime.sessions;
         let session = manager.create(std::env::temp_dir()).unwrap();
         let id = session.id();
         let attached = manager.get(id).unwrap();
@@ -512,13 +588,12 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn only_the_control_owner_can_write_or_resize_and_release_unlocks_the_session() {
-        let manager = SessionManager::new(crate::session::ShellSpec {
-            program: "/bin/sh".into(),
-            home: std::env::temp_dir(),
-        });
-        let session = manager.create(std::env::temp_dir()).unwrap();
+        let state = state(EndpointKind::Local);
+        let session = state.runtime.sessions.create(std::env::temp_dir()).unwrap();
 
         assert!(session.acquire_control(10, "本机工作台"));
+        assert!(session.is_control_owner(10));
+        assert!(!session.is_control_owner(11));
         assert!(!session.acquire_control(11, "远程设备"));
         assert!(session.write(11, b"echo rejected\n").is_err());
         assert!(session.resize(11, 40, 12).is_err());

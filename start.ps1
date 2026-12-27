@@ -90,6 +90,7 @@ try {
   }
 
   $env:MYSERVER_BACKEND_PORT = "$backendPort"
+  $env:MYSERVER_APP_PORT = "$appPort"
 
   Write-Host '正在编译 Rust 服务...'
   & cargo build
@@ -122,8 +123,8 @@ try {
   if (-not $frontendReady) { throw '等待前端服务启动超时。' }
 
   Write-Host ''
-  Write-Host "一键启动完成：http://127.0.0.1:$appPort"
-  Write-Host "内部后端：http://127.0.0.1:$backendPort"
+  Write-Host "一键启动完成：https://127.0.0.1:$appPort"
+  Write-Host "内部后端：https://127.0.0.1:$backendPort"
   Write-Host '按 Ctrl+C 同时停止前后端。'
   Write-Host ''
 
