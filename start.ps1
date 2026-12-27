@@ -123,7 +123,9 @@ try {
   if (-not $frontendReady) { throw '等待前端服务启动超时。' }
 
   $httpEnabled = @('1', 'true', 'yes', 'on') -contains "$($env:MYSERVER_HTTP)".ToLowerInvariant()
-  $scheme = if ($httpEnabled) { 'http' } else { 'https' }
+  $httpsEnabled = @('1', 'true', 'yes', 'on') -contains "$($env:MYSERVER_HTTPS)".ToLowerInvariant()
+  # 本机默认 HTTP / WS；只有显式 MYSERVER_HTTPS=1 且未强制 MYSERVER_HTTP=1 才启用 HTTPS。
+  $scheme = if ($httpsEnabled -and -not $httpEnabled) { 'https' } else { 'http' }
 
   Write-Host ''
   Write-Host "一键启动完成：${scheme}://127.0.0.1:$appPort"

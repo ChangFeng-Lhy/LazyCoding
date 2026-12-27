@@ -23,11 +23,16 @@ use url::Url;
 
 use crate::{
     pairing::ClientRole,
-    session::{HistoryChunk, SessionEvent, ViewportPriority},
+    session::{
+        HistoryChunk, SessionEvent, SessionInfo, SessionLifecycleEvent, SessionSnapshot,
+        ViewportPriority,
+    },
     state::{AppState, EndpointKind, LanRuntime},
 };
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// 发送 Close 帧后等待对端确认的最长时间，避免代理把回写的 Close 帧写到已关闭的 TCP 连接上。
+const CLOSE_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub fn is_private_lan_address(ip: IpAddr) -> bool {
     match ip {
@@ -52,6 +57,22 @@ pub async fn websocket_handler(
     }
 
     ws.on_upgrade(move |socket| handle_socket(socket, state, peer))
+}
+
+/// 远程页用独立的事件连接接收终端名称变化，不依赖当前是否附着某个 PTY。
+pub async fn session_events_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let Some(origin) = headers.get(ORIGIN).and_then(|value| value.to_str().ok()) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if !origin_matches_host(origin, &headers, &state) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
+    ws.on_upgrade(move |socket| handle_session_events(socket, state))
 }
 
 #[cfg(test)]
@@ -84,7 +105,7 @@ pub fn origin_matches_host_with_authority(
     let Some((origin_host, origin_port, scheme)) = parse_origin(origin) else {
         return false;
     };
-    if scheme != state.runtime.transport.scheme() || !valid_port(origin_port, state) {
+    if scheme != state.transport().scheme() || !valid_port(origin_port, state) {
         return false;
     }
     let Some(host) = request_authority(headers, authority) else {
@@ -167,20 +188,20 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer: SocketAddr) {
 
     let auth_message = timeout(AUTH_TIMEOUT, receiver.next()).await;
     let Some(Ok(Message::Text(text))) = auth_message.ok().flatten() else {
-        let _ = close_with(&mut sender, json!({ "type": "auth_failed" })).await;
+        let _ = close_with(&mut sender, &mut receiver, json!({ "type": "auth_failed" })).await;
         return;
     };
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
-        let _ = close_with(&mut sender, json!({ "type": "auth_failed" })).await;
+        let _ = close_with(&mut sender, &mut receiver, json!({ "type": "auth_failed" })).await;
         return;
     };
     let supplied_token = value.get("token").and_then(Value::as_str).unwrap_or("");
     let Some(role) = state.runtime.pairing.authorize(supplied_token) else {
-        let _ = close_with(&mut sender, json!({ "type": "auth_failed" })).await;
+        let _ = close_with(&mut sender, &mut receiver, json!({ "type": "auth_failed" })).await;
         return;
     };
     if value.get("type").and_then(Value::as_str) != Some("auth") {
-        let _ = close_with(&mut sender, json!({ "type": "auth_failed" })).await;
+        let _ = close_with(&mut sender, &mut receiver, json!({ "type": "auth_failed" })).await;
         return;
     }
 
@@ -203,6 +224,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer: SocketAddr) {
     }) {
         let _ = close_with(
             &mut sender,
+            &mut receiver,
             json!({ "type": "error", "message": "终端创建请求无效" }),
         )
         .await;
@@ -212,6 +234,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer: SocketAddr) {
         let Some(session) = state.runtime.sessions.get(id) else {
             let _ = close_with(
                 &mut sender,
+                &mut receiver,
                 json!({ "type": "session_missing", "message": "这个终端已结束，请刷新会话列表" }),
             )
             .await;
@@ -227,6 +250,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer: SocketAddr) {
         let Ok(cwd) = dunce::canonicalize(&cwd) else {
             let _ = close_with(
                 &mut sender,
+                &mut receiver,
                 json!({ "type": "error", "message": "项目目录不存在" }),
             )
             .await;
@@ -235,6 +259,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer: SocketAddr) {
         if !cwd.starts_with(&state.runtime.home) || !cwd.is_dir() {
             let _ = close_with(
                 &mut sender,
+                &mut receiver,
                 json!({ "type": "error", "message": "项目目录必须是 HOME 下的现有文件夹" }),
             )
             .await;
@@ -243,6 +268,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer: SocketAddr) {
         if !session_creation_allowed(&state, can_manage_local, &cwd) {
             let _ = close_with(
                 &mut sender,
+                &mut receiver,
                 json!({
                     "type": "error",
                     "message": "只能在电脑当前打开的项目文件夹中新建终端",
@@ -261,6 +287,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer: SocketAddr) {
             Ok(None) => {
                 let _ = close_with(
                     &mut sender,
+                    &mut receiver,
                     json!({ "type": "session_missing", "message": "这个终端已结束，请从终端列表重新创建" }),
                 )
                 .await;
@@ -270,6 +297,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer: SocketAddr) {
                 eprintln!("无法创建本机终端：{error:#}");
                 let _ = close_with(
                     &mut sender,
+                    &mut receiver,
                     json!({ "type": "error", "message": "无法启动本机 shell" }),
                 )
                 .await;
@@ -318,6 +346,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer: SocketAddr) {
             }, if lan_watch.is_some() => {
                 let _ = close_with(
                     &mut sender,
+                    &mut receiver,
                     json!({ "type": "lan_disabled", "message": "电脑已关闭局域网访问" }),
                 ).await;
                 break;
@@ -352,7 +381,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer: SocketAddr) {
                         Some("heartbeat") => {}
                         Some("end") if can_manage_local => {
                             state.runtime.sessions.end(session.id());
-                            let _ = close_with(&mut sender, json!({ "type": "ended" })).await;
+                            let _ = close_with(&mut sender, &mut receiver, json!({ "type": "ended" })).await;
                             break;
                         }
                         Some("end") => {
@@ -361,7 +390,12 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer: SocketAddr) {
                         _ => {}
                     }
                 }
-                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(Message::Close(_))) => {
+                    // 回写 Close 确认帧，避免浏览器或开发代理等待关闭握手超时。
+                    let _ = sender.close().await;
+                    break;
+                }
+                None | Some(Err(_)) => break,
                 _ => {}
             },
             event = events.recv() => match event {
@@ -379,7 +413,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer: SocketAddr) {
                     }
                 }
                 Ok(SessionEvent::Exited) => {
-                    let _ = close_with(&mut sender, json!({ "type": "exited" })).await;
+                    let _ = close_with(&mut sender, &mut receiver, json!({ "type": "exited" })).await;
                     break;
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -394,6 +428,186 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer: SocketAddr) {
         }
     }
     session.detach(connection_id);
+}
+
+async fn handle_session_events(socket: WebSocket, state: AppState) {
+    let (mut sender, mut receiver) = socket.split();
+
+    let auth_message = timeout(AUTH_TIMEOUT, receiver.next()).await;
+    let Some(Ok(Message::Text(text))) = auth_message.ok().flatten() else {
+        let _ = close_with(&mut sender, &mut receiver, json!({ "type": "auth_failed" })).await;
+        return;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        let _ = close_with(&mut sender, &mut receiver, json!({ "type": "auth_failed" })).await;
+        return;
+    };
+    let supplied_token = value.get("token").and_then(Value::as_str).unwrap_or("");
+    if value.get("type").and_then(Value::as_str) != Some("auth")
+        || state.runtime.pairing.authorize(supplied_token).is_none()
+    {
+        let _ = close_with(&mut sender, &mut receiver, json!({ "type": "auth_failed" })).await;
+        return;
+    }
+
+    // 先订阅再取快照，保证快照和后续增量之间不存在空隙；重复到达的旧修订由客户端幂等忽略。
+    let (mut updates, snapshot) = state.runtime.sessions.subscribe_and_snapshot();
+    let lan_watch = (state.endpoint == EndpointKind::Lan).then(|| state.runtime.lan.subscribe());
+    if send_json(&mut sender, json!({ "type": "ready" }))
+        .await
+        .is_err()
+        || send_session_snapshot(&mut sender, &state, &snapshot)
+            .await
+            .is_err()
+    {
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            _lan_disabled = async {
+                if let Some(receiver) = lan_watch.as_ref() {
+                    LanRuntime::wait_until_disabled(receiver.clone()).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if lan_watch.is_some() => {
+                let _ = close_with(
+                    &mut sender,
+                    &mut receiver,
+                    json!({ "type": "lan_disabled", "message": "电脑已关闭局域网访问" }),
+                ).await;
+                break;
+            }
+            incoming = receiver.next() => match incoming {
+                Some(Ok(Message::Text(text))) => {
+                    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                        continue;
+                    };
+                    match value.get("type").and_then(Value::as_str) {
+                        Some("heartbeat") => {
+                            let _ = send_json(&mut sender, json!({ "type": "heartbeat" })).await;
+                        }
+                        Some("resync") => {
+                            let latest = state.runtime.sessions.snapshot();
+                            if send_session_snapshot(&mut sender, &state, &latest).await.is_err() {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Some(Ok(Message::Close(_))) => {
+                    // 回写 Close 确认帧，避免浏览器或开发代理等待关闭握手超时。
+                    let _ = sender.close().await;
+                    break;
+                }
+                None | Some(Err(_)) => break,
+                _ => {}
+            },
+            update = updates.recv() => match update {
+                Ok(event) => {
+                    if send_session_lifecycle_event(&mut sender, &state, &event).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // 广播缓冲溢出时直接发最新全量快照，不要求客户端理解丢失了多少事件。
+                    let latest = state.runtime.sessions.snapshot();
+                    if send_session_snapshot(&mut sender, &state, &latest).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+        }
+    }
+}
+
+async fn send_session_snapshot(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    state: &AppState,
+    snapshot: &SessionSnapshot,
+) -> Result<(), axum::Error> {
+    let sessions: Vec<Value> = snapshot
+        .sessions
+        .iter()
+        .map(|session| session_payload(session, &state.runtime.home))
+        .collect();
+    send_json(
+        sender,
+        json!({
+            "type": "session_snapshot",
+            "epoch": snapshot.epoch,
+            "revision": snapshot.revision,
+            "sessions": sessions,
+        }),
+    )
+    .await
+}
+
+async fn send_session_lifecycle_event(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    state: &AppState,
+    event: &SessionLifecycleEvent,
+) -> Result<(), axum::Error> {
+    match event {
+        SessionLifecycleEvent::Upsert { revision, session } => {
+            send_json(
+                sender,
+                json!({
+                    "type": "session_upsert",
+                    "epoch": state.runtime.sessions.epoch(),
+                    "revision": revision,
+                    "session": session_payload(session, &state.runtime.home),
+                }),
+            )
+            .await
+        }
+        SessionLifecycleEvent::Removed {
+            revision,
+            session_id,
+        } => {
+            send_json(
+                sender,
+                json!({
+                    "type": "session_removed",
+                    "epoch": state.runtime.sessions.epoch(),
+                    "revision": revision,
+                    "sessionId": session_id,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+fn session_payload(session: &SessionInfo, home: &Path) -> Value {
+    json!({
+        "id": session.id,
+        "label": session.label,
+        "directory": session_directory(&session.cwd, home),
+        "projectPath": session.cwd.to_string_lossy(),
+        "status": "online",
+        "revision": session.revision,
+        "createRequestId": session.create_request_id,
+    })
+}
+
+fn session_directory(path: &Path, home: &Path) -> String {
+    if path == home {
+        return if cfg!(windows) {
+            "$HOME".to_string()
+        } else {
+            "$HOME".to_string()
+        };
+    }
+    path.strip_prefix(home)
+        .ok()
+        .and_then(Path::file_name)
+        .or_else(|| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "$HOME".to_string())
 }
 
 fn remote_device_kind(value: Option<&str>) -> &'static str {
@@ -413,14 +627,7 @@ fn session_creation_allowed(state: &AppState, can_manage_local: bool, cwd: &Path
     if can_manage_local {
         return true;
     }
-    state.endpoint == EndpointKind::Lan
-        && (state.runtime.is_open_project(cwd)
-            || state
-                .runtime
-                .sessions
-                .alive_sessions()
-                .iter()
-                .any(|session| session.cwd() == cwd))
+    state.endpoint == EndpointKind::Lan && state.runtime.is_remote_project(cwd)
 }
 
 async fn send_json(
@@ -449,10 +656,22 @@ async fn send_chunks(
 
 async fn close_with(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    receiver: &mut futures_util::stream::SplitStream<WebSocket>,
     value: Value,
 ) -> Result<(), axum::Error> {
     send_json(sender, value).await?;
-    sender.close().await
+    sender.close().await?;
+    // 完成 WebSocket 关闭握手：继续读完对端回写的 Close 帧再释放连接。
+    // 直接 drop 会让 Node/Vite 开发代理把客户端回写转发到已关闭的上游 socket，打印 writeAfterFIN。
+    let _ = timeout(CLOSE_HANDSHAKE_TIMEOUT, async {
+        while let Some(Ok(message)) = receiver.next().await {
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -472,10 +691,18 @@ mod tests {
     static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
 
     fn state(endpoint: EndpointKind) -> AppState {
-        state_with_transport(endpoint, Transport::Https)
+        state_with_transports(endpoint, Transport::Http, Transport::Https)
     }
 
     fn state_with_transport(endpoint: EndpointKind, transport: Transport) -> AppState {
+        state_with_transports(endpoint, transport, transport)
+    }
+
+    fn state_with_transports(
+        endpoint: EndpointKind,
+        local_transport: Transport,
+        lan_transport: Transport,
+    ) -> AppState {
         let home = PathBuf::from("/tmp");
         let config = std::env::temp_dir().join(format!(
             "myserver-ws-test-{}-{}",
@@ -491,7 +718,8 @@ mod tests {
             home,
             config,
             None,
-            transport,
+            local_transport,
+            lan_transport,
             3000,
             8888,
             PathBuf::from("frontend/dist"),
@@ -571,27 +799,27 @@ mod tests {
     }
 
     #[test]
-    fn accepts_only_matching_same_host_https_origins_by_default() {
+    fn local_endpoint_accepts_only_same_host_http_origins_by_default() {
         let state = state(EndpointKind::Local);
         let mut headers = HeaderMap::new();
         headers.insert(HOST, "127.0.0.1:3000".parse().unwrap());
         assert!(origin_matches_host(
-            "https://127.0.0.1:3000",
-            &headers,
-            &state
-        ));
-        assert!(!origin_matches_host(
             "http://127.0.0.1:3000",
             &headers,
             &state
         ));
         assert!(!origin_matches_host(
-            "https://example.com:3000",
+            "https://127.0.0.1:3000",
             &headers,
             &state
         ));
         assert!(!origin_matches_host(
-            "https://127.0.0.1:3001",
+            "http://example.com:3000",
+            &headers,
+            &state
+        ));
+        assert!(!origin_matches_host(
+            "http://127.0.0.1:3001",
             &headers,
             &state
         ));
@@ -604,17 +832,39 @@ mod tests {
     }
 
     #[test]
-    fn http_origin_is_accepted_only_when_http_transport_is_configured() {
-        let state = state_with_transport(EndpointKind::Local, Transport::Http);
+    fn lan_endpoint_accepts_only_same_host_https_origins_by_default() {
+        let state = state(EndpointKind::Lan);
         let mut headers = HeaderMap::new();
-        headers.insert(HOST, "127.0.0.1:3000".parse().unwrap());
+        headers.insert(HOST, "192.168.1.2:3443".parse().unwrap());
         assert!(origin_matches_host(
-            "http://127.0.0.1:3000",
+            "https://192.168.1.2:3443",
             &headers,
             &state
         ));
         assert!(!origin_matches_host(
+            "http://192.168.1.2:3443",
+            &headers,
+            &state
+        ));
+        assert!(!origin_matches_host(
+            "https://example.com:3443",
+            &headers,
+            &state
+        ));
+    }
+
+    #[test]
+    fn local_https_origin_is_accepted_only_when_local_https_is_configured() {
+        let state = state_with_transport(EndpointKind::Local, Transport::Https);
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, "127.0.0.1:3000".parse().unwrap());
+        assert!(origin_matches_host(
             "https://127.0.0.1:3000",
+            &headers,
+            &state
+        ));
+        assert!(!origin_matches_host(
+            "http://127.0.0.1:3000",
             &headers,
             &state
         ));

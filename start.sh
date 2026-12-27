@@ -3,10 +3,17 @@ set -Eeuo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 APP_PORT="${MYSERVER_APP_PORT:-8888}"
-SCHEME="https"
-case "${MYSERVER_HTTP:-}" in
-  1|true|TRUE|yes|YES|on|ON) SCHEME="http" ;;
-esac
+truthy_flag() {
+  case "${1:-}" in
+    1|true|TRUE|yes|YES|on|ON) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+# 本机默认 HTTP / WS；只有显式 MYSERVER_HTTPS=1（且未强制 MYSERVER_HTTP=1）才启用 HTTPS。
+SCHEME="http"
+if truthy_flag "${MYSERVER_HTTPS:-}" && ! truthy_flag "${MYSERVER_HTTP:-}"; then
+  SCHEME="https"
+fi
 BACKEND_PORT=3000
 BACKEND_PID=""
 FRONTEND_PID=""

@@ -1,14 +1,17 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { FitAddon } from '@xterm/addon-fit'
 import { Terminal } from '@xterm/xterm'
 import { createBurstScheduler, type BurstScheduler } from '../burstScheduler'
+import RemoteSourceControl from './RemoteSourceControl.vue'
 import {
+  applyRemoteSessionLabel,
   clearSessionToken,
   createRemoteAuthMessage,
   createRemoteCreateMessage,
   currentDeviceKind,
   deviceKindLabel,
+  fitRemoteTerminalSize,
   readQuickballEnabled,
   readQuickballPosition,
   readSessionToken,
@@ -19,16 +22,19 @@ import {
   parseTerminalSize,
   sanitizePinInput,
   sendQuickKey,
+  shouldUseRemoteDrawer,
   writeQuickballEnabled,
   writeQuickballPosition,
   writeSessionToken,
   type QuickKey,
   type QuickballPosition,
+  type RemoteDrawerView,
   type RemoteProject,
   type RemoteSession,
   type TerminalSize,
 } from '../remoteTerminal'
 import { BRAND_MARK, BRAND_MARK_COLORS, BRAND_MARK_VIEWBOX } from '../brandMark'
+import { ensureTerminalFontLoaded, TERMINAL_FONT_FAMILY } from '../terminalFont'
 
 type PendingConnection =
   | { kind: 'attach'; sessionId: number }
@@ -53,10 +59,13 @@ const sessionToken = ref(readSessionToken(sessionStorage))
 const pinInput = ref('')
 const secureTransport = location.protocol === 'https:'
 const isPortrait = ref(window.matchMedia('(orientation: portrait)').matches)
+const usesLeftDrawer = computed(() => shouldUseRemoteDrawer(isPortrait.value, deviceKind))
 const keyboardOpen = ref(false)
 const quickballEnabled = ref(readQuickballEnabled(localStorage))
 const quickballPosition = ref(readQuickballPosition(localStorage))
 const quickballOpen = ref(false)
+const drawerOpen = ref(false)
+const drawerView = ref<RemoteDrawerView>('terminal')
 const projects = ref<RemoteProject[]>([])
 const sessions = ref<RemoteSession[]>([])
 const selectedProjectPath = ref('')
@@ -71,6 +80,8 @@ const refreshing = ref(false)
 
 const terminalHost = ref<HTMLDivElement | null>(null)
 const remoteShell = ref<HTMLElement | null>(null)
+const drawerButton = ref<HTMLButtonElement | null>(null)
+const drawerCloseButton = ref<HTMLButtonElement | null>(null)
 const quickballButton = ref<HTMLButtonElement | null>(null)
 const firstQuickAction = ref<HTMLButtonElement | null>(null)
 const terminal = new Terminal({
@@ -78,7 +89,7 @@ const terminal = new Terminal({
   fontSize: 14,
   lineHeight: 1.35,
   scrollback: 5000,
-  fontFamily: '"JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace',
+  fontFamily: TERMINAL_FONT_FAMILY,
   theme: {
     background: '#101519',
     foreground: '#e4e9e7',
@@ -89,6 +100,8 @@ const terminal = new Terminal({
 const fitAddon = new FitAddon()
 const resizeScheduler: BurstScheduler = createBurstScheduler(120)
 let socket: WebSocket | undefined
+let eventsSocket: WebSocket | undefined
+let eventsReconnectTimer: number | undefined
 let heartbeatTimer: number | undefined
 let visualViewport: VisualViewport | null = null
 let orientationMedia: MediaQueryList | undefined
@@ -96,9 +109,11 @@ let terminalObserver: ResizeObserver | undefined
 let noticeTimer: number | undefined
 const visualHeight = ref(window.visualViewport?.height ?? window.innerHeight)
 let lastReportedSize: TerminalSize | null = null
+let lastSessionSize: TerminalSize | null = null
 let pendingConnection: PendingConnection | undefined
 let quickballDrag: { pointerId: number; startX: number; startY: number; moved: boolean } | undefined
 let suppressQuickballClick = false
+let terminalDisposed = false
 
 const selectedProject = computed(() => projects.value.find(project => project.path === selectedProjectPath.value))
 const projectSessions = computed(() => sessions.value.filter(session => remoteSessionProjectPath(session) === selectedProjectPath.value))
@@ -116,6 +131,14 @@ const connectionLabel = computed(() => {
 })
 const statusAnnouncement = computed(() => `${connectionLabel.value}。${message.value}`)
 const canUseQuickKeys = computed(() => connectionState.value === 'connected')
+
+watch(pairingState, state => {
+  if (state === 'paired') openEventsSocket()
+  else {
+    drawerOpen.value = false
+    closeEventsSocket()
+  }
+})
 
 function connectionFailureMessage() {
   return secureTransport
@@ -143,6 +166,37 @@ function showRemoteNotice(text: string) {
 function setRemoteError(text: string) {
   message.value = text
   showRemoteNotice(text)
+}
+
+function openDrawer() {
+  if (!usesLeftDrawer.value || pairingState.value !== 'paired') return
+  quickballOpen.value = false
+  drawerOpen.value = true
+  void nextTick(() => drawerCloseButton.value?.focus())
+}
+
+function closeDrawer(restoreFocus = true) {
+  if (!drawerOpen.value) return
+  drawerOpen.value = false
+  if (restoreFocus) void nextTick(() => drawerButton.value?.focus())
+}
+
+function toggleDrawer() {
+  if (drawerOpen.value) closeDrawer()
+  else openDrawer()
+}
+
+function selectDrawerView(view: RemoteDrawerView) {
+  drawerView.value = view
+}
+
+function handleRemoteUnauthorized() {
+  if (pairingState.value === 'unpaired') return
+  pairingState.value = 'error'
+  sessionToken.value = ''
+  clearSessionToken(sessionStorage)
+  setRemoteError('会话令牌已失效，请重新输入五位数字 PIN。')
+  closeSocket()
 }
 
 const quickballTop = computed(() => {
@@ -195,6 +249,91 @@ const quickPanelStyle = computed(() => {
 
 function apiHeaders(token = sessionToken.value) {
   return { Authorization: `Bearer ${token}` }
+}
+
+function closeEventsSocket() {
+  if (eventsReconnectTimer !== undefined) {
+    window.clearTimeout(eventsReconnectTimer)
+    eventsReconnectTimer = undefined
+  }
+  const previous = eventsSocket
+  eventsSocket = undefined
+  if (previous && previous.readyState < WebSocket.CLOSING) previous.close()
+}
+
+function scheduleEventsReconnect() {
+  if (eventsReconnectTimer !== undefined || pairingState.value !== 'paired' || !sessionToken.value) return
+  eventsReconnectTimer = window.setTimeout(() => {
+    eventsReconnectTimer = undefined
+    openEventsSocket()
+  }, 1500)
+}
+
+function openEventsSocket() {
+  if (pairingState.value !== 'paired' || !sessionToken.value) return
+  if (eventsSocket && (eventsSocket.readyState === WebSocket.CONNECTING || eventsSocket.readyState === WebSocket.OPEN)) return
+  const activeSocket = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/events`)
+  eventsSocket = activeSocket
+  activeSocket.onopen = () => {
+    if (eventsSocket !== activeSocket) return
+    activeSocket.send(JSON.stringify({ type: 'auth', token: sessionToken.value }))
+  }
+  activeSocket.onmessage = event => {
+    if (eventsSocket !== activeSocket || typeof event.data !== 'string') return
+    let incoming: Record<string, unknown>
+    try {
+      incoming = JSON.parse(event.data) as Record<string, unknown>
+    } catch {
+      return
+    }
+    if (incoming.type === 'ready') {
+      // 事件连接建立后重新取一次列表，补齐连接建立前发生的名称变化。
+      void loadSessions(sessionToken.value, { silent: true })
+      return
+    }
+    if (incoming.type === 'session_renamed') {
+      const sessionId = incoming.sessionId
+      const label = incoming.label
+      if (typeof sessionId !== 'number' || typeof label !== 'string') return
+      const nextSessions = applyRemoteSessionLabel(sessions.value, sessionId, label)
+      if (nextSessions !== sessions.value) sessions.value = nextSessions
+      else if (!sessions.value.some(session => session.id === sessionId)) {
+        void loadSessions(sessionToken.value, { silent: true })
+      }
+      return
+    }
+    if (incoming.type === 'session_sync_required') {
+      void loadSessions(sessionToken.value, { silent: true })
+      return
+    }
+    if (incoming.type === 'auth_failed') {
+      pairingState.value = 'error'
+      sessionToken.value = ''
+      clearSessionToken(sessionStorage)
+      setRemoteError('会话令牌已失效，请重新输入五位数字 PIN。')
+      closeSocket()
+      return
+    }
+    if (incoming.type === 'lan_disabled') {
+      pairingState.value = 'unpaired'
+      connectionState.value = 'ended'
+      creatingSession.value = false
+      pendingConnection = undefined
+      attachedSessionId.value = null
+      sessionToken.value = ''
+      clearSessionToken(sessionStorage)
+      setRemoteError('电脑已关闭局域网访问，连接已中断。')
+      closeSocket()
+    }
+  }
+  activeSocket.onerror = () => {
+    if (eventsSocket === activeSocket) activeSocket.close()
+  }
+  activeSocket.onclose = () => {
+    if (eventsSocket !== activeSocket) return
+    eventsSocket = undefined
+    scheduleEventsReconnect()
+  }
 }
 
 function onPinInput(event: Event) {
@@ -257,6 +396,7 @@ async function loadSessions(token = sessionToken.value, options: { silent?: bool
       setRemoteError('这个终端已结束。请选择其他终端或新建终端。')
     }
     pairingState.value = 'paired'
+    openEventsSocket()
     if (!options.silent && connectionState.value === 'idle') message.value = defaultSessionMessage()
     if (connectionState.value !== 'ended') clearRemoteNotice()
     return true
@@ -327,6 +467,15 @@ function resetRemoteConnection() {
 
 function chooseProject(event: Event) {
   const path = (event.currentTarget as HTMLSelectElement).value
+  selectProject(path)
+}
+
+function selectDrawerProject(path: string) {
+  if (!path || path === selectedProjectPath.value) return
+  selectProject(path)
+}
+
+function selectProject(path: string) {
   if (!path || path === selectedProjectPath.value) return
   selectedProjectPath.value = path
   selectedSessionId.value = null
@@ -345,6 +494,7 @@ function chooseSession(event: Event) {
   if (value === '__creating') return
   if (value === '__new') {
     createSessionInSelectedProject()
+    closeDrawer(false)
     return
   }
   if (!value) {
@@ -352,13 +502,25 @@ function chooseSession(event: Event) {
     resetRemoteConnection()
     message.value = defaultSessionMessage()
     clearRemoteNotice()
+    closeDrawer(false)
     return
   }
   const sessionId = Number(value)
   if (!Number.isSafeInteger(sessionId) || !projectSessions.value.some(session => session.id === sessionId)) return
+  selectDrawerSession(sessionId)
+}
+
+function selectDrawerSession(sessionId: number) {
+  if (!projectSessions.value.some(session => session.id === sessionId)) return
   selectedSessionId.value = sessionId
   resetRemoteConnection()
+  closeDrawer(false)
   connectSelectedSession()
+}
+
+function createDrawerSession() {
+  createSessionInSelectedProject()
+  closeDrawer(false)
 }
 
 function createSessionInSelectedProject() {
@@ -528,6 +690,7 @@ function openConnection(target: PendingConnection, authMessage: Record<string, u
     pendingConnection = undefined
     creatingSession.value = false
     lastReportedSize = null
+    lastSessionSize = null
     terminal.options.disableStdin = true
     const nextState = remoteCloseState(connectionState.value)
     if (nextState === 'disconnected') {
@@ -548,11 +711,22 @@ function closeSocket() {
   if (previousSocket && previousSocket.readyState < WebSocket.CLOSING) previousSocket.close()
   resizeScheduler.cancel()
   lastReportedSize = null
+  lastSessionSize = null
+}
+
+function fitTerminalToViewport() {
+  const viewport = parseTerminalSize(fitAddon.proposeDimensions())
+  const size = fitRemoteTerminalSize(viewport, lastSessionSize)
+  if (!size) return
+  if (terminal.cols !== size.cols || terminal.rows !== size.rows) {
+    terminal.resize(size.cols, size.rows)
+  }
 }
 
 function applySessionSize(size: TerminalSize | null) {
   if (!size) return
-  terminal.resize(size.cols, size.rows)
+  lastSessionSize = size
+  fitTerminalToViewport()
 }
 
 function reportViewport() {
@@ -564,8 +738,13 @@ function reportViewport() {
   socket.send(JSON.stringify({ type: 'resize', cols: size.cols, rows: size.rows }))
 }
 
+function updateViewportLayout() {
+  fitTerminalToViewport()
+  reportViewport()
+}
+
 function scheduleViewportReport() {
-  resizeScheduler.schedule(reportViewport)
+  resizeScheduler.schedule(updateViewportLayout)
 }
 
 function toggleQuickball() {
@@ -624,7 +803,6 @@ function updateVisualViewport() {
   root.style.setProperty('--remote-visual-height', `${viewport?.height ?? window.innerHeight}px`)
   root.style.setProperty('--remote-visual-width', `${viewport?.width ?? window.innerWidth}px`)
   scheduleViewportReport()
-  void nextTick(scheduleViewportReport)
 }
 
 function beginQuickballDrag(event: PointerEvent) {
@@ -668,9 +846,18 @@ function finishQuickballDrag(event: PointerEvent) {
 }
 
 function handleDocumentPointer(event: PointerEvent) {
+  if (drawerOpen.value) {
+    const target = event.target
+    if (target instanceof Node && !targetIsDrawerSurface(target)) closeDrawer()
+  }
   if (!quickballOpen.value) return
   const target = event.target
   if (target instanceof Node && !targetIsQuickballSurface(target)) quickballOpen.value = false
+}
+
+function targetIsDrawerSurface(target: Node) {
+  return !!document.querySelector('.remote-drawer')?.contains(target)
+    || !!document.querySelector('.remote-drawer-trigger')?.contains(target)
 }
 
 function targetIsQuickballSurface(target: Node) {
@@ -679,7 +866,14 @@ function targetIsQuickballSurface(target: Node) {
 }
 
 function handleEscape(event: KeyboardEvent) {
-  if (event.key !== 'Escape' || !quickballOpen.value) return
+  if (event.key !== 'Escape') return
+  if (drawerOpen.value) {
+    event.preventDefault()
+    event.stopPropagation()
+    closeDrawer()
+    return
+  }
+  if (!quickballOpen.value) return
   event.preventDefault()
   event.stopPropagation()
   quickballOpen.value = false
@@ -697,6 +891,7 @@ function handlePageHide() {
 
 function updateOrientation(event: MediaQueryListEvent | MediaQueryList) {
   isPortrait.value = event.matches
+  if (!usesLeftDrawer.value) closeDrawer(false)
   void nextTick(scheduleViewportReport)
 }
 
@@ -704,12 +899,6 @@ onMounted(() => {
   orientationMedia = window.matchMedia('(orientation: portrait)')
   isPortrait.value = orientationMedia.matches
   orientationMedia.addEventListener('change', updateOrientation)
-  terminal.loadAddon(fitAddon)
-  if (terminalHost.value) terminal.open(terminalHost.value)
-  if (isTouchDevice) {
-    terminal.textarea?.setAttribute('inputmode', 'none')
-    terminal.textarea?.addEventListener('blur', handleTextareaBlur)
-  }
   terminal.options.disableStdin = true
   terminal.onData(data => {
     if (connectionState.value === 'connected' && socket?.readyState === WebSocket.OPEN) {
@@ -720,6 +909,18 @@ onMounted(() => {
   visualViewport = window.visualViewport
   terminalObserver = new ResizeObserver(scheduleViewportReport)
   if (terminalHost.value) terminalObserver.observe(terminalHost.value)
+  // 页面先挂载；这里只等待终端字体，避免手机端图标先闪成空心矩形。
+  void ensureTerminalFontLoaded().then(() => {
+    if (terminalDisposed || !terminalHost.value) return
+    terminal.loadAddon(fitAddon)
+    terminal.open(terminalHost.value)
+    if (isTouchDevice) {
+      terminal.textarea?.setAttribute('inputmode', 'none')
+      terminal.textarea?.addEventListener('blur', handleTextareaBlur)
+    }
+    fitTerminalToViewport()
+    scheduleViewportReport()
+  })
   visualViewport?.addEventListener('resize', updateVisualViewport)
   visualViewport?.addEventListener('scroll', updateVisualViewport)
   window.addEventListener('resize', updateVisualViewport)
@@ -729,6 +930,9 @@ onMounted(() => {
   heartbeatTimer = window.setInterval(() => {
     if (socket?.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify({ type: 'heartbeat' }))
+    }
+    if (eventsSocket?.readyState === WebSocket.OPEN) {
+      eventsSocket.send(JSON.stringify({ type: 'heartbeat' }))
     }
   }, 10_000)
   updateVisualViewport()
@@ -741,6 +945,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  terminalDisposed = true
   if (heartbeatTimer !== undefined) window.clearInterval(heartbeatTimer)
   orientationMedia?.removeEventListener('change', updateOrientation)
   visualViewport?.removeEventListener('resize', updateVisualViewport)
@@ -753,6 +958,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('pagehide', handlePageHide)
   clearRemoteNotice()
   resizeScheduler.cancel()
+  closeEventsSocket()
   closeSocket()
   terminal.dispose()
   document.documentElement.style.removeProperty('--remote-visual-top')
@@ -763,42 +969,65 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <main ref="remoteShell" class="remote-shell" :class="[isPortrait ? 'remote-portrait' : 'remote-landscape', pairingState === 'paired' ? 'is-paired' : 'is-unpaired', { 'keyboard-open': keyboardOpen }]">
+  <main ref="remoteShell" class="remote-shell" :class="[isPortrait ? 'remote-portrait' : 'remote-landscape', pairingState === 'paired' ? 'is-paired' : 'is-unpaired', { 'keyboard-open': keyboardOpen, 'drawer-layout': usesLeftDrawer && pairingState === 'paired' }]">
     <p class="visually-hidden" role="status" aria-live="polite" aria-atomic="true">{{ statusAnnouncement }}</p>
     <header class="remote-header">
       <div class="remote-header-row">
-        <div class="remote-brand">
-          <span v-if="isPortrait" class="remote-portrait-brand-mark" aria-hidden="true">
-            <svg :viewBox="BRAND_MARK_VIEWBOX" focusable="false">
-              <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="12" cy="12" :r="BRAND_MARK.outerRadius" :stroke="BRAND_MARK_COLORS.amber" stroke-width="1.25" />
-                <polygon :points="BRAND_MARK.starUp" :stroke="BRAND_MARK_COLORS.crimson" stroke-width="1.35" />
-                <polygon :points="BRAND_MARK.starDown" :stroke="BRAND_MARK_COLORS.crimson" stroke-width="1.35" />
-                <circle cx="12" cy="12" :r="BRAND_MARK.coreRadius" :stroke="BRAND_MARK_COLORS.amber" stroke-width="1" />
-              </g>
-            </svg>
-          </span>
-          <span v-else class="remote-brand-mark" aria-hidden="true">›_</span>
-          <span>远程终端</span>
+        <div class="remote-header-leading">
+          <button
+            v-if="usesLeftDrawer && pairingState === 'paired'"
+            ref="drawerButton"
+            class="remote-drawer-trigger"
+            type="button"
+            aria-label="打开终端与 Git 导航"
+            aria-controls="remote-navigation-drawer"
+            :aria-expanded="drawerOpen"
+            @click="toggleDrawer"
+          >
+            <span></span><span></span><span></span>
+          </button>
+          <div class="remote-brand">
+            <span v-if="isPortrait" class="remote-portrait-brand-mark" aria-hidden="true">
+              <svg :viewBox="BRAND_MARK_VIEWBOX" focusable="false">
+                <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" :r="BRAND_MARK.outerRadius" :stroke="BRAND_MARK_COLORS.amber" stroke-width="1.25" />
+                  <polygon :points="BRAND_MARK.starUp" :stroke="BRAND_MARK_COLORS.crimson" stroke-width="1.35" />
+                  <polygon :points="BRAND_MARK.starDown" :stroke="BRAND_MARK_COLORS.crimson" stroke-width="1.35" />
+                  <circle cx="12" cy="12" :r="BRAND_MARK.coreRadius" :stroke="BRAND_MARK_COLORS.amber" stroke-width="1" />
+                </g>
+              </svg>
+            </span>
+            <span v-else class="remote-brand-mark" aria-hidden="true">›_</span>
+            <span>远程终端</span>
+          </div>
         </div>
         <div class="remote-header-actions">
-          <span v-if="isPortrait" class="remote-https-badge" :class="{ secure: secureTransport }"><i aria-hidden="true"></i>{{ secureTransport ? 'HTTPS' : 'HTTP' }}</span>
           <span v-if="!isPortrait" class="remote-device-badge" :title="`当前设备类型：${deviceLabel}`">{{ deviceLabel }}</span>
           <span class="remote-pair-state" :class="pairingState"><i aria-hidden="true"></i>{{ pairingState === 'paired' ? (isPortrait ? '已验证' : '已配对') : pairingState === 'checking' ? '验证中' : pairingState === 'error' ? '需重试' : '需 PIN' }}</span>
           <button
-            v-if="pairingState === 'paired' || !isPortrait"
+            v-if="usesLeftDrawer && pairingState === 'paired'"
+            class="remote-keyboard-button remote-header-keyboard"
+            :class="{ active: keyboardOpen }"
+            type="button"
+            :aria-label="keyboardOpen ? '收起软键盘' : '打开软键盘'"
+            :aria-pressed="keyboardOpen"
+            @pointerdown.prevent
+            @click="toggleSoftKeyboard"
+          >{{ keyboardOpen ? '收起' : '键盘' }}</button>
+          <button
+            v-if="!isPortrait"
             class="remote-quickball-switch"
             type="button"
             role="switch"
             :aria-checked="quickballEnabled"
-            aria-label="启用快捷球"
+            aria-label="启用快捷按键"
             @click="toggleQuickball"
           >
-            <span>快捷球</span><i aria-hidden="true"></i>
+            <span>快捷按键</span><i aria-hidden="true"></i>
           </button>
         </div>
       </div>
-      <label v-if="pairingState === 'paired'" class="remote-project-picker" for="remote-project-select">
+      <label v-if="pairingState === 'paired' && !usesLeftDrawer" class="remote-project-picker" for="remote-project-select">
         <span class="remote-project-label">项目</span>
         <select id="remote-project-select" :value="selectedProjectPath" :title="selectedProject?.path" :disabled="!projects.length" @change="chooseProject">
           <option v-if="!projects.length" value="">电脑工作台尚未打开项目</option>
@@ -806,6 +1035,134 @@ onBeforeUnmount(() => {
         </select>
       </label>
     </header>
+
+    <Transition name="remote-drawer">
+      <div
+        v-if="drawerOpen && usesLeftDrawer && pairingState === 'paired'"
+        class="remote-drawer-layer"
+        @pointerdown.self="closeDrawer()"
+      >
+        <aside id="remote-navigation-drawer" class="remote-drawer" role="dialog" aria-modal="true" aria-label="远程导航">
+          <div class="remote-drawer-heading">
+            <div class="remote-drawer-tabs" role="tablist" aria-label="抽屉内容">
+              <button
+                id="remote-drawer-terminal-tab"
+                class="remote-drawer-tab"
+                :class="{ active: drawerView === 'terminal' }"
+                type="button"
+                role="tab"
+                :aria-selected="drawerView === 'terminal'"
+                aria-controls="remote-drawer-terminal-panel"
+                @click="selectDrawerView('terminal')"
+              >终端</button>
+              <button
+                id="remote-drawer-git-tab"
+                class="remote-drawer-tab"
+                :class="{ active: drawerView === 'git' }"
+                type="button"
+                role="tab"
+                :aria-selected="drawerView === 'git'"
+                aria-controls="remote-drawer-git-panel"
+                @click="selectDrawerView('git')"
+              >Git</button>
+            </div>
+            <button ref="drawerCloseButton" class="remote-drawer-close" type="button" aria-label="关闭导航" @click="closeDrawer()">×</button>
+          </div>
+
+          <div
+            v-show="drawerView === 'terminal'"
+            id="remote-drawer-terminal-panel"
+            class="remote-drawer-body remote-drawer-terminal-panel"
+            role="tabpanel"
+            aria-labelledby="remote-drawer-terminal-tab"
+          >
+            <div class="remote-drawer-section">
+              <span class="remote-drawer-label">项目</span>
+              <div class="remote-drawer-projects" role="listbox" aria-label="项目文件夹">
+                <button
+                  v-for="project in projects"
+                  :key="project.path"
+                  class="remote-drawer-project"
+                  :class="{ active: project.path === selectedProjectPath }"
+                  type="button"
+                  role="option"
+                  :aria-selected="project.path === selectedProjectPath"
+                  :title="project.path"
+                  @click="selectDrawerProject(project.path)"
+                >
+                  <span class="remote-drawer-project-name">{{ project.name }}</span>
+                  <span class="remote-drawer-project-path">{{ project.path }}</span>
+                </button>
+                <p v-if="!projects.length" class="remote-drawer-empty">电脑工作台尚未打开项目文件夹。</p>
+              </div>
+            </div>
+
+            <div class="remote-drawer-section remote-drawer-sessions">
+              <span class="remote-drawer-label">终端</span>
+              <button
+                v-for="session in projectSessions"
+                :key="session.id"
+                class="remote-drawer-session"
+                :class="{ active: session.id === selectedSessionId }"
+                type="button"
+                :aria-pressed="session.id === selectedSessionId"
+                @click="selectDrawerSession(session.id)"
+              >
+                <span class="remote-drawer-session-dot" :class="session.id === attachedSessionId ? connectionState : 'online'" aria-hidden="true"></span>
+                <span class="remote-drawer-session-copy">
+                  <strong>{{ session.label }}</strong>
+                  <small v-if="session.id === attachedSessionId && connectionState === 'connected'">当前已连接</small>
+                  <small v-else>在线终端</small>
+                </span>
+              </button>
+              <p v-if="selectedProject && !projectSessions.length" class="remote-drawer-empty">这个项目还没有终端。</p>
+              <button
+                class="remote-drawer-new"
+                type="button"
+                :disabled="!selectedProject || creatingSession"
+                @click="createDrawerSession"
+              >
+                <span aria-hidden="true">＋</span> 新建终端
+              </button>
+            </div>
+
+            <div class="remote-drawer-settings">
+              <button
+                class="remote-quickball-switch"
+                type="button"
+                role="switch"
+                :aria-checked="quickballEnabled"
+                aria-label="启用快捷按键"
+                @click="toggleQuickball"
+              >
+                <span>快捷按键</span><i aria-hidden="true"></i>
+              </button>
+            </div>
+
+            <button class="remote-drawer-refresh" type="button" :disabled="refreshing || creatingSession" @click="loadSessions()">
+              {{ refreshing ? '正在刷新…' : '刷新终端列表' }}
+            </button>
+          </div>
+
+          <div
+            v-show="drawerView === 'git'"
+            id="remote-drawer-git-panel"
+            class="remote-drawer-body remote-drawer-git-panel"
+            role="tabpanel"
+            aria-labelledby="remote-drawer-git-tab"
+          >
+            <RemoteSourceControl
+              v-if="drawerView === 'git' && selectedProject"
+              :key="selectedProject.path"
+              :token="sessionToken"
+              :project="selectedProject"
+              @unauthorized="handleRemoteUnauthorized"
+            />
+            <p v-else class="remote-drawer-empty">电脑工作台尚未打开项目文件夹。</p>
+          </div>
+        </aside>
+      </div>
+    </Transition>
 
     <section v-if="pairingState !== 'paired'" class="remote-pairing">
       <div class="remote-pairing-copy">
@@ -839,7 +1196,7 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <section v-else class="remote-session-picker">
+    <section v-else-if="!usesLeftDrawer" class="remote-session-picker">
       <label class="remote-session-select-wrap" for="remote-session-select">
         <span class="remote-session-label">终端</span>
         <select id="remote-session-select" :value="sessionSelectionValue" :disabled="creatingSession" @change="chooseSession">
@@ -858,7 +1215,7 @@ onBeforeUnmount(() => {
         重新连接
       </button>
       <button
-        v-if="isTouchDevice"
+        v-if="isTouchDevice && !isPortrait"
         class="remote-keyboard-button"
         :class="{ active: keyboardOpen }"
         type="button"
@@ -930,7 +1287,7 @@ onBeforeUnmount(() => {
         ref="quickballButton"
         class="remote-quickball"
         type="button"
-        aria-label="快捷球"
+        aria-label="快捷按键"
         aria-controls="remote-quick-panel"
         :aria-expanded="quickballOpen"
         :style="quickballStyle"

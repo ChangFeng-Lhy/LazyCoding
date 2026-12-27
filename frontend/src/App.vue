@@ -52,6 +52,7 @@ import {
   termListRatioLimit,
 } from './termPaneLayout'
 import {
+  APP_TERMINAL_FONT_FAMILY,
   DEFAULT_TERMINAL_FONT_SIZE,
   MAX_TERMINAL_FONT_SIZE,
   MIN_TERMINAL_FONT_SIZE,
@@ -371,6 +372,7 @@ let requestCounter = 0
 let termDragScrollFrame: number | undefined
 let termDragPointerY = 0
 let projectSyncTimer: number | undefined
+const sessionNameSyncTimers = new Map<number, number>()
 let settingsPollTimer: number | undefined
 let remoteUrlCopiedTimer: number | undefined
 const gitRequests = new Map<string, RequestRecord>()
@@ -488,6 +490,11 @@ async function initializeSession() {
   }
 
   save()
+  for (const list of Object.values(terms.value)) {
+    for (const term of list) {
+      if (term.id !== undefined) syncSessionName(term.id, term.label, 0)
+    }
+  }
   void loadRemoteServiceInfo()
   for (const project of projects.value) void refreshGit(project, false)
   if (selectedTerm.value) connect(selectedTerm.value)
@@ -542,6 +549,30 @@ function scheduleProjectSync() {
     projectSyncTimer = undefined
     syncOpenProjects()
   }, 180)
+}
+
+function syncSessionName(sessionId: number, label: string, delay = 180) {
+  const previousTimer = sessionNameSyncTimers.get(sessionId)
+  if (previousTimer !== undefined) window.clearTimeout(previousTimer)
+  const normalized = sanitizeTerminalTitle(label)
+  if (!sessionId || !normalized) {
+    sessionNameSyncTimers.delete(sessionId)
+    return
+  }
+  const timer = window.setTimeout(() => {
+    sessionNameSyncTimers.delete(sessionId)
+    if (!sessionReady.value || !authToken.value) return
+    void fetch('/api/local/sessions/name', {
+      method: 'POST',
+      headers: authHeaders(authToken.value, true),
+      body: JSON.stringify({ sessionId, label: normalized }),
+    }).then(response => {
+      if (!response.ok) return
+    }).catch(() => {
+      // 名称同步失败不阻断终端；下次连接或重命名仍会重新尝试。
+    })
+  }, delay)
+  sessionNameSyncTimers.set(sessionId, timer)
 }
 
 function save() {
@@ -1628,6 +1659,7 @@ function applyTerminalTitle(term: Term, rawTitle: string) {
   if (!autoLabel || autoLabel === term.autoLabel) return
   term.autoLabel = autoLabel
   if (!term.pinned) term.label = autoLabel
+  if (term.id !== undefined) syncSessionName(term.id, term.label)
   saveSoon()
 }
 
@@ -1657,6 +1689,7 @@ function connect(term: Term) {
         term.status = 'connected'
         const size = parseTerminalSize(message.size)
         if (size) term.sessionSize = size
+        syncSessionName(message.sessionId, term.label)
         save()
         await nextTick()
         if (term.terminal) {
@@ -1709,7 +1742,7 @@ function mountTerminal(term: Term) {
     lineHeight: 1.35,
     scrollback: 5000,
     allowTransparency: true,
-    fontFamily: '"JetBrainsMono Nerd Font Mono", "JetBrainsMono Nerd Font", "JetBrains Mono", "Cascadia Code", monospace',
+    fontFamily: APP_TERMINAL_FONT_FAMILY,
     theme: terminalTheme(hasWallpaper.value),
   })
   const fit = new FitAddon()
@@ -1905,6 +1938,7 @@ function restoreAutomaticTitleMenuTerm() {
   if (!term?.pinned) return
   term.pinned = false
   term.label = term.autoLabel || term.fallbackLabel
+  if (term.id !== undefined) syncSessionName(term.id, term.label)
   save()
 }
 
@@ -1924,6 +1958,7 @@ function commitRename() {
   if (term && label) {
     term.label = label
     term.pinned = true
+    if (term.id !== undefined) syncSessionName(term.id, term.label)
     save()
   }
   renamingTerm.value = null
@@ -2195,6 +2230,8 @@ function cleanup() {
   stopSettingsPolling()
   window.clearTimeout(remoteUrlCopiedTimer)
   window.clearTimeout(projectSyncTimer)
+  for (const timer of sessionNameSyncTimers.values()) window.clearTimeout(timer)
+  sessionNameSyncTimers.clear()
   stopTermDragAutoScroll()
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('focus', refreshWhenVisible)

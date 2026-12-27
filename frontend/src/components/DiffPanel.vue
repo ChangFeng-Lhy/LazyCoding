@@ -28,6 +28,7 @@ const props = defineProps<{
   title?: string
   subtitle?: string
   path?: string
+  backLabel?: string
 }>()
 
 const emit = defineEmits<{ (e: 'back'): void; (e: 'retry'): void }>()
@@ -47,7 +48,7 @@ watch(
 <template>
   <section class="diff-pane">
     <header class="diff-header">
-      <button class="diff-back" title="返回终端" @click="emit('back')">←</button>
+      <button class="diff-back" :title="backLabel || '返回终端'" :aria-label="backLabel || '返回终端'" @click="emit('back')">←</button>
       <div class="diff-titles">
         <strong :title="title || path || ''">{{ title || path || '差异' }}</strong>
         <span v-if="subtitle" :title="subtitle">{{ subtitle }}</span>

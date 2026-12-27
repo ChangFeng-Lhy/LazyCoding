@@ -1,0 +1,148 @@
+{
+  "polling": {
+    "intervalMs": 1000,
+    "samples": [
+      {
+        "id": 1,
+        "createMs": 1718,
+        "renameMs": 988,
+        "endMs": 980
+      },
+      {
+        "id": 2,
+        "createMs": 990,
+        "renameMs": 983,
+        "endMs": 991
+      },
+      {
+        "id": 3,
+        "createMs": 983,
+        "renameMs": 987,
+        "endMs": 979
+      },
+      {
+        "id": 4,
+        "createMs": 993,
+        "renameMs": 988,
+        "endMs": 979
+      }
+    ],
+    "average": {
+      "createMs": 1171,
+      "renameMs": 986.5,
+      "endMs": 982.25
+    },
+    "reconnectConvergenceMs": 1994,
+    "duplicateHandling": "snapshot keyed by server session id",
+    "correctnessUnderDropDuplicateReorder": "event loss is irrelevant; convergence is bounded by poll interval",
+    "approximateClientLoc": 28
+  },
+  "broadcastOnly": {
+    "samples": [
+      {
+        "id": 6,
+        "createMs": 40,
+        "renameMs": 2,
+        "endMs": 2
+      },
+      {
+        "id": 7,
+        "createMs": 1,
+        "renameMs": 2,
+        "endMs": 3
+      },
+      {
+        "id": 8,
+        "createMs": 2,
+        "renameMs": 2,
+        "endMs": 2
+      },
+      {
+        "id": 9,
+        "createMs": 1,
+        "renameMs": 3,
+        "endMs": 2
+      }
+    ],
+    "average": {
+      "createMs": 11,
+      "renameMs": 2.25,
+      "endMs": 2.25
+    },
+    "reconnectConvergenceMs": 3,
+    "duplicateAfterRemove": {
+      "presentAfterRemove": false,
+      "resurrectedAsGhost": true
+    },
+    "droppedEvent": {
+      "missingBeforeReconnect": true,
+      "repairedOnReconnect": true
+    },
+    "correctnessUnderDropDuplicateReorder": false,
+    "approximateClientLoc": 52
+  },
+  "versionedSnapshotDelta": {
+    "samples": [
+      {
+        "id": 12,
+        "createMs": 2,
+        "renameMs": 3,
+        "endMs": 2
+      },
+      {
+        "id": 13,
+        "createMs": 1,
+        "renameMs": 2,
+        "endMs": 2
+      },
+      {
+        "id": 14,
+        "createMs": 2,
+        "renameMs": 3,
+        "endMs": 2
+      },
+      {
+        "id": 15,
+        "createMs": 1,
+        "renameMs": 2,
+        "endMs": 2
+      }
+    ],
+    "average": {
+      "createMs": 1.5,
+      "renameMs": 2.5,
+      "endMs": 2
+    },
+    "duplicateAfterRemove": {
+      "effect": "duplicate",
+      "ghostPresent": false
+    },
+    "staleRenameAfterNewerRename": {
+      "effect": "duplicate",
+      "finalLabel": "新名字"
+    },
+    "droppedEvent": {
+      "missingImmediately": true,
+      "repairedByRevisionGap": true,
+      "gapRepairMs": 3,
+      "resyncRequests": 1
+    },
+    "reconnectConvergenceMs": 43,
+    "reconnectMatchedAbsentSnapshot": true,
+    "silentLastEventLoss": {
+      "safetySnapshotIntervalMs": 10000,
+      "repairedBySafetySnapshot": true,
+      "repairMs": 9895
+    },
+    "correctnessUnderDropDuplicateReorder": true,
+    "approximateClientLoc": 92
+  },
+  "environment": {
+    "measuredAt": "2026-12-27T09:46:40.315Z",
+    "server": "real Rust myserver binary",
+    "clients": "Chromium local workbench origin + Chromium LAN /remote origin",
+    "transport": "HTTP/WS isolated test instance",
+    "localPort": 3101,
+    "lanPort": 3444
+  }
+}

@@ -11,6 +11,7 @@
     "test:graph": "node --experimental-strip-types --test tests/gitGraph.test.mjs"
   },
   "dependencies": {
+    "@fontsource/jetbrains-mono": "^6.0.1",
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/xterm": "^5.5.0",
     "material-icon-theme": "^5.41.0",

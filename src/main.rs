@@ -46,7 +46,7 @@ use crate::{
     session::{SessionManager, ShellSpec},
     state::{AppState, EndpointKind, OpenProject, Runtime, Transport},
     tls::TlsMaterial,
-    ws::websocket_handler,
+    ws::{session_events_handler, websocket_handler},
 };
 use url::form_urlencoded;
 
@@ -55,8 +55,13 @@ use url::form_urlencoded;
 struct Args {
     #[arg(long)]
     listen: Option<SocketAddr>,
-    #[arg(long, help = "显式关闭 HTTPS / WSS，临时使用 HTTP（不推荐）")]
+    #[arg(
+        long,
+        help = "强制本机与局域网都使用明文 HTTP / WS（不推荐，仅限可信网络）"
+    )]
     http: bool,
+    #[arg(long, help = "本机工作台也启用 HTTPS / WSS（默认本机使用 HTTP）")]
+    https: bool,
     #[arg(long, default_value = "frontend/dist")]
     web_root: PathBuf,
 }
@@ -90,6 +95,21 @@ struct OpenProjectRequest {
     path: String,
 }
 
+#[derive(Deserialize)]
+struct SessionNameRequest {
+    #[serde(rename = "sessionId")]
+    session_id: u64,
+    label: String,
+}
+
+#[derive(Deserialize)]
+struct SessionEndRequest {
+    #[serde(rename = "sessionId")]
+    session_id: u64,
+}
+
+const MAX_SESSION_LABEL_CHARS: usize = 120;
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -110,13 +130,21 @@ async fn main() -> Result<()> {
     let config_dir = tls::config_dir()?;
     let saved_settings = load_settings(&config_dir);
     let lan_ips = lan_addresses();
-    let use_https = !args.http && !env_flag("MYSERVER_HTTP");
-    let transport = if use_https {
+    let force_http = args.http || env_flag("MYSERVER_HTTP");
+    let local_https = !force_http && (args.https || env_flag("MYSERVER_HTTPS"));
+    // 本机回环默认 HTTP：自签证书每次都会让浏览器停在“继续前往”警告页。
+    // 局域网入口仍默认 HTTPS / WSS，只有 --http 或 MYSERVER_HTTP=1 才会退回明文。
+    let local_transport = if local_https {
         Transport::Https
     } else {
         Transport::Http
     };
-    let tls_material = if use_https {
+    let lan_transport = if force_http {
+        Transport::Http
+    } else {
+        Transport::Https
+    };
+    let tls_material = if local_transport.is_https() || lan_transport.is_https() {
         Some(Arc::new(TlsMaterial::load_or_create(
             &config_dir,
             &lan_ips.iter().map(|(_, ip)| *ip).collect::<Vec<_>>(),
@@ -141,7 +169,8 @@ async fn main() -> Result<()> {
         home,
         config_dir.clone(),
         tls_material.as_ref().map(Arc::clone),
-        transport,
+        local_transport,
+        lan_transport,
         local_address.port(),
         dev_port,
         args.web_root.clone(),
@@ -161,16 +190,30 @@ async fn main() -> Result<()> {
         }
     }
 
-    println!("本机工作台：{}://{local_address}", transport.scheme());
+    println!("本机工作台：{}://{local_address}", local_transport.scheme());
     println!("配对 PIN：{pin}");
+    println!(
+        "本机传输：{}",
+        if local_transport.is_https() {
+            "HTTPS / WSS"
+        } else {
+            "HTTP / WS 明文（仅绑定回环地址）"
+        }
+    );
+    println!(
+        "局域网传输：{}",
+        if lan_transport.is_https() {
+            "HTTPS / WSS"
+        } else {
+            "HTTP / WS 明文（不推荐）"
+        }
+    );
     if let Some(material) = &tls_material {
         println!(
             "本地 CA 证书：{}（指纹 {})",
             material.ca_cert_path.display(),
             material.ca_fingerprint
         );
-    } else {
-        println!("传输：HTTP / WS 明文（HTTPS 当前已关闭）");
     }
     print_remote_access(&runtime, &lan_usable_addresses());
 
@@ -180,7 +223,10 @@ async fn main() -> Result<()> {
     };
     let app = build_router(local_state);
     let local_handle = Handle::new();
-    let serve_task = if let Some(material) = &tls_material {
+    let serve_task = if local_transport.is_https() {
+        let material = tls_material
+            .as_ref()
+            .context("本机 HTTPS 已启用但未加载证书")?;
         let local_tls = RustlsConfig::from_pem_file(&material.cert_path, &material.key_path)
             .await
             .context("无法加载本机 HTTPS 证书")?;
@@ -222,6 +268,8 @@ fn build_router(state: AppState) -> Router {
         .route("/api/pair", post(pair))
         .route("/api/local/session", post(create_local_session))
         .route("/api/local/projects", post(update_local_projects))
+        .route("/api/local/sessions/name", post(update_local_session_name))
+        .route("/api/local/sessions/end", post(end_local_session))
         .route("/api/remote/info", get(remote_info))
         .route(
             "/api/remote/settings",
@@ -235,6 +283,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/timeline", get(git_timeline))
         .route("/api/head", get(git::git_head))
         .route("/api/commit", get(git_commit))
+        .route("/ws/events", get(session_events_handler))
         .fallback_service(ServeDir::new(web_root).append_index_html_on_directories(true))
         .route_layer(middleware::from_fn_with_state(state.clone(), request_guard))
         .with_state(state)
@@ -403,7 +452,7 @@ fn print_remote_access(runtime: &Runtime, lan_ips: &[(String, IpAddr)]) {
     for (interface, ip) in lan_ips {
         println!(
             "远程终端（{interface}）：{}://{}/remote",
-            runtime.transport.scheme(),
+            runtime.lan_transport.scheme(),
             SocketAddr::new(*ip, runtime.lan_port)
         );
     }
@@ -463,6 +512,75 @@ async fn update_local_projects(
     Ok(Json(json!({ "projects": state.open_projects().len() })))
 }
 
+/// 本机工作台把终端名称同步到服务端，远程页通过事件连接实时更新。
+async fn update_local_session_name(
+    State(state): State<AppState>,
+    Json(request): Json<SessionNameRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if state.endpoint != EndpointKind::Local {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "只有本机工作台可以同步终端名称",
+        ));
+    }
+    let Some(label) = sanitize_session_label(&request.label) else {
+        return Err(api_error(StatusCode::BAD_REQUEST, "终端名称不能为空"));
+    };
+    let Some(session) = state.sessions.update_label(request.session_id, label) else {
+        return Err(api_error(StatusCode::NOT_FOUND, "终端不存在或已结束"));
+    };
+    Ok(Json(json!({
+        "sessionId": session.id,
+        "label": session.label,
+        "revision": session.revision,
+    })))
+}
+
+/// 结束操作由服务端会话 ID 驱动，不依赖某个终端数据 WebSocket 仍然在线。
+async fn end_local_session(
+    State(state): State<AppState>,
+    Json(request): Json<SessionEndRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if state.endpoint != EndpointKind::Local {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "只有本机工作台可以结束终端",
+        ));
+    }
+    let Some(revision) = state.sessions.end(request.session_id) else {
+        return Err(api_error(StatusCode::NOT_FOUND, "终端不存在或已结束"));
+    };
+    Ok(Json(json!({
+        "sessionId": request.session_id,
+        "ended": true,
+        "revision": revision,
+    })))
+}
+
+fn sanitize_session_label(value: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_control() {
+            cleaned.push(' ');
+        } else if matches!(
+            character,
+            '\u{061c}'
+                | '\u{200b}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        ) {
+            continue;
+        } else {
+            cleaned.push(character);
+        }
+    }
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let label: String = collapsed.chars().take(MAX_SESSION_LABEL_CHARS).collect();
+    (!label.is_empty()).then_some(label)
+}
+
 async fn pair(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -496,15 +614,14 @@ async fn remote_sessions(
     if !authorized(&headers, &state) {
         return Err(api_error(StatusCode::UNAUTHORIZED, "令牌无效"));
     }
-    let mut alive_sessions = state.sessions.alive_sessions();
-    alive_sessions.sort_by_key(|session| session.id());
+    let snapshot = state.sessions.snapshot();
 
     let mut projects = state.open_projects();
-    for session in &alive_sessions {
-        if !projects.iter().any(|project| project.path == session.cwd()) {
+    for session in &snapshot.sessions {
+        if !projects.iter().any(|project| project.path == session.cwd) {
             projects.push(OpenProject {
-                path: session.cwd().to_path_buf(),
-                name: project_display_name(session.cwd(), &state.home),
+                path: session.cwd.clone(),
+                name: project_display_name(&session.cwd, &state.home),
                 active: false,
             });
         }
@@ -523,19 +640,24 @@ async fn remote_sessions(
             })
         })
         .collect();
-    let sessions: Vec<Value> = alive_sessions
+    let sessions: Vec<Value> = snapshot
+        .sessions
         .iter()
         .map(|session| {
             json!({
-                "id": session.id(),
-                "label": format!("终端 #{}", session.id()),
-                "directory": project_display_name(session.cwd(), &state.home),
-                "projectPath": session.cwd().to_string_lossy(),
+                "id": session.id,
+                "label": session.label,
+                "directory": project_display_name(&session.cwd, &state.home),
+                "projectPath": session.cwd.to_string_lossy(),
                 "status": "online",
+                "revision": session.revision,
+                "createRequestId": session.create_request_id,
             })
         })
         .collect();
     Ok(Json(json!({
+        "epoch": snapshot.epoch,
+        "revision": snapshot.revision,
         "projects": project_values,
         "sessions": sessions,
     })))
@@ -605,7 +727,7 @@ async fn update_remote_settings(
 
 fn remote_service_payload(state: &AppState, include_pin: bool) -> Value {
     let lan_enabled = state.lan.is_enabled();
-    let scheme = state.transport.scheme();
+    let scheme = state.lan_transport.scheme();
     let urls: Vec<Value> = if lan_enabled {
         lan_usable_addresses()
             .into_iter()
@@ -626,8 +748,8 @@ fn remote_service_payload(state: &AppState, include_pin: bool) -> Value {
         "localPort": state.local_port,
         "lanPort": state.lan_port,
         "urls": urls,
-        "transport": if state.transport.is_https() { "HTTPS / WSS" } else { "HTTP / WS" },
-        "certificateUrl": if state.transport.is_https() { "/ca.crt" } else { "" },
+        "transport": if state.lan_transport.is_https() { "HTTPS / WSS" } else { "HTTP / WS" },
+        "certificateUrl": if state.lan_transport.is_https() && state.tls.is_some() { "/ca.crt" } else { "" },
         "certificateFingerprint": state
             .tls
             .as_ref()
@@ -706,11 +828,46 @@ async fn request_guard(
             return api_error(StatusCode::UNAUTHORIZED, "令牌无效或已失效").into_response();
         };
         let local_only = path == "/api/remote/settings" || !path.starts_with("/api/remote/");
-        if local_only && (role != ClientRole::Local || state.endpoint != EndpointKind::Local) {
+        let remote_git_read = role == ClientRole::Remote
+            && state.endpoint == EndpointKind::Lan
+            && remote_git_read_allowed(&request, &state);
+        if local_only
+            && (role != ClientRole::Local || state.endpoint != EndpointKind::Local)
+            && !remote_git_read
+        {
             return api_error(StatusCode::FORBIDDEN, "此操作只能由本机工作台执行").into_response();
         }
     }
     next.run(request).await
+}
+
+fn remote_git_read_allowed(request: &Request<Body>, state: &AppState) -> bool {
+    if request.method() != axum::http::Method::GET
+        || !matches!(
+            request.uri().path(),
+            "/api/git"
+                | "/api/git/diff"
+                | "/api/commit/file"
+                | "/api/timeline"
+                | "/api/head"
+                | "/api/commit"
+        )
+    {
+        return false;
+    }
+    let Some(query) = request.uri().query() else {
+        return false;
+    };
+    let paths: Vec<_> = form_urlencoded::parse(query.as_bytes())
+        .filter(|(key, _)| key == "path")
+        .map(|(_, value)| value.into_owned())
+        .collect();
+    !paths.is_empty()
+        && paths.iter().all(|raw| {
+            dunce::canonicalize(raw)
+                .ok()
+                .is_some_and(|path| state.runtime.is_remote_project(&path))
+        })
 }
 
 fn authorized_role(headers: &HeaderMap, state: &AppState) -> Option<ClientRole> {
@@ -746,7 +903,7 @@ async fn enable_lan(runtime: &Arc<Runtime>) -> Result<()> {
         return Ok(());
     }
 
-    if runtime.transport.is_https() {
+    if runtime.lan_transport.is_https() {
         let addresses = lan_addresses();
         let material = runtime.tls.as_ref().context("HTTPS 已启用但未加载证书")?;
         material.regenerate_server_certificate(
@@ -762,7 +919,7 @@ async fn enable_lan(runtime: &Arc<Runtime>) -> Result<()> {
         endpoint: EndpointKind::Lan,
     });
     let handle = Handle::new();
-    let task = if runtime.transport.is_https() {
+    let task = if runtime.lan_transport.is_https() {
         let material = runtime.tls.as_ref().context("HTTPS 已启用但未加载证书")?;
         let config = RustlsConfig::from_pem_file(&material.cert_path, &material.key_path)
             .await
@@ -1797,6 +1954,7 @@ mod tests {
             home,
             config,
             Some(tls),
+            Transport::Http,
             Transport::Https,
             3000,
             8888,
@@ -1866,6 +2024,7 @@ mod tests {
             ("/api/remote/info", axum::http::Method::GET),
             ("/api/remote/sessions", axum::http::Method::GET),
             ("/api/remote/settings", axum::http::Method::GET),
+            ("/api/local/sessions/name", axum::http::Method::POST),
             ("/api/pick-folder", axum::http::Method::POST),
             ("/api/git", axum::http::Method::GET),
             ("/api/git/diff", axum::http::Method::GET),
@@ -1893,7 +2052,7 @@ mod tests {
         let request = Request::builder()
             .uri("/api/remote/info")
             .header("host", "127.0.0.1:3000")
-            .header("origin", "https://attacker.example:3000")
+            .header("origin", "http://attacker.example:3000")
             .header("authorization", format!("Bearer {}", context.local_token))
             .body(Body::empty())
             .unwrap();
@@ -1908,7 +2067,6 @@ mod tests {
         for (path, method) in [
             ("/api/remote/settings", axum::http::Method::GET),
             ("/api/pick-folder", axum::http::Method::POST),
-            ("/api/git", axum::http::Method::GET),
             ("/api/local/projects", axum::http::Method::POST),
         ] {
             let response = app
@@ -1937,6 +2095,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_tokens_can_read_git_only_for_available_projects() {
+        let context = test_context(EndpointKind::Lan);
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        );
+        let open_path = context.state.home.join(format!("remote-git-open-{suffix}"));
+        let private_path = context
+            .state
+            .home
+            .join(format!("remote-git-private-{suffix}"));
+        std::fs::create_dir_all(&open_path).unwrap();
+        std::fs::create_dir_all(&private_path).unwrap();
+        let open_path = dunce::canonicalize(&open_path).unwrap();
+        let private_path = dunce::canonicalize(&private_path).unwrap();
+        context.state.replace_open_projects(vec![OpenProject {
+            path: open_path.clone(),
+            name: "已打开项目".into(),
+            active: true,
+        }]);
+
+        let app = build_router(context.state.clone());
+        let query = |path: &Path| {
+            form_urlencoded::Serializer::new(String::new())
+                .append_pair("path", &path.to_string_lossy())
+                .finish()
+        };
+        for route in [
+            "/api/git",
+            "/api/git/diff",
+            "/api/commit/file",
+            "/api/timeline",
+            "/api/head",
+            "/api/commit",
+        ] {
+            let open_response = app
+                .clone()
+                .oneshot(api_request_for(
+                    EndpointKind::Lan,
+                    &format!("{route}?{}", query(&open_path)),
+                    axum::http::Method::GET,
+                    Some(&context.remote_token),
+                ))
+                .await
+                .unwrap();
+            assert_ne!(
+                open_response.status(),
+                StatusCode::FORBIDDEN,
+                "open project should be readable: {route}"
+            );
+            assert_ne!(
+                open_response.status(),
+                StatusCode::UNAUTHORIZED,
+                "remote token should authenticate: {route}"
+            );
+
+            let private_response = app
+                .clone()
+                .oneshot(api_request_for(
+                    EndpointKind::Lan,
+                    &format!("{route}?{}", query(&private_path)),
+                    axum::http::Method::GET,
+                    Some(&context.remote_token),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                private_response.status(),
+                StatusCode::FORBIDDEN,
+                "unopened project must stay private: {route}"
+            );
+        }
+
+        let status_response = app
+            .oneshot(api_request_for(
+                EndpointKind::Lan,
+                &format!("/api/git?{}", query(&open_path)),
+                axum::http::Method::GET,
+                Some(&context.remote_token),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(status_response.status(), StatusCode::OK);
+
+        std::fs::remove_dir_all(open_path).unwrap();
+        std::fs::remove_dir_all(private_path).unwrap();
+    }
+
+    #[tokio::test]
     async fn local_session_issues_a_local_token_without_a_pin() {
         let context = test_context(EndpointKind::Local);
         let app = build_router(context.state.clone());
@@ -1946,7 +2197,7 @@ mod tests {
             .header("host", host_for(EndpointKind::Local))
             .header(
                 "origin",
-                format!("https://{}", host_for(EndpointKind::Local)),
+                format!("http://{}", host_for(EndpointKind::Local)),
             )
             .body(Body::empty())
             .unwrap();
@@ -1971,7 +2222,7 @@ mod tests {
             .method(axum::http::Method::POST)
             .uri("/api/local/session")
             .header("host", host_for(EndpointKind::Local))
-            .header("origin", "https://attacker.example:3000")
+            .header("origin", "http://attacker.example:3000")
             .body(Body::empty())
             .unwrap();
         let response = app.oneshot(request).await.unwrap();
@@ -2149,6 +2400,76 @@ mod tests {
         assert_eq!(value["projects"][0]["name"], home_label());
         session.end();
         assert!(context.state.sessions.alive_sessions().is_empty());
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn local_session_names_are_shared_with_remote_session_lists() {
+        let context = test_context(EndpointKind::Local);
+        let session = context
+            .state
+            .sessions
+            .create(context.state.home.clone())
+            .unwrap();
+        let session_id = session.id();
+
+        let local_app = build_router(context.state.clone());
+        let response = local_app
+            .oneshot(api_json_request_for(
+                EndpointKind::Local,
+                "/api/local/sessions/name",
+                axum::http::Method::POST,
+                Some(&context.local_token),
+                json!({
+                    "sessionId": session_id,
+                    "label": " \tCodex\n 任务\u{200b} ",
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["sessionId"], session_id);
+        assert_eq!(value["label"], "Codex 任务");
+
+        let remote_state = AppState {
+            runtime: Arc::clone(&context.state.runtime),
+            endpoint: EndpointKind::Lan,
+        };
+        let remote_app = build_router(remote_state);
+        let response = remote_app
+            .oneshot(api_request_for(
+                EndpointKind::Lan,
+                "/api/remote/sessions",
+                axum::http::Method::GET,
+                Some(&context.remote_token),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["sessions"][0]["label"], "Codex 任务");
+
+        let remote_token_app = build_router(context.state.clone());
+        let response = remote_token_app
+            .oneshot(api_json_request_for(
+                EndpointKind::Local,
+                "/api/local/sessions/name",
+                axum::http::Method::POST,
+                Some(&context.remote_token),
+                json!({ "sessionId": session_id, "label": "远端不能改名" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        session.end();
     }
 
     #[tokio::test]

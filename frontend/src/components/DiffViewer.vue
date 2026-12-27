@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { loadMonaco, languageForPath } from '../monacoLoader'
+import { TERMINAL_FONT_FAMILY } from '../terminalFont'
 
 type Monaco = Awaited<ReturnType<typeof loadMonaco>>
 type DiffEditor = ReturnType<Monaco['editor']['createDiffEditor']>
@@ -87,7 +88,7 @@ function editorOptions(sideBySide: boolean) {
     renderMarginRevertIcon: false,
     diffWordWrap: 'off' as const,
     minimap: { enabled: false },
-    fontFamily: '"JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace',
+    fontFamily: TERMINAL_FONT_FAMILY,
     fontSize: 12,
     lineHeight: 19,
     scrollBeyondLastLine: false,

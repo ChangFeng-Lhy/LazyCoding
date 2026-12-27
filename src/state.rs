@@ -50,7 +50,8 @@ pub struct Runtime {
     pub home: PathBuf,
     pub config_dir: PathBuf,
     pub tls: Option<Arc<TlsMaterial>>,
-    pub transport: Transport,
+    pub local_transport: Transport,
+    pub lan_transport: Transport,
     pub lan: Arc<LanRuntime>,
     pub local_port: u16,
     pub dev_port: u16,
@@ -117,6 +118,13 @@ impl Deref for AppState {
     }
 }
 
+impl AppState {
+    /// 本机回环与局域网入口可以使用不同的传输方式：本机默认 HTTP，局域网默认 HTTPS。
+    pub fn transport(&self) -> Transport {
+        self.runtime.transport_for(self.endpoint)
+    }
+}
+
 pub struct LanRuntime {
     enabled: AtomicBool,
     enabled_tx: watch::Sender<bool>,
@@ -175,7 +183,8 @@ impl Runtime {
         home: PathBuf,
         config_dir: PathBuf,
         tls: Option<Arc<TlsMaterial>>,
-        transport: Transport,
+        local_transport: Transport,
+        lan_transport: Transport,
         local_port: u16,
         dev_port: u16,
         web_root: PathBuf,
@@ -186,14 +195,26 @@ impl Runtime {
             home,
             config_dir,
             tls,
-            transport,
+            local_transport,
+            lan_transport,
             lan: Arc::new(LanRuntime::new(false)),
             local_port,
             dev_port,
-            lan_port: LAN_PORT,
+            // 测试或并行实例可通过环境变量避开固定 3443 端口；正常启动仍使用 LAN_PORT。
+            lan_port: std::env::var("MYSERVER_LAN_PORT")
+                .ok()
+                .and_then(|value| value.parse::<u16>().ok())
+                .unwrap_or(LAN_PORT),
             web_root,
             open_projects: RwLock::new(Vec::new()),
             connected_devices: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn transport_for(&self, endpoint: EndpointKind) -> Transport {
+        match endpoint {
+            EndpointKind::Local => self.local_transport,
+            EndpointKind::Lan => self.lan_transport,
         }
     }
 
@@ -219,6 +240,16 @@ impl Runtime {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
             .any(|project| project.path == path)
+    }
+
+    /// 远程端只能读取当前打开项目或已有终端所在项目，不能凭令牌扫描 HOME 下其他目录。
+    pub fn is_remote_project(&self, path: &Path) -> bool {
+        self.is_open_project(path)
+            || self
+                .sessions
+                .alive_sessions()
+                .iter()
+                .any(|session| session.cwd() == path)
     }
 
     /// 同一个设备的多个终端连接合并为一个在线设备，连接全部释放后自动移除。

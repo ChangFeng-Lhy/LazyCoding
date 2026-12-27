@@ -1,0 +1,4 @@
+JetBrainsMonoNerdSymbols.woff2 is a PUA icon subset derived from
+JetBrainsMono Nerd Font Mono (https://github.com/ryanoasis/nerd-fonts).
+The base JetBrains Mono font is licensed under the SIL Open Font License 1.1;
+the Nerd Fonts patcher is distributed under the MIT license.

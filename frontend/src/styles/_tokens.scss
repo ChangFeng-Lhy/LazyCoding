@@ -27,8 +27,26 @@ $palette: (
   red: #dc8175,
 );
 
+@font-face {
+  font-family: "Nerd Font Symbols";
+  src: url("../assets/fonts/JetBrainsMonoNerdSymbols.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  unicode-range: U+E000-F8FF, U+F0000-FFFFD, U+100000-10FFFD;
+}
+
+@font-face {
+  font-family: "Nerd Font Symbols";
+  src: url("../assets/fonts/JetBrainsMonoNerdSymbols.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  unicode-range: U+E000-F8FF, U+F0000-FFFFD, U+100000-10FFFD;
+}
+
 :root {
-  font-family: "Avenir Next", "Segoe UI Variable", "Noto Sans SC", system-ui, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "Noto Sans SC", system-ui, sans-serif;
   color: #{map.get($palette, text)};
   background: #{map.get($palette, canvas)};
   font-synthesis: none;
@@ -54,7 +72,7 @@ $palette: (
   --radius-row: #{map.get($radius-scale, row)};
   --radius-pill: #{map.get($radius-scale, pill)};
   --ease-surface: cubic-bezier(.16, 1, .3, 1);
-  --mono: "JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+  --mono: "Nerd Font Symbols", "JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace;
 }
 
 @mixin continuous-shape($radius: var(--continuous-corner-radius)) {

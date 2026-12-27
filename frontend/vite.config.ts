@@ -6,7 +6,12 @@ import { defineConfig, type Plugin } from 'vite'
 import { brandMarkSvg } from './src/brandMark'
 
 const backendPort = process.env.MYSERVER_BACKEND_PORT || '3000'
-const httpsEnabled = !['1', 'true', 'yes', 'on'].includes((process.env.MYSERVER_HTTP || '').toLowerCase())
+const envFlag = (name: string) => ['1', 'true', 'yes', 'on'].includes((process.env[name] || '').toLowerCase())
+// 本机开发默认 HTTP / WS，避免自签证书每次都要在浏览器里点击“继续”。
+// 只有显式设置 MYSERVER_HTTPS=1（且未强制 MYSERVER_HTTP=1）时才启用 HTTPS。
+const httpsEnabled = envFlag('MYSERVER_HTTPS') && !envFlag('MYSERVER_HTTP')
+const proxyTarget = `${httpsEnabled ? 'https' : 'http'}://127.0.0.1:${backendPort}`
+const wsProxyTarget = `${httpsEnabled ? 'wss' : 'ws'}://127.0.0.1:${backendPort}`
 
 function configDir() {
   if (process.env.MYSERVER_CONFIG_DIR) return process.env.MYSERVER_CONFIG_DIR
@@ -64,16 +69,16 @@ export default defineConfig(({ command }) => ({
     https: command === 'serve' && httpsEnabled ? devTls() : undefined,
     proxy: {
       '/ws': {
-        target: `${httpsEnabled ? 'wss' : 'ws'}://127.0.0.1:${backendPort}`,
+        target: wsProxyTarget,
         ws: true,
         secure: false,
       },
       '/api': {
-        target: `${httpsEnabled ? 'https' : 'http'}://127.0.0.1:${backendPort}`,
+        target: proxyTarget,
         secure: false,
       },
       '/ca.crt': {
-        target: `${httpsEnabled ? 'https' : 'http'}://127.0.0.1:${backendPort}`,
+        target: proxyTarget,
         secure: false,
       },
     },

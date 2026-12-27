@@ -1,0 +1,1221 @@
+{
+  "reproducedAt": "2026-12-27T09:41:29.712Z",
+  "pin": "22366",
+  "lan": {
+    "enabled": false,
+    "transport": "HTTP / WS (test local endpoint)"
+  },
+  "baseline": {
+    "apiSessionsAfterRemoteCreate": [
+      {
+        "directory": "myserver",
+        "id": 1,
+        "label": "本机终端",
+        "projectPath": "/home/lihy/code/rust/myserver",
+        "status": "online"
+      },
+      {
+        "directory": "myserver",
+        "id": 2,
+        "label": "终端 #2",
+        "projectPath": "/home/lihy/code/rust/myserver",
+        "status": "online"
+      }
+    ],
+    "localDomAfterRemoteCreate": [
+      "›_本机终端本机终⠿01"
+    ],
+    "localTab2DomAfterRemoteCreate": [
+      "›_本机终端本机终⠿01"
+    ],
+    "remoteWsReady": {
+      "sessionId": 2,
+      "size": {
+        "cols": 100,
+        "rows": 32
+      },
+      "type": "ready"
+    },
+    "renameResponse": {
+      "label": "手机创建的终端",
+      "sessionId": 2
+    },
+    "apiSessionsAfterRename": [
+      {
+        "directory": "myserver",
+        "id": 1,
+        "label": "本机终端",
+        "projectPath": "/home/lihy/code/rust/myserver",
+        "status": "online"
+      },
+      {
+        "directory": "myserver",
+        "id": 2,
+        "label": "手机创建的终端",
+        "projectPath": "/home/lihy/code/rust/myserver",
+        "status": "online"
+      }
+    ],
+    "apiSessionsAfterEnd": [
+      {
+        "directory": "myserver",
+        "id": 1,
+        "label": "本机终端",
+        "projectPath": "/home/lihy/code/rust/myserver",
+        "status": "online"
+      }
+    ],
+    "localDomAfterEnd": [
+      "›_本机终端本机终⠿01"
+    ]
+  },
+  "observations": {
+    "remoteCreatedSessionVisibleInApiButNotLocalDom": true,
+    "secondLocalTabAlsoMissingSession": true,
+    "localNeverOpenedEventsSocket": true
+  },
+  "browserWebSocketFrames": {
+    "local": [
+      {
+        "at": "2026-12-27T09:41:26.345Z",
+        "direction": "sent",
+        "requestId": "1109000.38",
+        "payload": "{\"type\":\"auth\",\"token\":\"4beaa87e0ce7ec37fa78f4bfd84598ba8c142eff5e6f2d6c17c81797a75db185\",\"cwd\":\"/home/lihy/code/rust/myserver\",\"createRequestId\":\"1798364486164-1dbda\",\"deviceKind\":\"computer\"}"
+      },
+      {
+        "at": "2026-12-27T09:41:26.381Z",
+        "direction": "received",
+        "requestId": "1109000.38",
+        "payload": "{\"sessionId\":1,\"size\":{\"cols\":100,\"rows\":32},\"type\":\"ready\"}"
+      },
+      {
+        "at": "2026-12-27T09:41:26.382Z",
+        "direction": "sent",
+        "requestId": "1109000.38",
+        "payload": "{\"type\":\"resize\",\"cols\":30,\"rows\":9}"
+      },
+      {
+        "at": "2026-12-27T09:41:26.390Z",
+        "direction": "received",
+        "requestId": "1109000.38",
+        "payload": "G1swbRtbNDltG1szOW0bWzI3bRtbMjRtDRtbSw0KG1sxQRs3G1swbRtbNDltG1szOW0bWzBtG1s0OW0bWzM5be+FvBtbMG0bWzQ5bRtbMzltG1swbRtbNDltIBtbMG0bWzQ5bRtbMzg7NTszMW3vgbwgbXlzZXJ2ZXIbWzBtG1szODs1OzMxbRtbNDltG1szODs1OzMxbRtbMG0bWzM4OzU7MzFtG1s0OW0gG1swbRtbMzg7NTszMW0bWzQ5bRtbMzg7NTs3Nm3ina8bWzBtG1szODs1Ozc2bRtbNDltG1szODs1Ozc2bRtbMG0bWzM4OzU7NzZtG1s0OW0bWzMwbRtbMG0bWzMwbRtbNDltG1szOW0gG1swbRtbNDltG1szOW0gICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIBtbMG0bWzQ5bRtbMzg7NTs2Nm3vgJcgMTc6NDE6MjYbWzBtG1szODs1OzY2bRtbNDltG1szODs1OzY2bRtbMG0bWzM4OzU7NjZtG1s0OW0bWzM4OzU7NjZtG1swbRtbMzg7NTs2Nm0bWzQ5bRtbMzltG1swbRtbNDltG1szOW0bWzI3bRtbMjRtDRtbMTVDG1s/MjAwNGg="
+      },
+      {
+        "at": "2026-12-27T09:41:26.435Z",
+        "direction": "received",
+        "requestId": "1109000.38",
+        "payload": "{\"cols\":30,\"rows\":9,\"type\":\"size\"}"
+      },
+      {
+        "at": "2026-12-27T09:41:26.692Z",
+        "direction": "received",
+        "requestId": "1109000.38",
+        "payload": "G1s/MjVsGzgbWzBtG1s0OW0bWzM5bRtbMjdtG1syNG0bW0o="
+      },
+      {
+        "at": "2026-12-27T09:41:26.694Z",
+        "direction": "received",
+        "requestId": "1109000.38",
+        "payload": "G10yO2xpaHlAY2FjaHlvcy1saWh5On4vY29kZS9ydXN0L215c2VydmVyBxtdMTsuLnJ1c3QvbXlzZXJ2ZXIHG103O2ZpbGU6Ly9jYWNoeW9zLWxpaHkvaG9tZS9saWh5L2NvZGUvcnVzdC9teXNlcnZlchtc"
+      },
+      {
+        "at": "2026-12-27T09:41:26.694Z",
+        "direction": "received",
+        "requestId": "1109000.38",
+        "payload": "G1swbRtbNDltG1szOW0bWzI3bRtbMjRtG1sxbRtbN20lG1syN20bWzFtG1swbSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgDRtbMG0bWzQ5bRtbMzltG1syN20bWzI0bRtbSw=="
+      },
+      {
+        "at": "2026-12-27T09:41:26.695Z",
+        "direction": "received",
+        "requestId": "1109000.38",
+        "payload": "DRtbMG0bWzI3bRtbMjRtG1tKG1swbRtbNDltG1szOW0bWzBtG1s0OW0bWzM5be+FvBtbMG0bWzQ5bRtbMzltG1swbRtbNDltIBtbMG0bWzQ5bRtbMzg7NTszMW3vgbwgbXlzZXJ2ZXIbWzBtG1szODs1OzMxbRtbNDltG1szODs1OzMxbRtbMG0bWzM4OzU7MzFtG1s0OW0gG1swbRtbMzg7NTszMW0bWzQ5bRtbMzg7NTs3Nm3ina8bWzBtG1szODs1Ozc2bRtbNDltG1szODs1Ozc2bRtbMG0bWzM4OzU7NzZtG1s0OW0bWzMwbRtbMG0bWzMwbRtbNDltG1szOW0gG1swbRtbNDltG1szOW0="
+      },
+      {
+        "at": "2026-12-27T09:41:26.695Z",
+        "direction": "received",
+        "requestId": "1109000.38",
+        "payload": "G1tLG1s0QxtbMG0bWzQ5bRtbMzg7NTs2Nm3vgJcgMTc6NDE6MjYbWzBtG1szODs1OzY2bRtbNDltG1szODs1OzY2bRtbMG0bWzM4OzU7NjZtG1s0OW0bWzM4OzU7NjZtG1swbRtbMzg7NTs2Nm0bWzQ5bRtbMzltG1sxNEQ="
+      },
+      {
+        "at": "2026-12-27T09:41:26.696Z",
+        "direction": "received",
+        "requestId": "1109000.38",
+        "payload": "G1s/MWgbPQ=="
+      },
+      {
+        "at": "2026-12-27T09:41:26.696Z",
+        "direction": "received",
+        "requestId": "1109000.38",
+        "payload": "G1s/MjVo"
+      },
+      {
+        "at": "2026-12-27T09:41:26.696Z",
+        "direction": "received",
+        "requestId": "1109000.38",
+        "payload": "G1s/MjAwNGg="
+      },
+      {
+        "at": "2026-12-27T09:41:29.164Z",
+        "direction": "sent",
+        "requestId": "1109000.79",
+        "payload": "{\"type\":\"auth\",\"token\":\"4beaa87e0ce7ec37fa78f4bfd84598ba8c142eff5e6f2d6c17c81797a75db185\",\"sessionId\":2,\"deviceKind\":\"computer\"}"
+      },
+      {
+        "at": "2026-12-27T09:41:29.164Z",
+        "direction": "received",
+        "requestId": "1109000.79",
+        "payload": "{\"sessionId\":2,\"size\":{\"cols\":100,\"rows\":32},\"type\":\"ready\"}"
+      },
+      {
+        "at": "2026-12-27T09:41:29.165Z",
+        "direction": "sent",
+        "requestId": "1109000.79",
+        "payload": "{\"type\":\"end\"}"
+      },
+      {
+        "at": "2026-12-27T09:41:29.165Z",
+        "direction": "received",
+        "requestId": "1109000.79",
+        "payload": "G1swbRtbNDltG1szOW0bWzI3bRtbMjRtDRtbSw0KG1sxQRs3G1swbRtbNDltG1szOW0bWzBtG1s0OW0bWzM5be+FvBtbMG0bWzQ5bRtbMzltG1swbRtbNDltIBtbMG0bWzQ5bRtbMzg7NTszMW3vgbwgbXlzZXJ2ZXIbWzBtG1szODs1OzMxbRtbNDltG1szODs1OzMxbRtbMG0bWzM4OzU7MzFtG1s0OW0gG1swbRtbMzg7NTszMW0bWzQ5bRtbMzg7NTs3Nm3ina8bWzBtG1szODs1Ozc2bRtbNDltG1szODs1Ozc2bRtbMG0bWzM4OzU7NzZtG1s0OW0bWzMwbRtbMG0bWzMwbRtbNDltG1szOW0gG1swbRtbNDltG1szOW0gICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIBtbMG0bWzQ5bRtbMzg7NTs2Nm3vgJcgMTc6NDE6MjcbWzBtG1szODs1OzY2bRtbNDltG1szODs1OzY2bRtbMG0bWzM4OzU7NjZtG1s0OW0bWzM4OzU7NjZtG1swbRtbMzg7NTs2Nm0bWzQ5bRtbMzltG1swbRtbNDltG1szOW0bWzI3bRtbMjRtDRtbMTVDG1s/MjAwNGg="
+      },
+      {
+        "at": "2026-12-27T09:41:29.165Z",
+        "direction": "received",
+        "requestId": "1109000.79",
+        "payload": "G1s/MjVs"
+      },
+      {
+        "at": "2026-12-27T09:41:29.165Z",
+        "direction": "received",
+        "requestId": "1109000.79",
+        "payload": "GzgbWzBtG1s0OW0bWzM5bRtbMjdtG1syNG0bW0o="
+      },
+      {
+        "at": "2026-12-27T09:41:29.165Z",
+        "direction": "received",
+        "requestId": "1109000.79",
+        "payload": "G10yO2xpaHlAY2FjaHlvcy1saWh5On4vY29kZS9ydXN0L215c2VydmVyBxtdMTsuLnJ1c3QvbXlzZXJ2ZXIHG103O2ZpbGU6Ly9jYWNoeW9zLWxpaHkvaG9tZS9saWh5L2NvZGUvcnVzdC9teXNlcnZlchtc"
+      },
+      {
+        "at": "2026-12-27T09:41:29.166Z",
+        "direction": "received",
+        "requestId": "1109000.79",
+        "payload": "G1swbRtbNDltG1szOW0bWzI3bRtbMjRtG1sxbRtbN20lG1syN20bWzFtG1swbSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIA0bWzBtG1s0OW0bWzM5bRtbMjdtG1syNG0bW0s="
+      },
+      {
+        "at": "2026-12-27T09:41:29.166Z",
+        "direction": "received",
+        "requestId": "1109000.79",
+        "payload": "DRtbMG0bWzI3bRtbMjRtG1tKG1swbRtbNDltG1szOW0bWzBtG1s0OW0bWzM5be+FvBtbMG0bWzQ5bRtbMzltG1swbRtbNDltIBtbMG0bWzQ5bRtbMzg7NTszMW3vgbwgbXlzZXJ2ZXIbWzBtG1szODs1OzMxbRtbNDltG1szODs1OzMxbRtbMG0bWzM4OzU7MzFtG1s0OW0gG1swbRtbMzg7NTszMW0bWzQ5bRtbMzg7NTs3Nm3ina8bWzBtG1szODs1Ozc2bRtbNDltG1szODs1Ozc2bRtbMG0bWzM4OzU7NzZtG1s0OW0bWzMwbRtbMG0bWzMwbRtbNDltG1szOW0gG1swbRtbNDltG1szOW0="
+      },
+      {
+        "at": "2026-12-27T09:41:29.166Z",
+        "direction": "received",
+        "requestId": "1109000.79",
+        "payload": "G1tLG1s3NEMbWzBtG1s0OW0bWzM4OzU7NjZt74CXIDE3OjQxOjI3G1swbRtbMzg7NTs2Nm0bWzQ5bRtbMzg7NTs2Nm0bWzBtG1szODs1OzY2bRtbNDltG1szODs1OzY2bRtbMG0bWzM4OzU7NjZtG1s0OW0bWzM5bRtbODRE"
+      },
+      {
+        "at": "2026-12-27T09:41:29.166Z",
+        "direction": "received",
+        "requestId": "1109000.79",
+        "payload": "G1s/MWgbPQ=="
+      },
+      {
+        "at": "2026-12-27T09:41:29.166Z",
+        "direction": "received",
+        "requestId": "1109000.79",
+        "payload": "G1s/MjVo"
+      },
+      {
+        "at": "2026-12-27T09:41:29.166Z",
+        "direction": "received",
+        "requestId": "1109000.79",
+        "payload": "G1s/MjAwNGg="
+      },
+      {
+        "at": "2026-12-27T09:41:29.205Z",
+        "direction": "received",
+        "requestId": "1109000.79",
+        "payload": "{\"type\":\"ended\"}"
+      }
+    ],
+    "remote": [
+      {
+        "at": "2026-12-27T09:41:26.981Z",
+        "direction": "received",
+        "requestId": "1109034.71",
+        "payload": "{\"type\":\"ready\"}"
+      },
+      {
+        "at": "2026-12-27T09:41:27.034Z",
+        "direction": "received",
+        "requestId": "1109034.74",
+        "payload": "{\"sessionId\":2,\"size\":{\"cols\":100,\"rows\":32},\"type\":\"ready\"}"
+      },
+      {
+        "at": "2026-12-27T09:41:27.280Z",
+        "direction": "received",
+        "requestId": "1109034.71",
+        "payload": "{\"label\":\"本机终端\",\"sessionId\":1,\"type\":\"session_renamed\"}"
+      },
+      {
+        "at": "2026-12-27T09:41:28.656Z",
+        "direction": "received",
+        "requestId": "1109034.71",
+        "payload": "{\"label\":\"手机创建的终端\",\"sessionId\":2,\"type\":\"session_renamed\"}"
+      },
+      {
+        "at": "2026-12-27T09:41:29.165Z",
+        "direction": "received",
+        "requestId": "1109034.74",
+        "payload": "{\"type\":\"exited\"}"
+      }
+    ]
+  },
+  "websocketLifecycle": {
+    "local": [
+      {
+        "method": "Network.webSocketCreated",
+        "at": "2026-12-27T09:41:26.290Z",
+        "params": {
+          "requestId": "1109000.38",
+          "url": "ws://127.0.0.1:3101/ws",
+          "initiator": {
+            "type": "script",
+            "stack": {
+              "callFrames": [
+                {
+                  "functionName": "Nd",
+                  "scriptId": "6",
+                  "url": "http://127.0.0.1:3101/assets/index-BBEk5Xuy.js",
+                  "lineNumber": 1126,
+                  "columnNumber": 62281
+                },
+                {
+                  "functionName": "c3",
+                  "scriptId": "6",
+                  "url": "http://127.0.0.1:3101/assets/index-BBEk5Xuy.js",
+                  "lineNumber": 1126,
+                  "columnNumber": 42951
+                }
+              ]
+            }
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketWillSendHandshakeRequest",
+        "at": "2026-12-27T09:41:26.293Z",
+        "params": {
+          "requestId": "1109000.38",
+          "timestamp": 26275.015994,
+          "wallTime": 1798364486.292934,
+          "request": {
+            "headers": {
+              "Upgrade": "websocket",
+              "Origin": "http://127.0.0.1:3101",
+              "Cache-Control": "no-cache",
+              "Accept-Language": "zh-CN,zh;q=0.9",
+              "Pragma": "no-cache",
+              "Connection": "Upgrade",
+              "Sec-WebSocket-Key": "azJIgyDXtNaXh3NVRecgsQ==",
+              "Accept-Encoding": "gzip, deflate, br, zstd",
+              "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/138.0.0.0 Safari/537.36",
+              "Sec-WebSocket-Version": "13",
+              "Host": "127.0.0.1:3101",
+              "Sec-WebSocket-Extensions": "permessage-deflate; client_max_window_bits"
+            }
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketHandshakeResponseReceived",
+        "at": "2026-12-27T09:41:26.345Z",
+        "params": {
+          "requestId": "1109000.38",
+          "timestamp": 26275.066835,
+          "response": {
+            "status": 101,
+            "statusText": "Switching Protocols",
+            "headers": {
+              "upgrade": "websocket",
+              "date": "Sun, 27 Dec 2026 09:41:26 GMT",
+              "sec-websocket-accept": "fElYpI3jbUNa2HObSdNndOnfixc=",
+              "connection": "upgrade"
+            },
+            "headersText": "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: fElYpI3jbUNa2HObSdNndOnfixc=\r\ndate: Sun, 27 Dec 2026 09:41:26 GMT\r\n\r\n",
+            "requestHeaders": {
+              "Upgrade": "websocket",
+              "Origin": "http://127.0.0.1:3101",
+              "Cache-Control": "no-cache",
+              "Accept-Language": "zh-CN,zh;q=0.9",
+              "Pragma": "no-cache",
+              "Connection": "Upgrade",
+              "Sec-WebSocket-Key": "azJIgyDXtNaXh3NVRecgsQ==",
+              "Accept-Encoding": "gzip, deflate, br, zstd",
+              "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/138.0.0.0 Safari/537.36",
+              "Sec-WebSocket-Version": "13",
+              "Host": "127.0.0.1:3101",
+              "Sec-WebSocket-Extensions": "permessage-deflate; client_max_window_bits"
+            },
+            "requestHeadersText": "GET ws://127.0.0.1:3101/ws HTTP/1.1\r\nHost: 127.0.0.1:3101\r\nConnection: Upgrade\r\nPragma: no-cache\r\nCache-Control: no-cache\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/138.0.0.0 Safari/537.36\r\nUpgrade: websocket\r\nOrigin: http://127.0.0.1:3101\r\nSec-WebSocket-Version: 13\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nAccept-Language: zh-CN,zh;q=0.9\r\nSec-WebSocket-Key: azJIgyDXtNaXh3NVRecgsQ==\r\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameSent",
+        "at": "2026-12-27T09:41:26.345Z",
+        "params": {
+          "requestId": "1109000.38",
+          "timestamp": 26275.066929,
+          "response": {
+            "opcode": 1,
+            "mask": true,
+            "payloadData": "{\"type\":\"auth\",\"token\":\"4beaa87e0ce7ec37fa78f4bfd84598ba8c142eff5e6f2d6c17c81797a75db185\",\"cwd\":\"/home/lihy/code/rust/myserver\",\"createRequestId\":\"1798364486164-1dbda\",\"deviceKind\":\"computer\"}"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:26.381Z",
+        "params": {
+          "requestId": "1109000.38",
+          "timestamp": 26275.082845,
+          "response": {
+            "opcode": 1,
+            "mask": false,
+            "payloadData": "{\"sessionId\":1,\"size\":{\"cols\":100,\"rows\":32},\"type\":\"ready\"}"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameSent",
+        "at": "2026-12-27T09:41:26.382Z",
+        "params": {
+          "requestId": "1109000.38",
+          "timestamp": 26275.10358,
+          "response": {
+            "opcode": 1,
+            "mask": true,
+            "payloadData": "{\"type\":\"resize\",\"cols\":30,\"rows\":9}"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:26.390Z",
+        "params": {
+          "requestId": "1109000.38",
+          "timestamp": 26275.11273,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G1swbRtbNDltG1szOW0bWzI3bRtbMjRtDRtbSw0KG1sxQRs3G1swbRtbNDltG1szOW0bWzBtG1s0OW0bWzM5be+FvBtbMG0bWzQ5bRtbMzltG1swbRtbNDltIBtbMG0bWzQ5bRtbMzg7NTszMW3vgbwgbXlzZXJ2ZXIbWzBtG1szODs1OzMxbRtbNDltG1szODs1OzMxbRtbMG0bWzM4OzU7MzFtG1s0OW0gG1swbRtbMzg7NTszMW0bWzQ5bRtbMzg7NTs3Nm3ina8bWzBtG1szODs1Ozc2bRtbNDltG1szODs1Ozc2bRtbMG0bWzM4OzU7NzZtG1s0OW0bWzMwbRtbMG0bWzMwbRtbNDltG1szOW0gG1swbRtbNDltG1szOW0gICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIBtbMG0bWzQ5bRtbMzg7NTs2Nm3vgJcgMTc6NDE6MjYbWzBtG1szODs1OzY2bRtbNDltG1szODs1OzY2bRtbMG0bWzM4OzU7NjZtG1s0OW0bWzM4OzU7NjZtG1swbRtbMzg7NTs2Nm0bWzQ5bRtbMzltG1swbRtbNDltG1szOW0bWzI3bRtbMjRtDRtbMTVDG1s/MjAwNGg="
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:26.435Z",
+        "params": {
+          "requestId": "1109000.38",
+          "timestamp": 26275.144336,
+          "response": {
+            "opcode": 1,
+            "mask": false,
+            "payloadData": "{\"cols\":30,\"rows\":9,\"type\":\"size\"}"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:26.692Z",
+        "params": {
+          "requestId": "1109000.38",
+          "timestamp": 26275.414957,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G1s/MjVsGzgbWzBtG1s0OW0bWzM5bRtbMjdtG1syNG0bW0o="
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:26.694Z",
+        "params": {
+          "requestId": "1109000.38",
+          "timestamp": 26275.417067,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G10yO2xpaHlAY2FjaHlvcy1saWh5On4vY29kZS9ydXN0L215c2VydmVyBxtdMTsuLnJ1c3QvbXlzZXJ2ZXIHG103O2ZpbGU6Ly9jYWNoeW9zLWxpaHkvaG9tZS9saWh5L2NvZGUvcnVzdC9teXNlcnZlchtc"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:26.694Z",
+        "params": {
+          "requestId": "1109000.38",
+          "timestamp": 26275.417589,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G1swbRtbNDltG1szOW0bWzI3bRtbMjRtG1sxbRtbN20lG1syN20bWzFtG1swbSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgDRtbMG0bWzQ5bRtbMzltG1syN20bWzI0bRtbSw=="
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:26.695Z",
+        "params": {
+          "requestId": "1109000.38",
+          "timestamp": 26275.417878,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "DRtbMG0bWzI3bRtbMjRtG1tKG1swbRtbNDltG1szOW0bWzBtG1s0OW0bWzM5be+FvBtbMG0bWzQ5bRtbMzltG1swbRtbNDltIBtbMG0bWzQ5bRtbMzg7NTszMW3vgbwgbXlzZXJ2ZXIbWzBtG1szODs1OzMxbRtbNDltG1szODs1OzMxbRtbMG0bWzM4OzU7MzFtG1s0OW0gG1swbRtbMzg7NTszMW0bWzQ5bRtbMzg7NTs3Nm3ina8bWzBtG1szODs1Ozc2bRtbNDltG1szODs1Ozc2bRtbMG0bWzM4OzU7NzZtG1s0OW0bWzMwbRtbMG0bWzMwbRtbNDltG1szOW0gG1swbRtbNDltG1szOW0="
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:26.695Z",
+        "params": {
+          "requestId": "1109000.38",
+          "timestamp": 26275.418523,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G1tLG1s0QxtbMG0bWzQ5bRtbMzg7NTs2Nm3vgJcgMTc6NDE6MjYbWzBtG1szODs1OzY2bRtbNDltG1szODs1OzY2bRtbMG0bWzM4OzU7NjZtG1s0OW0bWzM4OzU7NjZtG1swbRtbMzg7NTs2Nm0bWzQ5bRtbMzltG1sxNEQ="
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:26.696Z",
+        "params": {
+          "requestId": "1109000.38",
+          "timestamp": 26275.418712,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G1s/MWgbPQ=="
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:26.696Z",
+        "params": {
+          "requestId": "1109000.38",
+          "timestamp": 26275.418776,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G1s/MjVo"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:26.696Z",
+        "params": {
+          "requestId": "1109000.38",
+          "timestamp": 26275.418812,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G1s/MjAwNGg="
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketCreated",
+        "at": "2026-12-27T09:41:29.163Z",
+        "params": {
+          "requestId": "1109000.79",
+          "url": "ws://127.0.0.1:3101/ws",
+          "initiator": {
+            "type": "script",
+            "stack": {
+              "callFrames": [
+                {
+                  "functionName": "",
+                  "scriptId": "14",
+                  "url": "",
+                  "lineNumber": 1,
+                  "columnNumber": 15
+                },
+                {
+                  "functionName": "",
+                  "scriptId": "14",
+                  "url": "",
+                  "lineNumber": 0,
+                  "columnNumber": 0
+                }
+              ]
+            }
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketWillSendHandshakeRequest",
+        "at": "2026-12-27T09:41:29.163Z",
+        "params": {
+          "requestId": "1109000.79",
+          "timestamp": 26277.886435,
+          "wallTime": 1798364489.163376,
+          "request": {
+            "headers": {
+              "Upgrade": "websocket",
+              "Origin": "http://127.0.0.1:3101",
+              "Cache-Control": "no-cache",
+              "Accept-Language": "zh-CN,zh;q=0.9",
+              "Pragma": "no-cache",
+              "Connection": "Upgrade",
+              "Sec-WebSocket-Key": "PlB8TJ+re1woui+02yzqKg==",
+              "Accept-Encoding": "gzip, deflate, br, zstd",
+              "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/138.0.0.0 Safari/537.36",
+              "Sec-WebSocket-Version": "13",
+              "Host": "127.0.0.1:3101",
+              "Sec-WebSocket-Extensions": "permessage-deflate; client_max_window_bits"
+            }
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketHandshakeResponseReceived",
+        "at": "2026-12-27T09:41:29.164Z",
+        "params": {
+          "requestId": "1109000.79",
+          "timestamp": 26277.887251,
+          "response": {
+            "status": 101,
+            "statusText": "Switching Protocols",
+            "headers": {
+              "upgrade": "websocket",
+              "date": "Sun, 27 Dec 2026 09:41:29 GMT",
+              "sec-websocket-accept": "scMd8SDuc1lBz1pKUByY0bmf0ac=",
+              "connection": "upgrade"
+            },
+            "headersText": "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: scMd8SDuc1lBz1pKUByY0bmf0ac=\r\ndate: Sun, 27 Dec 2026 09:41:29 GMT\r\n\r\n",
+            "requestHeaders": {
+              "Upgrade": "websocket",
+              "Origin": "http://127.0.0.1:3101",
+              "Cache-Control": "no-cache",
+              "Accept-Language": "zh-CN,zh;q=0.9",
+              "Pragma": "no-cache",
+              "Connection": "Upgrade",
+              "Sec-WebSocket-Key": "PlB8TJ+re1woui+02yzqKg==",
+              "Accept-Encoding": "gzip, deflate, br, zstd",
+              "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/138.0.0.0 Safari/537.36",
+              "Sec-WebSocket-Version": "13",
+              "Host": "127.0.0.1:3101",
+              "Sec-WebSocket-Extensions": "permessage-deflate; client_max_window_bits"
+            },
+            "requestHeadersText": "GET ws://127.0.0.1:3101/ws HTTP/1.1\r\nHost: 127.0.0.1:3101\r\nConnection: Upgrade\r\nPragma: no-cache\r\nCache-Control: no-cache\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/138.0.0.0 Safari/537.36\r\nUpgrade: websocket\r\nOrigin: http://127.0.0.1:3101\r\nSec-WebSocket-Version: 13\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nAccept-Language: zh-CN,zh;q=0.9\r\nSec-WebSocket-Key: PlB8TJ+re1woui+02yzqKg==\r\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameSent",
+        "at": "2026-12-27T09:41:29.164Z",
+        "params": {
+          "requestId": "1109000.79",
+          "timestamp": 26277.887357,
+          "response": {
+            "opcode": 1,
+            "mask": true,
+            "payloadData": "{\"type\":\"auth\",\"token\":\"4beaa87e0ce7ec37fa78f4bfd84598ba8c142eff5e6f2d6c17c81797a75db185\",\"sessionId\":2,\"deviceKind\":\"computer\"}"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:29.164Z",
+        "params": {
+          "requestId": "1109000.79",
+          "timestamp": 26277.887666,
+          "response": {
+            "opcode": 1,
+            "mask": false,
+            "payloadData": "{\"sessionId\":2,\"size\":{\"cols\":100,\"rows\":32},\"type\":\"ready\"}"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameSent",
+        "at": "2026-12-27T09:41:29.165Z",
+        "params": {
+          "requestId": "1109000.79",
+          "timestamp": 26277.887727,
+          "response": {
+            "opcode": 1,
+            "mask": true,
+            "payloadData": "{\"type\":\"end\"}"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:29.165Z",
+        "params": {
+          "requestId": "1109000.79",
+          "timestamp": 26277.887817,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G1swbRtbNDltG1szOW0bWzI3bRtbMjRtDRtbSw0KG1sxQRs3G1swbRtbNDltG1szOW0bWzBtG1s0OW0bWzM5be+FvBtbMG0bWzQ5bRtbMzltG1swbRtbNDltIBtbMG0bWzQ5bRtbMzg7NTszMW3vgbwgbXlzZXJ2ZXIbWzBtG1szODs1OzMxbRtbNDltG1szODs1OzMxbRtbMG0bWzM4OzU7MzFtG1s0OW0gG1swbRtbMzg7NTszMW0bWzQ5bRtbMzg7NTs3Nm3ina8bWzBtG1szODs1Ozc2bRtbNDltG1szODs1Ozc2bRtbMG0bWzM4OzU7NzZtG1s0OW0bWzMwbRtbMG0bWzMwbRtbNDltG1szOW0gG1swbRtbNDltG1szOW0gICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIBtbMG0bWzQ5bRtbMzg7NTs2Nm3vgJcgMTc6NDE6MjcbWzBtG1szODs1OzY2bRtbNDltG1szODs1OzY2bRtbMG0bWzM4OzU7NjZtG1s0OW0bWzM4OzU7NjZtG1swbRtbMzg7NTs2Nm0bWzQ5bRtbMzltG1swbRtbNDltG1szOW0bWzI3bRtbMjRtDRtbMTVDG1s/MjAwNGg="
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:29.165Z",
+        "params": {
+          "requestId": "1109000.79",
+          "timestamp": 26277.888172,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G1s/MjVs"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:29.165Z",
+        "params": {
+          "requestId": "1109000.79",
+          "timestamp": 26277.888381,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "GzgbWzBtG1s0OW0bWzM5bRtbMjdtG1syNG0bW0o="
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:29.165Z",
+        "params": {
+          "requestId": "1109000.79",
+          "timestamp": 26277.888529,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G10yO2xpaHlAY2FjaHlvcy1saWh5On4vY29kZS9ydXN0L215c2VydmVyBxtdMTsuLnJ1c3QvbXlzZXJ2ZXIHG103O2ZpbGU6Ly9jYWNoeW9zLWxpaHkvaG9tZS9saWh5L2NvZGUvcnVzdC9teXNlcnZlchtc"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:29.166Z",
+        "params": {
+          "requestId": "1109000.79",
+          "timestamp": 26277.88866,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G1swbRtbNDltG1szOW0bWzI3bRtbMjRtG1sxbRtbN20lG1syN20bWzFtG1swbSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIA0bWzBtG1s0OW0bWzM5bRtbMjdtG1syNG0bW0s="
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:29.166Z",
+        "params": {
+          "requestId": "1109000.79",
+          "timestamp": 26277.888851,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "DRtbMG0bWzI3bRtbMjRtG1tKG1swbRtbNDltG1szOW0bWzBtG1s0OW0bWzM5be+FvBtbMG0bWzQ5bRtbMzltG1swbRtbNDltIBtbMG0bWzQ5bRtbMzg7NTszMW3vgbwgbXlzZXJ2ZXIbWzBtG1szODs1OzMxbRtbNDltG1szODs1OzMxbRtbMG0bWzM4OzU7MzFtG1s0OW0gG1swbRtbMzg7NTszMW0bWzQ5bRtbMzg7NTs3Nm3ina8bWzBtG1szODs1Ozc2bRtbNDltG1szODs1Ozc2bRtbMG0bWzM4OzU7NzZtG1s0OW0bWzMwbRtbMG0bWzMwbRtbNDltG1szOW0gG1swbRtbNDltG1szOW0="
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:29.166Z",
+        "params": {
+          "requestId": "1109000.79",
+          "timestamp": 26277.888995,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G1tLG1s3NEMbWzBtG1s0OW0bWzM4OzU7NjZt74CXIDE3OjQxOjI3G1swbRtbMzg7NTs2Nm0bWzQ5bRtbMzg7NTs2Nm0bWzBtG1szODs1OzY2bRtbNDltG1szODs1OzY2bRtbMG0bWzM4OzU7NjZtG1s0OW0bWzM5bRtbODRE"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:29.166Z",
+        "params": {
+          "requestId": "1109000.79",
+          "timestamp": 26277.88914,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G1s/MWgbPQ=="
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:29.166Z",
+        "params": {
+          "requestId": "1109000.79",
+          "timestamp": 26277.889291,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G1s/MjVo"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:29.166Z",
+        "params": {
+          "requestId": "1109000.79",
+          "timestamp": 26277.889435,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G1s/MjAwNGg="
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:29.205Z",
+        "params": {
+          "requestId": "1109000.79",
+          "timestamp": 26277.928179,
+          "response": {
+            "opcode": 1,
+            "mask": false,
+            "payloadData": "{\"type\":\"ended\"}"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketClosed",
+        "at": "2026-12-27T09:41:29.206Z",
+        "params": {
+          "requestId": "1109000.79",
+          "timestamp": 26277.928402
+        }
+      }
+    ],
+    "remote": [
+      {
+        "method": "Network.webSocketCreated",
+        "at": "2026-12-27T09:41:26.971Z",
+        "params": {
+          "requestId": "1109034.71",
+          "url": "ws://127.0.0.1:3101/ws/events",
+          "initiator": {
+            "type": "script",
+            "stack": {
+              "callFrames": [
+                {
+                  "functionName": "Xt",
+                  "scriptId": "6",
+                  "url": "http://127.0.0.1:3101/assets/index-BBEk5Xuy.js",
+                  "lineNumber": 1126,
+                  "columnNumber": 112105
+                },
+                {
+                  "functionName": "Bi",
+                  "scriptId": "6",
+                  "url": "http://127.0.0.1:3101/assets/index-BBEk5Xuy.js",
+                  "lineNumber": 1126,
+                  "columnNumber": 114288
+                }
+              ]
+            }
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketWillSendHandshakeRequest",
+        "at": "2026-12-27T09:41:26.971Z",
+        "params": {
+          "requestId": "1109034.71",
+          "timestamp": 26275.694457,
+          "wallTime": 1798364486.971397,
+          "request": {
+            "headers": {
+              "Upgrade": "websocket",
+              "Origin": "http://127.0.0.1:3101",
+              "Cache-Control": "no-cache",
+              "Accept-Language": "zh-CN,zh;q=0.9",
+              "Pragma": "no-cache",
+              "Connection": "Upgrade",
+              "Sec-WebSocket-Key": "H4X6PHj64R1S+Q69V8VP0g==",
+              "Accept-Encoding": "gzip, deflate, br, zstd",
+              "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/138.0.0.0 Safari/537.36",
+              "Sec-WebSocket-Version": "13",
+              "Host": "127.0.0.1:3101",
+              "Sec-WebSocket-Extensions": "permessage-deflate; client_max_window_bits"
+            }
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketHandshakeResponseReceived",
+        "at": "2026-12-27T09:41:26.980Z",
+        "params": {
+          "requestId": "1109034.71",
+          "timestamp": 26275.702543,
+          "response": {
+            "status": 101,
+            "statusText": "Switching Protocols",
+            "headers": {
+              "upgrade": "websocket",
+              "date": "Sun, 27 Dec 2026 09:41:26 GMT",
+              "sec-websocket-accept": "eNMTBVrfTJ8GSap/maInGjMQ77k=",
+              "connection": "upgrade"
+            },
+            "headersText": "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: eNMTBVrfTJ8GSap/maInGjMQ77k=\r\ndate: Sun, 27 Dec 2026 09:41:26 GMT\r\n\r\n",
+            "requestHeaders": {
+              "Upgrade": "websocket",
+              "Origin": "http://127.0.0.1:3101",
+              "Cache-Control": "no-cache",
+              "Accept-Language": "zh-CN,zh;q=0.9",
+              "Pragma": "no-cache",
+              "Connection": "Upgrade",
+              "Sec-WebSocket-Key": "H4X6PHj64R1S+Q69V8VP0g==",
+              "Accept-Encoding": "gzip, deflate, br, zstd",
+              "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/138.0.0.0 Safari/537.36",
+              "Sec-WebSocket-Version": "13",
+              "Host": "127.0.0.1:3101",
+              "Sec-WebSocket-Extensions": "permessage-deflate; client_max_window_bits"
+            },
+            "requestHeadersText": "GET ws://127.0.0.1:3101/ws/events HTTP/1.1\r\nHost: 127.0.0.1:3101\r\nConnection: Upgrade\r\nPragma: no-cache\r\nCache-Control: no-cache\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/138.0.0.0 Safari/537.36\r\nUpgrade: websocket\r\nOrigin: http://127.0.0.1:3101\r\nSec-WebSocket-Version: 13\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nAccept-Language: zh-CN,zh;q=0.9\r\nSec-WebSocket-Key: H4X6PHj64R1S+Q69V8VP0g==\r\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameSent",
+        "at": "2026-12-27T09:41:26.980Z",
+        "params": {
+          "requestId": "1109034.71",
+          "timestamp": 26275.702713,
+          "response": {
+            "opcode": 1,
+            "mask": true,
+            "payloadData": "{\"type\":\"auth\",\"token\":\"8f9cf25e8f6b2891b7d055466feff59976c064d98de18b4bc50488415210d5ad\"}"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:26.981Z",
+        "params": {
+          "requestId": "1109034.71",
+          "timestamp": 26275.703515,
+          "response": {
+            "opcode": 1,
+            "mask": false,
+            "payloadData": "{\"type\":\"ready\"}"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketCreated",
+        "at": "2026-12-27T09:41:27.032Z",
+        "params": {
+          "requestId": "1109034.74",
+          "url": "ws://127.0.0.1:3101/ws",
+          "initiator": {
+            "type": "script",
+            "stack": {
+              "callFrames": [
+                {
+                  "functionName": "",
+                  "scriptId": "12",
+                  "url": "",
+                  "lineNumber": 1,
+                  "columnNumber": 15
+                },
+                {
+                  "functionName": "",
+                  "scriptId": "12",
+                  "url": "",
+                  "lineNumber": 0,
+                  "columnNumber": 0
+                }
+              ]
+            }
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketWillSendHandshakeRequest",
+        "at": "2026-12-27T09:41:27.032Z",
+        "params": {
+          "requestId": "1109034.74",
+          "timestamp": 26275.755347,
+          "wallTime": 1798364487.032288,
+          "request": {
+            "headers": {
+              "Upgrade": "websocket",
+              "Origin": "http://127.0.0.1:3101",
+              "Cache-Control": "no-cache",
+              "Accept-Language": "zh-CN,zh;q=0.9",
+              "Pragma": "no-cache",
+              "Connection": "Upgrade",
+              "Sec-WebSocket-Key": "18HtB9Y2ZjhRD1Un6qjJcQ==",
+              "Accept-Encoding": "gzip, deflate, br, zstd",
+              "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/138.0.0.0 Safari/537.36",
+              "Sec-WebSocket-Version": "13",
+              "Host": "127.0.0.1:3101",
+              "Sec-WebSocket-Extensions": "permessage-deflate; client_max_window_bits"
+            }
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketHandshakeResponseReceived",
+        "at": "2026-12-27T09:41:27.033Z",
+        "params": {
+          "requestId": "1109034.74",
+          "timestamp": 26275.755878,
+          "response": {
+            "status": 101,
+            "statusText": "Switching Protocols",
+            "headers": {
+              "upgrade": "websocket",
+              "date": "Sun, 27 Dec 2026 09:41:27 GMT",
+              "sec-websocket-accept": "V2eW+fGPoLsI+IM/COOL+uD4C7U=",
+              "connection": "upgrade"
+            },
+            "headersText": "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: V2eW+fGPoLsI+IM/COOL+uD4C7U=\r\ndate: Sun, 27 Dec 2026 09:41:27 GMT\r\n\r\n",
+            "requestHeaders": {
+              "Upgrade": "websocket",
+              "Origin": "http://127.0.0.1:3101",
+              "Cache-Control": "no-cache",
+              "Accept-Language": "zh-CN,zh;q=0.9",
+              "Pragma": "no-cache",
+              "Connection": "Upgrade",
+              "Sec-WebSocket-Key": "18HtB9Y2ZjhRD1Un6qjJcQ==",
+              "Accept-Encoding": "gzip, deflate, br, zstd",
+              "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/138.0.0.0 Safari/537.36",
+              "Sec-WebSocket-Version": "13",
+              "Host": "127.0.0.1:3101",
+              "Sec-WebSocket-Extensions": "permessage-deflate; client_max_window_bits"
+            },
+            "requestHeadersText": "GET ws://127.0.0.1:3101/ws HTTP/1.1\r\nHost: 127.0.0.1:3101\r\nConnection: Upgrade\r\nPragma: no-cache\r\nCache-Control: no-cache\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/138.0.0.0 Safari/537.36\r\nUpgrade: websocket\r\nOrigin: http://127.0.0.1:3101\r\nSec-WebSocket-Version: 13\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nAccept-Language: zh-CN,zh;q=0.9\r\nSec-WebSocket-Key: 18HtB9Y2ZjhRD1Un6qjJcQ==\r\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameSent",
+        "at": "2026-12-27T09:41:27.033Z",
+        "params": {
+          "requestId": "1109034.74",
+          "timestamp": 26275.755966,
+          "response": {
+            "opcode": 1,
+            "mask": true,
+            "payloadData": "{\"type\":\"auth\",\"token\":\"8f9cf25e8f6b2891b7d055466feff59976c064d98de18b4bc50488415210d5ad\",\"cwd\":\"/home/lihy/code/rust/myserver\",\"createRequestId\":\"phone-create-baseline\",\"deviceKind\":\"phone\"}"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:27.034Z",
+        "params": {
+          "requestId": "1109034.74",
+          "timestamp": 26275.757406,
+          "response": {
+            "opcode": 1,
+            "mask": false,
+            "payloadData": "{\"sessionId\":2,\"size\":{\"cols\":100,\"rows\":32},\"type\":\"ready\"}"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:27.075Z",
+        "params": {
+          "requestId": "1109034.74",
+          "timestamp": 26275.79815,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G1swbRtbNDltG1szOW0bWzI3bRtbMjRtDRtbSw0KG1sxQRs3G1swbRtbNDltG1szOW0bWzBtG1s0OW0bWzM5be+FvBtbMG0bWzQ5bRtbMzltG1swbRtbNDltIBtbMG0bWzQ5bRtbMzg7NTszMW3vgbwgbXlzZXJ2ZXIbWzBtG1szODs1OzMxbRtbNDltG1szODs1OzMxbRtbMG0bWzM4OzU7MzFtG1s0OW0gG1swbRtbMzg7NTszMW0bWzQ5bRtbMzg7NTs3Nm3ina8bWzBtG1szODs1Ozc2bRtbNDltG1szODs1Ozc2bRtbMG0bWzM4OzU7NzZtG1s0OW0bWzMwbRtbMG0bWzMwbRtbNDltG1szOW0gG1swbRtbNDltG1szOW0gICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIBtbMG0bWzQ5bRtbMzg7NTs2Nm3vgJcgMTc6NDE6MjcbWzBtG1szODs1OzY2bRtbNDltG1szODs1OzY2bRtbMG0bWzM4OzU7NjZtG1s0OW0bWzM4OzU7NjZtG1swbRtbMzg7NTs2Nm0bWzQ5bRtbMzltG1swbRtbNDltG1szOW0bWzI3bRtbMjRtDRtbMTVDG1s/MjAwNGg="
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:27.280Z",
+        "params": {
+          "requestId": "1109034.71",
+          "timestamp": 26276.002875,
+          "response": {
+            "opcode": 1,
+            "mask": false,
+            "payloadData": "{\"label\":\"本机终端\",\"sessionId\":1,\"type\":\"session_renamed\"}"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:27.416Z",
+        "params": {
+          "requestId": "1109034.74",
+          "timestamp": 26276.138568,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G1s/MjVs"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:27.416Z",
+        "params": {
+          "requestId": "1109034.74",
+          "timestamp": 26276.138978,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "GzgbWzBtG1s0OW0bWzM5bRtbMjdtG1syNG0bW0o="
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:27.418Z",
+        "params": {
+          "requestId": "1109034.74",
+          "timestamp": 26276.140712,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G10yO2xpaHlAY2FjaHlvcy1saWh5On4vY29kZS9ydXN0L215c2VydmVyBxtdMTsuLnJ1c3QvbXlzZXJ2ZXIHG103O2ZpbGU6Ly9jYWNoeW9zLWxpaHkvaG9tZS9saWh5L2NvZGUvcnVzdC9teXNlcnZlchtc"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:27.418Z",
+        "params": {
+          "requestId": "1109034.74",
+          "timestamp": 26276.141014,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G1swbRtbNDltG1szOW0bWzI3bRtbMjRtG1sxbRtbN20lG1syN20bWzFtG1swbSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIA0bWzBtG1s0OW0bWzM5bRtbMjdtG1syNG0bW0s="
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:27.418Z",
+        "params": {
+          "requestId": "1109034.74",
+          "timestamp": 26276.141603,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "DRtbMG0bWzI3bRtbMjRtG1tKG1swbRtbNDltG1szOW0bWzBtG1s0OW0bWzM5be+FvBtbMG0bWzQ5bRtbMzltG1swbRtbNDltIBtbMG0bWzQ5bRtbMzg7NTszMW3vgbwgbXlzZXJ2ZXIbWzBtG1szODs1OzMxbRtbNDltG1szODs1OzMxbRtbMG0bWzM4OzU7MzFtG1s0OW0gG1swbRtbMzg7NTszMW0bWzQ5bRtbMzg7NTs3Nm3ina8bWzBtG1szODs1Ozc2bRtbNDltG1szODs1Ozc2bRtbMG0bWzM4OzU7NzZtG1s0OW0bWzMwbRtbMG0bWzMwbRtbNDltG1szOW0gG1swbRtbNDltG1szOW0="
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:27.419Z",
+        "params": {
+          "requestId": "1109034.74",
+          "timestamp": 26276.14175,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G1tLG1s3NEMbWzBtG1s0OW0bWzM4OzU7NjZt74CXIDE3OjQxOjI3G1swbRtbMzg7NTs2Nm0bWzQ5bRtbMzg7NTs2Nm0bWzBtG1szODs1OzY2bRtbNDltG1szODs1OzY2bRtbMG0bWzM4OzU7NjZtG1s0OW0bWzM5bRtbODRE"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:27.419Z",
+        "params": {
+          "requestId": "1109034.74",
+          "timestamp": 26276.141891,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G1s/MWgbPQ=="
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:27.419Z",
+        "params": {
+          "requestId": "1109034.74",
+          "timestamp": 26276.142089,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G1s/MjVo"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:27.419Z",
+        "params": {
+          "requestId": "1109034.74",
+          "timestamp": 26276.142276,
+          "response": {
+            "opcode": 2,
+            "mask": false,
+            "payloadData": "G1s/MjAwNGg="
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:28.656Z",
+        "params": {
+          "requestId": "1109034.71",
+          "timestamp": 26277.378025,
+          "response": {
+            "opcode": 1,
+            "mask": false,
+            "payloadData": "{\"label\":\"手机创建的终端\",\"sessionId\":2,\"type\":\"session_renamed\"}"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-27T09:41:29.165Z",
+        "params": {
+          "requestId": "1109034.74",
+          "timestamp": 26277.88811,
+          "response": {
+            "opcode": 1,
+            "mask": false,
+            "payloadData": "{\"type\":\"exited\"}"
+          }
+        }
+      },
+      {
+        "method": "Network.webSocketClosed",
+        "at": "2026-12-27T09:41:29.165Z",
+        "params": {
+          "requestId": "1109034.74",
+          "timestamp": 26277.888242
+        }
+      }
+    ]
+  }
+}

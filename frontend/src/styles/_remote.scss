@@ -10,10 +10,25 @@
   grid-template-rows: auto auto minmax(0, 1fr);
   overflow: hidden;
   --remote-bottom-inset: env(safe-area-inset-bottom, 0px);
-  padding-top: env(safe-area-inset-top, 0px);
   padding-bottom: var(--remote-bottom-inset, env(safe-area-inset-bottom, 0px));
   background: var(--bg);
   color: var(--text);
+}
+
+.remote-shell.remote-landscape {
+  /* 平板横屏复用左侧抽屉，以下配色与竖屏抽屉保持一致。 */
+  --portrait-chassis: #142226;
+  --portrait-panel: #203237;
+  --portrait-panel-deep: #0d171a;
+  --portrait-seam: #304247;
+  --portrait-text: #dde7e2;
+  --portrait-amber: #d8a84a;
+  --portrait-red: #c75d50;
+  --portrait-green: #76b89d;
+}
+
+.remote-shell.remote-landscape.drawer-layout {
+  grid-template-rows: auto minmax(0, 1fr);
 }
 
 .remote-shell.keyboard-open {
@@ -23,6 +38,7 @@
 .remote-header {
   min-height: 48px;
   display: grid;
+  padding-top: 0;
   border-bottom: 1px solid var(--line);
   background: #1a2125;
 }
@@ -36,11 +52,16 @@
   padding: 0 12px;
 }
 
+.remote-header-leading,
 .remote-brand,
 .remote-header-actions {
   min-width: 0;
   display: flex;
   align-items: center;
+}
+
+.remote-header-leading {
+  gap: 8px;
 }
 
 .remote-brand {

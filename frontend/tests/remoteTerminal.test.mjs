@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import {
+  applyRemoteSessionLabel,
   DEVICE_KIND_LABELS,
   PIN_LENGTH,
   QUICKBALL_ENABLED_KEY,
@@ -12,6 +13,7 @@ import {
   createRemoteCreateMessage,
   detectDeviceKind,
   deviceKindLabel,
+  fitRemoteTerminalSize,
   parseTerminalSize,
   quickKeyData,
   readQuickballEnabled,
@@ -23,6 +25,7 @@ import {
   remoteSessionProjectPath,
   sanitizePinInput,
   sendQuickKey,
+  shouldUseRemoteDrawer,
   writeQuickballEnabled,
   writeQuickballPosition,
   writeSessionToken,
@@ -184,6 +187,19 @@ test('pairing, dead-session, and control failures map to explicit states', () =>
   assert.equal(remoteCloseState('ended'), 'ended')
 })
 
+test('remote terminal display never exceeds the fitted mobile viewport', () => {
+  assert.deepEqual(
+    fitRemoteTerminalSize({ cols: 38, rows: 31 }, { cols: 140, rows: 35 }),
+    { cols: 38, rows: 31 },
+  )
+  assert.deepEqual(
+    fitRemoteTerminalSize({ cols: 38, rows: 31 }, { cols: 30, rows: 20 }),
+    { cols: 30, rows: 20 },
+  )
+  assert.deepEqual(fitRemoteTerminalSize({ cols: 38, rows: 31 }, null), { cols: 38, rows: 31 })
+  assert.equal(fitRemoteTerminalSize(null, { cols: 140, rows: 35 }), null)
+})
+
 test('shared terminal sizes are parsed and clamped before use', () => {
   assert.deepEqual(parseTerminalSize({ cols: 48, rows: 24 }), { cols: 48, rows: 24 })
   assert.deepEqual(parseTerminalSize({ cols: 999, rows: 0 }), { cols: 500, rows: 1 })
@@ -206,6 +222,18 @@ test('remote sessions group under project folders with a legacy directory fallba
   ])
 })
 
+test('session label updates replace only the matching remote terminal', () => {
+  const sessions = [
+    { id: 7, label: '终端 #7', directory: 'myserver', projectPath: '/home/me/myserver', status: 'online' },
+    { id: 8, label: '终端 #8', directory: 'myserver', projectPath: '/home/me/myserver', status: 'online' },
+  ]
+  const updated = applyRemoteSessionLabel(sessions, 7, 'Codex 任务')
+  assert.equal(updated[0].label, 'Codex 任务')
+  assert.equal(updated[1], sessions[1])
+  assert.equal(applyRemoteSessionLabel(updated, 7, '  '), updated)
+  assert.equal(applyRemoteSessionLabel(updated, 7, 'Codex 任务'), updated)
+})
+
 test('remote view keeps the bottom status strip out of the keyboard layout', () => {
   const component = readFileSync(new URL('../src/components/RemoteTerminal.vue', import.meta.url), 'utf8')
   const remoteStyles = readFileSync(new URL('../src/styles/_remote.scss', import.meta.url), 'utf8')
@@ -220,4 +248,46 @@ test('remote view keeps the bottom status strip out of the keyboard layout', () 
   assert.match(remoteStyles, /grid-template-rows: auto auto minmax\(0, 1fr\);/)
   assert.match(remoteStyles, /\.remote-shell\.keyboard-open/)
   assert.match(html, /interactive-widget=resizes-visual/)
+})
+
+test('phone portrait and tablet use the left drawer while other landscape layouts keep the picker bars', () => {
+  assert.equal(shouldUseRemoteDrawer(true, 'phone'), true)
+  assert.equal(shouldUseRemoteDrawer(true, 'tablet'), true)
+  assert.equal(shouldUseRemoteDrawer(false, 'tablet'), true)
+  assert.equal(shouldUseRemoteDrawer(false, 'phone'), false)
+  assert.equal(shouldUseRemoteDrawer(false, 'computer'), false)
+
+  const component = readFileSync(new URL('../src/components/RemoteTerminal.vue', import.meta.url), 'utf8')
+  const remoteStyles = readFileSync(new URL('../src/styles/_remote.scss', import.meta.url), 'utf8')
+  const portraitStyles = readFileSync(new URL('../src/styles/_remote_portrait.scss', import.meta.url), 'utf8')
+
+  assert.match(component, /id="remote-navigation-drawer"/)
+  assert.match(component, /class="remote-drawer-trigger"/)
+  assert.match(component, /const usesLeftDrawer = computed\(\(\) => shouldUseRemoteDrawer\(isPortrait\.value, deviceKind\)\)/)
+  assert.match(component, /v-if="pairingState === 'paired' && !usesLeftDrawer" class="remote-project-picker"/)
+  assert.match(component, /v-else-if="!usesLeftDrawer" class="remote-session-picker"/)
+  assert.match(component, /id="remote-drawer-terminal-tab"/)
+  assert.match(component, /id="remote-drawer-git-tab"/)
+  assert.match(component, /const drawerView = ref<RemoteDrawerView>\('terminal'\)/)
+  assert.match(component, /<RemoteSourceControl/)
+  assert.doesNotMatch(component, /remote-https-badge/)
+  assert.doesNotMatch(remoteStyles, /\.remote-shell\s*\{[^}]*padding-top:/s)
+  assert.match(remoteStyles, /\.remote-header\s*\{[^}]*padding-top: 0;/s)
+  assert.doesNotMatch(portraitStyles, /env\(safe-area-inset-top\)/)
+  assert.match(portraitStyles, /\.remote-shell\.remote-portrait \.remote-header\s*\{[^}]*margin-top: 8px;/s)
+  assert.match(portraitStyles, /\.remote-shell\.remote-portrait \.remote-header\s*\{[^}]*padding: 0 0 0;/s)
+  assert.match(portraitStyles, /\.remote-drawer-layer\s*\{/)
+})
+
+test('portrait terminal stays measurable while unpaired to avoid xterm wide letter spacing', () => {
+  const portraitStyles = readFileSync(new URL('../src/styles/_remote_portrait.scss', import.meta.url), 'utf8')
+
+  assert.match(
+    portraitStyles,
+    /\.remote-shell\.remote-portrait\.is-unpaired \.remote-terminal-frame\s*\{[^}]*visibility: hidden;/s,
+  )
+  assert.doesNotMatch(
+    portraitStyles,
+    /\.remote-shell\.remote-portrait\.is-unpaired \.remote-terminal-frame[^{]*\{[^}]*display: none;/s,
+  )
 })

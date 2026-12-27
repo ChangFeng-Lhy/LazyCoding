@@ -7,6 +7,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
@@ -41,6 +42,39 @@ pub enum SessionEvent {
 pub enum ViewportPriority {
     Local,
     Remote,
+}
+
+/// 服务端会话集合的唯一事实记录。`revision` 是该会话最后一次变更时的全局修订号。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub id: u64,
+    pub label: String,
+    pub cwd: PathBuf,
+    pub revision: u64,
+    pub create_request_id: Option<String>,
+}
+
+/// 在线会话快照。`epoch` 标识一次服务进程生命周期，避免服务重启后旧修订号阻止收敛。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSnapshot {
+    pub epoch: String,
+    pub revision: u64,
+    pub sessions: Vec<SessionInfo>,
+}
+
+/// 生命周期增量事件。创建与改名统一为 Upsert，结束为 Removed。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionLifecycleEvent {
+    Upsert { revision: u64, session: SessionInfo },
+    Removed { revision: u64, session_id: u64 },
+}
+
+impl SessionLifecycleEvent {
+    pub fn revision(&self) -> u64 {
+        match self {
+            Self::Upsert { revision, .. } | Self::Removed { revision, .. } => *revision,
+        }
+    }
 }
 
 /// 多个客户端共享同一个 PTY。本机连接存在时，以本机连接的最小行列数为准，
@@ -189,6 +223,7 @@ impl OutputRing {
 pub struct Session {
     id: u64,
     cwd: PathBuf,
+    label: Mutex<String>,
     input: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
@@ -199,7 +234,11 @@ pub struct Session {
 }
 
 impl Session {
-    fn spawn(id: u64, spec: &ShellSpec) -> Result<Self> {
+    fn spawn(
+        id: u64,
+        spec: &ShellSpec,
+        on_exit: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self> {
         let pty = native_pty_system().openpty(PtySize {
             rows: INITIAL_ROWS,
             cols: INITIAL_COLS,
@@ -242,12 +281,16 @@ impl Session {
             }
             reader_alive.store(false, Ordering::Release);
             let _ = reader_events.send(SessionEvent::Exited);
+            if let Some(on_exit) = on_exit {
+                on_exit();
+            }
             let _ = child.wait();
         });
 
         Ok(Self {
             id,
             cwd: spec.home.clone(),
+            label: Mutex::new(format!("终端 #{id}")),
             input: Mutex::new(writer),
             master: Mutex::new(master),
             killer: Mutex::new(killer),
@@ -268,6 +311,19 @@ impl Session {
 
     pub fn cwd(&self) -> &std::path::Path {
         &self.cwd
+    }
+
+    pub fn label(&self) -> String {
+        lock(&self.label).clone()
+    }
+
+    fn set_label(&self, label: String) -> bool {
+        let mut current = lock(&self.label);
+        if *current == label {
+            return false;
+        }
+        *current = label;
+        true
     }
 
     pub fn viewport_size(&self) -> (u16, u16) {
@@ -359,18 +415,50 @@ pub struct SessionManager {
     spec: ShellSpec,
     next_id: AtomicU64,
     next_connection_id: AtomicU64,
-    sessions: Mutex<std::collections::HashMap<u64, Arc<Session>>>,
-    creation_requests: Mutex<std::collections::HashMap<String, u64>>,
+    lifecycle: Arc<SessionLifecycle>,
+}
+
+struct SessionLifecycle {
+    registry: Mutex<SessionRegistry>,
+    events: broadcast::Sender<SessionLifecycleEvent>,
+    epoch: String,
+}
+
+struct SessionRegistry {
+    sessions: HashMap<u64, SessionEntry>,
+    creation_requests: HashMap<String, u64>,
+    revision: u64,
+}
+
+struct SessionEntry {
+    session: Arc<Session>,
+    revision: u64,
+    create_request_id: Option<String>,
+}
+
+impl SessionRegistry {
+    fn next_revision(&mut self) -> u64 {
+        self.revision = self.revision.saturating_add(1);
+        self.revision
+    }
 }
 
 impl SessionManager {
     pub fn new(spec: ShellSpec) -> Self {
+        let (events, _) = broadcast::channel(EVENT_CAPACITY);
         Self {
             spec,
             next_id: AtomicU64::new(1),
             next_connection_id: AtomicU64::new(1),
-            sessions: Mutex::new(std::collections::HashMap::new()),
-            creation_requests: Mutex::new(std::collections::HashMap::new()),
+            lifecycle: Arc::new(SessionLifecycle {
+                registry: Mutex::new(SessionRegistry {
+                    sessions: HashMap::new(),
+                    creation_requests: HashMap::new(),
+                    revision: 0,
+                }),
+                events,
+                epoch: process_epoch(),
+            }),
         }
     }
 
@@ -379,14 +467,8 @@ impl SessionManager {
     }
 
     pub fn create(&self, cwd: PathBuf) -> Result<Arc<Session>> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let spec = ShellSpec {
-            program: self.spec.program.clone(),
-            home: cwd,
-        };
-        let session = Arc::new(Session::spawn(id, &spec)?);
-        lock(&self.sessions).insert(id, Arc::clone(&session));
-        Ok(session)
+        self.spawn_and_register(cwd, None)?
+            .context("创建终端时没有返回会话")
     }
 
     pub fn create_for_request(
@@ -394,36 +476,236 @@ impl SessionManager {
         request_id: &str,
         cwd: PathBuf,
     ) -> Result<Option<Arc<Session>>> {
-        let mut requests = lock(&self.creation_requests);
-        if let Some(id) = requests.get(request_id) {
-            return Ok(self.get(*id));
+        {
+            let registry = lock(&self.lifecycle.registry);
+            if let Some(id) = registry.creation_requests.get(request_id) {
+                return Ok(registry
+                    .sessions
+                    .get(id)
+                    .filter(|entry| entry.session.is_alive())
+                    .map(|entry| Arc::clone(&entry.session)));
+            }
         }
 
-        let session = self.create(cwd)?;
-        requests.insert(request_id.to_string(), session.id());
+        let spawned = self.spawn_and_register(cwd, Some(request_id.to_string()))?;
+        if spawned.is_none() {
+            return Ok(None);
+        }
+        Ok(spawned)
+    }
+
+    fn spawn_and_register(
+        &self,
+        cwd: PathBuf,
+        create_request_id: Option<String>,
+    ) -> Result<Option<Arc<Session>>> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let lifecycle = Arc::clone(&self.lifecycle);
+        let on_exit: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            remove_session_from_lifecycle(&lifecycle, id);
+        });
+        let spec = ShellSpec {
+            program: self.spec.program.clone(),
+            home: cwd,
+        };
+        let session = Arc::new(Session::spawn(id, &spec, Some(on_exit))?);
+
+        let mut registry = lock(&self.lifecycle.registry);
+        if let Some(request_id) = create_request_id.as_deref()
+            && let Some(existing_id) = registry.creation_requests.get(request_id).copied()
+        {
+            let existing = registry
+                .sessions
+                .get(&existing_id)
+                .filter(|entry| entry.session.is_alive())
+                .map(|entry| Arc::clone(&entry.session));
+            drop(registry);
+            // 并发重复创建请求只保留先注册的 session，避免同请求产生两个 PTY。
+            session.end();
+            return Ok(existing);
+        }
+        if !session.is_alive() {
+            drop(registry);
+            return Ok(None);
+        }
+
+        let revision = registry.next_revision();
+        registry.sessions.insert(
+            id,
+            SessionEntry {
+                session: Arc::clone(&session),
+                revision,
+                create_request_id: create_request_id.clone(),
+            },
+        );
+        if let Some(request_id) = create_request_id {
+            registry.creation_requests.insert(request_id, id);
+        }
+        let info = SessionInfo {
+            id,
+            label: session.label(),
+            cwd: session.cwd().to_path_buf(),
+            revision,
+            create_request_id: create_request_id_from_entry(&registry, id),
+        };
+        let _ = self.lifecycle.events.send(SessionLifecycleEvent::Upsert {
+            revision,
+            session: info,
+        });
         Ok(Some(session))
     }
 
     pub fn get(&self, id: u64) -> Option<Arc<Session>> {
-        lock(&self.sessions)
+        let registry = lock(&self.lifecycle.registry);
+        registry
+            .sessions
             .get(&id)
-            .filter(|session| session.is_alive())
-            .cloned()
+            .filter(|entry| entry.session.is_alive())
+            .map(|entry| Arc::clone(&entry.session))
     }
 
     pub fn alive_sessions(&self) -> Vec<Arc<Session>> {
-        lock(&self.sessions)
+        let registry = lock(&self.lifecycle.registry);
+        let mut sessions: Vec<_> = registry
+            .sessions
             .values()
-            .filter(|session| session.is_alive())
-            .cloned()
-            .collect()
+            .filter(|entry| entry.session.is_alive())
+            .map(|entry| Arc::clone(&entry.session))
+            .collect();
+        sessions.sort_by_key(|session| session.id());
+        sessions
     }
 
-    pub fn end(&self, id: u64) {
-        if let Some(session) = lock(&self.sessions).remove(&id) {
-            session.end();
+    pub fn subscribe_lifecycle(&self) -> broadcast::Receiver<SessionLifecycleEvent> {
+        self.lifecycle.events.subscribe()
+    }
+
+    /// 先订阅再取快照；快照前已经发生的事件会在接收端重复到达，由客户端按修订号幂等忽略。
+    pub fn subscribe_and_snapshot(
+        &self,
+    ) -> (broadcast::Receiver<SessionLifecycleEvent>, SessionSnapshot) {
+        let events = self.lifecycle.events.subscribe();
+        (events, self.snapshot())
+    }
+
+    pub fn snapshot(&self) -> SessionSnapshot {
+        let registry = lock(&self.lifecycle.registry);
+        let mut sessions: Vec<SessionInfo> = registry
+            .sessions
+            .values()
+            .filter(|entry| entry.session.is_alive())
+            .map(|entry| SessionInfo {
+                id: entry.session.id(),
+                label: entry.session.label(),
+                cwd: entry.session.cwd().to_path_buf(),
+                revision: entry.revision,
+                create_request_id: entry.create_request_id.clone(),
+            })
+            .collect();
+        sessions.sort_by_key(|session| session.id);
+        SessionSnapshot {
+            epoch: self.lifecycle.epoch.clone(),
+            revision: registry.revision,
+            sessions,
         }
     }
+
+    pub fn epoch(&self) -> &str {
+        &self.lifecycle.epoch
+    }
+
+    pub fn update_label(&self, id: u64, label: String) -> Option<SessionInfo> {
+        let mut registry = lock(&self.lifecycle.registry);
+        let (changed, current_label, cwd, create_request_id, previous_revision) = {
+            let entry = registry.sessions.get_mut(&id)?;
+            if !entry.session.is_alive() {
+                return None;
+            }
+            let changed = entry.session.set_label(label);
+            (
+                changed,
+                entry.session.label(),
+                entry.session.cwd().to_path_buf(),
+                entry.create_request_id.clone(),
+                entry.revision,
+            )
+        };
+        if !changed {
+            return Some(SessionInfo {
+                id,
+                label: current_label,
+                cwd,
+                revision: previous_revision,
+                create_request_id,
+            });
+        }
+
+        let revision = registry.next_revision();
+        let entry = registry
+            .sessions
+            .get_mut(&id)
+            .expect("session remained registered under the same lifecycle lock");
+        entry.revision = revision;
+        let info = SessionInfo {
+            id,
+            label: current_label,
+            cwd,
+            revision,
+            create_request_id,
+        };
+        let _ = self.lifecycle.events.send(SessionLifecycleEvent::Upsert {
+            revision,
+            session: info.clone(),
+        });
+        Some(info)
+    }
+
+    /// 返回本次结束操作分配的生命周期修订号；不存在或已经移除时返回 None。
+    pub fn end(&self, id: u64) -> Option<u64> {
+        let (session, revision) = {
+            let mut registry = lock(&self.lifecycle.registry);
+            let entry = registry.sessions.remove(&id)?;
+            let revision = registry.next_revision();
+            let _ = self.lifecycle.events.send(SessionLifecycleEvent::Removed {
+                revision,
+                session_id: id,
+            });
+            (entry.session, revision)
+        };
+        session.end();
+        Some(revision)
+    }
+}
+
+fn remove_session_from_lifecycle(lifecycle: &SessionLifecycle, id: u64) {
+    let mut registry = lock(&lifecycle.registry);
+    if registry.sessions.remove(&id).is_none() {
+        return;
+    }
+    let revision = registry.next_revision();
+    let _ = lifecycle.events.send(SessionLifecycleEvent::Removed {
+        revision,
+        session_id: id,
+    });
+}
+
+fn create_request_id_from_entry(registry: &SessionRegistry, id: u64) -> Option<String> {
+    registry
+        .sessions
+        .get(&id)
+        .and_then(|entry| entry.create_request_id.clone())
+}
+
+fn process_epoch() -> String {
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_ok() {
+        return bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{}-{nanos:032x}", std::process::id())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -461,6 +743,57 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn session_lifecycle_has_monotonic_revisions_for_create_rename_and_end() {
+        let manager = SessionManager::new(ShellSpec {
+            program: "/bin/sh".into(),
+            home: std::env::temp_dir(),
+        });
+        let mut updates = manager.subscribe_lifecycle();
+        let session = manager.create(std::env::temp_dir()).unwrap();
+        let id = session.id();
+
+        let SessionLifecycleEvent::Upsert {
+            revision,
+            session: created,
+        } = updates.try_recv().unwrap()
+        else {
+            panic!("expected create upsert");
+        };
+        assert_eq!(revision, 1);
+        assert_eq!(created.id, id);
+        assert_eq!(created.label, format!("终端 #{id}"));
+
+        let renamed = manager.update_label(id, "Codex 任务".into()).unwrap();
+        assert_eq!(renamed.label, "Codex 任务");
+        assert_eq!(renamed.revision, 2);
+        assert_eq!(
+            updates.try_recv().unwrap(),
+            SessionLifecycleEvent::Upsert {
+                revision: 2,
+                session: renamed.clone(),
+            }
+        );
+
+        // 相同名称不重复分配修订号或广播，避免自动标题轮询造成事件风暴。
+        let unchanged = manager.update_label(id, "Codex 任务".into()).unwrap();
+        assert_eq!(unchanged.revision, 2);
+        assert!(updates.try_recv().is_err());
+
+        let end_revision = manager.end(id).unwrap();
+        assert_eq!(end_revision, 3);
+        assert_eq!(
+            updates.try_recv().unwrap(),
+            SessionLifecycleEvent::Removed {
+                revision: 3,
+                session_id: id,
+            }
+        );
+        assert_eq!(manager.snapshot().revision, 3);
+        assert!(manager.snapshot().sessions.is_empty());
     }
 
     #[test]

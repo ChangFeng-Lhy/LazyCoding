@@ -6,6 +6,7 @@ export const QUICKBALL_POSITION_KEY = 'myserver.remote-quickball-position'
 export const PIN_LENGTH = 5
 
 export type QuickKey = 'up' | 'down' | 'left' | 'right' | 'escape' | 'ctrl-c' | 'ctrl-d' | 'tab' | 'enter'
+export type RemoteDrawerView = 'terminal' | 'git'
 
 export type StorageReader = Pick<Storage, 'getItem'>
 export type StorageWriter = Pick<Storage, 'setItem'>
@@ -87,6 +88,10 @@ export function deviceKindLabel(kind: DeviceKind): string {
   return DEVICE_KIND_LABELS[kind]
 }
 
+export function shouldUseRemoteDrawer(isPortrait: boolean, kind: DeviceKind): boolean {
+  return isPortrait || kind === 'tablet'
+}
+
 export function sanitizePinInput(value: string): string {
   return value.replace(/\D/g, '').slice(0, PIN_LENGTH)
 }
@@ -105,6 +110,39 @@ export function remoteProjectsFromSessions(sessions: RemoteSession[]): RemotePro
     projects.push({ path, name: session.directory || path, active: projects.length === 0 })
   }
   return projects
+}
+
+export function applyRemoteSessionLabel(
+  sessions: RemoteSession[],
+  sessionId: number,
+  label: string,
+): RemoteSession[] {
+  const normalized = label.trim()
+  if (!normalized) return sessions
+  let changed = false
+  const next = sessions.map(session => {
+    if (session.id !== sessionId || session.label === normalized) return session
+    changed = true
+    return { ...session, label: normalized }
+  })
+  return changed ? next : sessions
+}
+
+/**
+ * 远程客户端不能用桌面端更大的 PTY 行列数撑破手机/平板容器。
+ * 显示尺寸取“本机容器可容纳尺寸”和“共享 PTY 尺寸”的较小值；
+ * 服务端仍可保持本机视口优先，不会因此改变桌面端 TUI。
+ */
+export function fitRemoteTerminalSize(
+  viewport: TerminalSize | null,
+  session: TerminalSize | null,
+): TerminalSize | null {
+  if (!viewport) return null
+  if (!session) return viewport
+  return {
+    cols: Math.min(viewport.cols, session.cols),
+    rows: Math.min(viewport.rows, session.rows),
+  }
 }
 
 export function parseTerminalSize(value: unknown): TerminalSize | null {
