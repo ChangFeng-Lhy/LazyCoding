@@ -466,6 +466,23 @@ try {
   await waitFor(localTab1, `document.querySelector('.terminal-status')?.textContent?.includes('PTY 已就绪')`)
   await sleep(250)
 
+  const localTerminalRowOverflow = await evaluate(localTab1, `(() => {
+    const row = document.querySelector('.terminal-host.visible .xterm-rows > div')
+    if (!row) return null
+    const style = getComputedStyle(row)
+    const xterm = getComputedStyle(row.closest('.xterm'))
+    return {
+      overflowX: style.overflowX,
+      clipPath: style.clipPath,
+      fontSize: Number.parseFloat(style.fontSize),
+      paddingRight: Number.parseFloat(xterm.paddingRight),
+    }
+  })()`)
+  assert.equal(localTerminalRowOverflow?.overflowX, 'visible', '本机终端行必须允许最后一个字形超出字宽绘制')
+  assert.match(localTerminalRowOverflow.clipPath, /^inset\(/, '本机终端行仍需裁住上下边界')
+  assert.ok(localTerminalRowOverflow.paddingRight >= localTerminalRowOverflow.fontSize * 0.15)
+  result.checks.localTerminalGlyphOverhangVisible = true
+
   localToken = await evaluate(localTab1, `sessionStorage.getItem('myserver.session-token')`)
   if (process.platform === 'win32') {
     const ready = parseLifecycleFrames(localTab1)
@@ -564,6 +581,23 @@ try {
   await waitFor(remote, `document.querySelector('.remote-pair-state')?.textContent?.includes('已配对')`)
   await waitFor(remote, `!!document.querySelector('#remote-session-select')`)
   await waitFor(remote, `${readRemoteOptionsExpression()}.some(option => option.value === '1')`)
+  await waitFor(remote, `!!document.querySelector('.remote-terminal-host .xterm-rows > div')`)
+  const remoteTerminalRowOverflow = await evaluate(remote, `(() => {
+    const row = document.querySelector('.remote-terminal-host .xterm-rows > div')
+    if (!row) return null
+    const style = getComputedStyle(row)
+    const xterm = getComputedStyle(row.closest('.xterm'))
+    return {
+      overflowX: style.overflowX,
+      clipPath: style.clipPath,
+      fontSize: Number.parseFloat(style.fontSize),
+      paddingRight: Number.parseFloat(xterm.paddingRight),
+    }
+  })()`)
+  assert.equal(remoteTerminalRowOverflow?.overflowX, 'visible', '远程终端行必须允许最后一个字形超出字宽绘制')
+  assert.match(remoteTerminalRowOverflow.clipPath, /^inset\(/, '远程终端行仍需裁住上下边界')
+  assert.ok(remoteTerminalRowOverflow.paddingRight >= remoteTerminalRowOverflow.fontSize * 0.15)
+  result.checks.remoteTerminalGlyphOverhangVisible = true
 
   const createStartedAt = await remoteCreate(remote)
   await waitFor(localTab1, `document.querySelectorAll('.term-item').length === 2`)
