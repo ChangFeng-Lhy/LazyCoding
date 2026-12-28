@@ -314,6 +314,8 @@ impl Session {
             .slave
             .spawn_command(command)
             .context("启动本机 shell 失败")?;
+        #[cfg(windows)]
+        let mut child = child;
         let killer = child.clone_killer();
         #[cfg(windows)]
         let mut killer = killer;
@@ -327,10 +329,11 @@ impl Session {
         let process_job = if let Some(mut job) = pending_job.take() {
             job.host_pid(child.process_id());
             if let Err(error) = job.complete_handshake() {
+                let host_status = child.try_wait().ok().flatten();
                 let report = job.cleanup();
                 let _ = killer.kill();
                 anyhow::bail!(
-                    "myserver-pty-host ready/resume 握手失败：{error:#}; treeCleanup={} residual={}",
+                    "myserver-pty-host ready/resume 握手失败：{error:#}; hostStatus={host_status:?}; treeCleanup={} residual={}",
                     if report.degraded {
                         "degraded"
                     } else {
@@ -948,17 +951,9 @@ fn windows_cleanup_status(
 fn pty_host_program() -> Result<PathBuf> {
     let current = std::env::current_exe().context("无法定位 myserver 当前可执行文件")?;
     let file_name = "myserver-pty-host.exe";
-    let candidates = current
-        .parent()
-        .map(|parent| {
-            vec![
-                parent.join(file_name),
-                parent.parent().unwrap_or(parent).join(file_name),
-            ]
-        })
-        .unwrap_or_default();
-    candidates
-        .into_iter()
+    current
+        .ancestors()
+        .map(|directory| directory.join(file_name))
         .find(|candidate| candidate.is_file())
         .with_context(|| format!("未找到 {file_name}，请同时构建 myserver-pty-host.exe"))
 }
