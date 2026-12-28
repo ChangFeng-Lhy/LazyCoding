@@ -62,11 +62,27 @@ pub enum ViewportPriority {
     Remote,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionLabelSource {
+    Auto,
+    Manual,
+}
+
+impl SessionLabelSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+        }
+    }
+}
+
 /// 服务端会话集合的唯一事实记录。`revision` 是该会话最后一次变更时的全局修订号。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: u64,
     pub label: String,
+    pub label_source: SessionLabelSource,
     pub cwd: PathBuf,
     pub revision: u64,
     pub create_request_id: Option<String>,
@@ -556,6 +572,7 @@ struct SessionEntry {
     session: Arc<Session>,
     revision: u64,
     create_request_id: Option<String>,
+    label_source: SessionLabelSource,
 }
 
 impl SessionRegistry {
@@ -669,6 +686,7 @@ impl SessionManager {
                 session: Arc::clone(&session),
                 revision,
                 create_request_id: create_request_id.clone(),
+                label_source: SessionLabelSource::Auto,
             },
         );
         if let Some(request_id) = create_request_id {
@@ -677,6 +695,7 @@ impl SessionManager {
         let info = SessionInfo {
             id,
             label: session.label(),
+            label_source: SessionLabelSource::Auto,
             cwd: session.cwd().to_path_buf(),
             revision,
             create_request_id: registered_request_id,
@@ -728,6 +747,7 @@ impl SessionManager {
         entry.session.is_alive().then(|| SessionInfo {
             id,
             label: entry.session.label(),
+            label_source: entry.label_source,
             cwd: entry.session.cwd().to_path_buf(),
             revision: entry.revision,
             create_request_id: entry.create_request_id.clone(),
@@ -743,6 +763,7 @@ impl SessionManager {
             .map(|entry| SessionInfo {
                 id: entry.session.id(),
                 label: entry.session.label(),
+                label_source: entry.label_source,
                 cwd: entry.session.cwd().to_path_buf(),
                 revision: entry.revision,
                 create_request_id: entry.create_request_id.clone(),
@@ -760,16 +781,30 @@ impl SessionManager {
         &self.lifecycle.epoch
     }
 
+    #[cfg(test)]
     pub fn update_label(&self, id: u64, label: String) -> Option<SessionInfo> {
+        self.update_label_with_source(id, label, SessionLabelSource::Manual)
+    }
+
+    pub fn update_label_with_source(
+        &self,
+        id: u64,
+        label: String,
+        label_source: SessionLabelSource,
+    ) -> Option<SessionInfo> {
         let mut registry = lock(&self.lifecycle.registry);
         let (changed, current_label, cwd, create_request_id, previous_revision) = {
             let entry = registry.sessions.get_mut(&id)?;
             if !entry.session.is_alive() {
                 return None;
             }
-            let changed = entry.session.set_label(label);
+            let label_changed = entry.session.set_label(label);
+            let source_changed = entry.label_source != label_source;
+            if source_changed {
+                entry.label_source = label_source;
+            }
             (
-                changed,
+                label_changed || source_changed,
                 entry.session.label(),
                 entry.session.cwd().to_path_buf(),
                 entry.create_request_id.clone(),
@@ -780,6 +815,7 @@ impl SessionManager {
             return Some(SessionInfo {
                 id,
                 label: current_label,
+                label_source,
                 cwd,
                 revision: previous_revision,
                 create_request_id,
@@ -795,6 +831,7 @@ impl SessionManager {
         let info = SessionInfo {
             id,
             label: current_label,
+            label_source,
             cwd,
             revision,
             create_request_id,
@@ -1101,9 +1138,11 @@ mod tests {
         assert_eq!(revision, 1);
         assert_eq!(created.id, id);
         assert_eq!(created.label, format!("终端 #{id}"));
+        assert_eq!(created.label_source, SessionLabelSource::Auto);
 
         let renamed = manager.update_label(id, "Codex 任务".into()).unwrap();
         assert_eq!(renamed.label, "Codex 任务");
+        assert_eq!(renamed.label_source, SessionLabelSource::Manual);
         assert_eq!(renamed.revision, 2);
         assert_eq!(
             updates.try_recv().unwrap(),
@@ -1129,6 +1168,45 @@ mod tests {
         );
         assert_eq!(manager.snapshot().revision, 3);
         assert!(manager.snapshot().sessions.is_empty());
+    }
+
+    #[test]
+    fn label_source_changes_are_versioned_even_when_the_label_is_unchanged() {
+        let manager = SessionManager::new(shell_spec());
+        let mut updates = manager.subscribe_lifecycle();
+        let session = manager.create(std::env::temp_dir()).unwrap();
+        let id = session.id();
+        assert!(matches!(
+            updates.try_recv().unwrap(),
+            SessionLifecycleEvent::Upsert { revision: 1, .. }
+        ));
+
+        let automatic = manager
+            .update_label_with_source(id, "Codex 任务".into(), SessionLabelSource::Auto)
+            .unwrap();
+        assert_eq!(automatic.label_source, SessionLabelSource::Auto);
+        assert_eq!(automatic.revision, 2);
+        assert!(matches!(
+            updates.try_recv().unwrap(),
+            SessionLifecycleEvent::Upsert { revision: 2, .. }
+        ));
+
+        let manual = manager
+            .update_label_with_source(id, "Codex 任务".into(), SessionLabelSource::Manual)
+            .unwrap();
+        assert_eq!(manual.label_source, SessionLabelSource::Manual);
+        assert_eq!(manual.revision, 3);
+        assert!(matches!(
+            updates.try_recv().unwrap(),
+            SessionLifecycleEvent::Upsert { revision: 3, .. }
+        ));
+
+        let unchanged = manager
+            .update_label_with_source(id, "Codex 任务".into(), SessionLabelSource::Manual)
+            .unwrap();
+        assert_eq!(unchanged.revision, 3);
+        assert!(updates.try_recv().is_err());
+        manager.end(id);
     }
 
     #[test]

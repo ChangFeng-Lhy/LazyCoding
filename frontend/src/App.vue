@@ -40,10 +40,13 @@ import {
 } from './lanAccess'
 import { createBurstScheduler, type BurstScheduler } from './burstScheduler'
 import {
+  applyAutomaticTerminalTitle,
+  applyServerTerminalTitle,
   DEFAULT_TERMINAL_TITLE_DISPLAY_LENGTH,
   MAX_TERMINAL_TITLE_DISPLAY_LENGTH,
   MIN_TERMINAL_TITLE_DISPLAY_LENGTH,
   normalizeTerminalTitleDisplayLength,
+  restoreAutomaticTerminalTitle,
   restoreSavedTermTitle,
   sanitizeTerminalTitle,
   type PersistedTermTitle,
@@ -100,6 +103,7 @@ import {
   createSessionLifecycleState,
   parseSessionLifecycleMessage,
   sessionLifecycleRecords,
+  type SessionLabelSource,
   type SessionLifecycleState,
 } from './sessionLifecycle'
 import {
@@ -434,7 +438,9 @@ let termDragPointerY = 0
 let projectSyncTimer: number | undefined
 type SessionNameSyncState = {
   desired: string
+  desiredSource: SessionLabelSource
   lastSent: string
+  lastSentSource: SessionLabelSource | ''
   inFlight: boolean
   retry: number
   timer?: number
@@ -568,13 +574,15 @@ async function initializeSession() {
   }
 
   save()
-  openLocalSessionEventsSocket()
-  void refreshLocalSessionSnapshot()
   for (const list of Object.values(terms.value)) {
     for (const term of list) {
-      if (term.id !== undefined) syncSessionName(term.id, term.label, 0)
+      if (term.id !== undefined) {
+        syncSessionName(term.id, term.label, term.pinned ? 'manual' : 'auto', 0)
+      }
     }
   }
+  openLocalSessionEventsSocket()
+  void refreshLocalSessionSnapshot()
   void loadRemoteServiceInfo()
   for (const project of projects.value) void refreshGit(project, false)
   if (selectedTerm.value) connect(selectedTerm.value)
@@ -649,25 +657,43 @@ function scheduleSessionNameSync(sessionId: number, state: SessionNameSyncState,
 
 async function flushSessionNameSync(sessionId: number) {
   const state = sessionNameSyncStates.get(sessionId)
-  if (!state || state.inFlight || state.lastSent === state.desired) return
+  if (!state
+    || state.inFlight
+    || (state.lastSent === state.desired && state.lastSentSource === state.desiredSource)) return
   if (!sessionReady.value || !authToken.value) {
     scheduleSessionNameSync(sessionId, state, SESSION_NAME_RETRY_DELAYS[0]!)
     return
   }
   const label = state.desired
+  const labelSource = state.desiredSource
   state.inFlight = true
   try {
     const response = await fetch('/api/local/sessions/name', {
       method: 'POST',
       headers: authHeaders(authToken.value, true),
-      body: JSON.stringify({ sessionId, label }),
+      body: JSON.stringify({ sessionId, label, labelSource }),
     })
     if (response.status === 404) {
       cancelSessionNameSync(sessionId)
       return
     }
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    const body = await response.json().catch(() => null) as { revision?: unknown } | null
+    const responseRevision = body?.revision
+    if (typeof responseRevision === 'number' && Number.isSafeInteger(responseRevision)) {
+      for (const list of Object.values(terms.value)) {
+        const term = list.find(item => item.id === sessionId)
+        if (!term) continue
+        const nextRevision = Math.max(term.serverRevision ?? 0, responseRevision)
+        if (nextRevision !== term.serverRevision) {
+          term.serverRevision = nextRevision
+          saveSoon()
+        }
+        break
+      }
+    }
     state.lastSent = label
+    state.lastSentSource = labelSource
     state.retry = 0
   } catch {
     if (sessionNameSyncStates.get(sessionId) !== state) return
@@ -677,14 +703,20 @@ async function flushSessionNameSync(sessionId: number) {
   } finally {
     state.inFlight = false
     if (sessionNameSyncStates.get(sessionId) === state
-      && state.lastSent !== state.desired
+      && (state.lastSent !== state.desired || state.lastSentSource !== state.desiredSource)
       && state.timer === undefined) {
       scheduleSessionNameSync(sessionId, state, 0)
     }
   }
 }
 
-function syncSessionName(sessionId: number, label: string, delay = 180) {
+function syncSessionName(
+  sessionId: number,
+  label: string,
+  source: SessionLabelSource,
+  delay = 180,
+  force = false,
+) {
   const normalized = sanitizeTerminalTitle(label)
   if (!sessionId || !normalized) {
     cancelSessionNameSync(sessionId)
@@ -692,12 +724,31 @@ function syncSessionName(sessionId: number, label: string, delay = 180) {
   }
   let state = sessionNameSyncStates.get(sessionId)
   if (!state) {
-    state = { desired: normalized, lastSent: '', inFlight: false, retry: 0 }
+    state = {
+      desired: normalized,
+      desiredSource: source,
+      lastSent: '',
+      lastSentSource: '',
+      inFlight: false,
+      retry: 0,
+    }
     sessionNameSyncStates.set(sessionId, state)
   }
   state.desired = normalized
-  if (state.inFlight || state.lastSent === normalized) return
+  state.desiredSource = source
+  if (state.inFlight
+    || (!force && state.lastSent === normalized && state.lastSentSource === source)) return
   scheduleSessionNameSync(sessionId, state, delay)
+}
+
+function pendingSessionNameSync(sessionId: number) {
+  const state = sessionNameSyncStates.get(sessionId)
+  if (!state) return undefined
+  if (!state.inFlight
+    && state.timer === undefined
+    && state.lastSent === state.desired
+    && state.lastSentSource === state.desiredSource) return undefined
+  return { pendingLabel: state.desired }
 }
 
 function reconcileLocalSessionTerms() {
@@ -712,6 +763,9 @@ function reconcileLocalSessionTerms() {
         ...(term.id !== undefined ? { id: term.id } : {}),
         ...(term.createRequestId ? { createRequestId: term.createRequestId } : {}),
         ...(term.serverRevision !== undefined ? { serverRevision: term.serverRevision } : {}),
+        pinned: term.pinned,
+        autoLabel: term.autoLabel,
+        ...(term.id !== undefined ? pendingSessionNameSync(term.id) ?? {} : {}),
       })),
     ]),
   )
@@ -739,14 +793,28 @@ function reconcileLocalSessionTerms() {
     if (bind.revision !== undefined) term.serverRevision = bind.revision
     changed = true
   }
+  for (const revision of plan.revisions) {
+    const term = (terms.value[revision.path] ?? []).find(item => item.key === revision.key)
+    if (!term || (term.serverRevision !== undefined && revision.revision <= term.serverRevision)) continue
+    term.serverRevision = revision.revision
+    changed = true
+  }
   for (const update of plan.updates) {
     const term = (terms.value[update.path] ?? []).find(item => item.key === update.key)
-    if (!term || term.label === update.label) continue
-    term.label = update.label
-    if (update.revision !== undefined) term.serverRevision = update.revision
-    // 另一标签页或服务端确认的新名字优先，避免本机迟到的 shell 标题事件把它覆盖。
-    term.pinned = true
-    changed = true
+    if (!term) continue
+    if (update.revision !== undefined
+      && (term.serverRevision === undefined || update.revision > term.serverRevision)) {
+      term.serverRevision = update.revision
+      changed = true
+    }
+    const transition = applyServerTerminalTitle(term, update)
+    if (transition.changed) {
+      Object.assign(term, transition.state)
+      changed = true
+    }
+    if (transition.syncManual && term.id !== undefined) {
+      syncSessionName(term.id, term.label, 'manual', 0, true)
+    }
   }
   for (const addition of plan.additions) {
     const list = terms.value[addition.path] ??= []
@@ -756,7 +824,7 @@ function reconcileLocalSessionTerms() {
       label: session.label,
       fallbackLabel: session.label,
       autoLabel: '',
-      pinned: false,
+      pinned: session.labelSource === 'manual',
       path: addition.path,
       id: session.id,
       createRequestId: session.createRequestId,
@@ -2262,11 +2330,12 @@ function isTermVisible(term: Term) {
 }
 
 function applyTerminalTitle(term: Term, rawTitle: string) {
-  const autoLabel = sanitizeTerminalTitle(rawTitle)
-  if (!autoLabel || autoLabel === term.autoLabel) return
-  term.autoLabel = autoLabel
-  if (!term.pinned) term.label = autoLabel
-  if (term.id !== undefined) syncSessionName(term.id, term.label)
+  const transition = applyAutomaticTerminalTitle(term, rawTitle)
+  if (!transition.changed) return
+  Object.assign(term, transition.state)
+  if (transition.labelChanged && !term.pinned && term.id !== undefined) {
+    syncSessionName(term.id, term.label, 'auto')
+  }
   saveSoon()
 }
 
@@ -2314,7 +2383,7 @@ function connect(term: Term) {
         term.status = 'connected'
         const size = parseTerminalSize(message.size)
         if (size) term.sessionSize = size
-        syncSessionName(message.sessionId, term.label)
+        syncSessionName(message.sessionId, term.label, term.pinned ? 'manual' : 'auto')
         save()
         await nextTick()
         if (term.terminal) {
@@ -2593,9 +2662,10 @@ function restoreAutomaticTitleMenuTerm() {
   const term = contextTerm.value
   closeTermMenu()
   if (!term?.pinned) return
-  term.pinned = false
-  term.label = term.autoLabel || term.fallbackLabel
-  if (term.id !== undefined) syncSessionName(term.id, term.label)
+  const transition = restoreAutomaticTerminalTitle(term)
+  if (!transition.changed) return
+  Object.assign(term, transition.state)
+  if (term.id !== undefined) syncSessionName(term.id, term.label, 'auto')
   save()
 }
 
@@ -2615,7 +2685,7 @@ function commitRename() {
   if (term && label) {
     term.label = label
     term.pinned = true
-    if (term.id !== undefined) syncSessionName(term.id, term.label)
+    if (term.id !== undefined) syncSessionName(term.id, term.label, 'manual')
     save()
   }
   renamingTerm.value = null

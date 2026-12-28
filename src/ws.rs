@@ -643,6 +643,7 @@ fn session_payload(session: &SessionInfo, home: &Path) -> Value {
     json!({
         "id": session.id,
         "label": session.label,
+        "labelSource": session.label_source.as_str(),
         "directory": session_directory(&session.cwd, home),
         "projectPath": session.cwd.to_string_lossy(),
         "status": "online",

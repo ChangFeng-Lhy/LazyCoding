@@ -1,6 +1,9 @@
+export type SessionLabelSource = 'auto' | 'manual'
+
 export type SessionRecord = {
   id: number
   label: string
+  labelSource?: SessionLabelSource
   directory: string
   projectPath?: string
   status: 'online'
@@ -82,9 +85,13 @@ function normalizeSession(value: unknown, fallbackRevision: number): LifecycleSe
   const createRequestId = typeof record.createRequestId === 'string' && record.createRequestId
     ? record.createRequestId
     : undefined
+  const labelSource = record.labelSource === 'auto' || record.labelSource === 'manual'
+    ? record.labelSource
+    : undefined
   return {
     id,
     label: record.label,
+    ...(labelSource ? { labelSource } : {}),
     directory,
     projectPath,
     status: 'online',
@@ -97,6 +104,7 @@ function sameLifecycleSession(left: LifecycleSession | undefined, right: Lifecyc
   if (!left || !right) return left === right
   return left.id === right.id
     && left.label === right.label
+    && left.labelSource === right.labelSource
     && left.directory === right.directory
     && left.projectPath === right.projectPath
     && left.revision === right.revision

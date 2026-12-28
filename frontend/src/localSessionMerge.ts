@@ -1,4 +1,4 @@
-import type { LifecycleSession, SessionRecord } from './sessionLifecycle'
+import type { LifecycleSession, SessionLabelSource, SessionRecord } from './sessionLifecycle'
 
 export type MergeableLocalTerm = {
   key: string
@@ -7,12 +7,16 @@ export type MergeableLocalTerm = {
   id?: number
   createRequestId?: string
   serverRevision?: number
+  pinned?: boolean
+  autoLabel?: string
+  pendingLabel?: string
 }
 
 export type LocalSessionPlan = {
   removals: Array<{ path: string; key: string; reason: 'ended' | 'duplicate' }>
   binds: Array<{ path: string; key: string; sessionId: number; label: string; createRequestId?: string; revision?: number }>
-  updates: Array<{ path: string; key: string; label: string; revision?: number }>
+  updates: Array<{ path: string; key: string; label: string; revision?: number; source?: SessionLabelSource }>
+  revisions: Array<{ path: string; key: string; revision: number }>
   additions: Array<{ key: string; path: string; session: LifecycleSession }>
 }
 
@@ -24,6 +28,7 @@ export function hasLocalSessionPlanChanges(plan: LocalSessionPlan) {
   return plan.removals.length > 0
     || plan.binds.length > 0
     || plan.updates.length > 0
+    || plan.revisions.length > 0
     || plan.additions.length > 0
 }
 
@@ -34,7 +39,7 @@ export function planLocalSessionSync(
   collectionReady: boolean,
   collectionRevision = 0,
 ): LocalSessionPlan {
-  const plan: LocalSessionPlan = { removals: [], binds: [], updates: [], additions: [] }
+  const plan: LocalSessionPlan = { removals: [], binds: [], updates: [], revisions: [], additions: [] }
   const sessions = new Map<number, SessionRecord>()
   for (const session of [...serverSessions].sort((left, right) => left.id - right.id)) {
     if (!sessions.has(session.id)) sessions.set(session.id, session)
@@ -67,19 +72,56 @@ export function planLocalSessionSync(
         keptSessionIds.add(term.id)
         matchedSessions.add(term.id)
         const sessionRevision = session.revision
-        if (term.serverRevision !== undefined
-          && sessionRevision !== undefined
-          && sessionRevision < term.serverRevision) {
+        if (term.serverRevision !== undefined && sessionRevision !== undefined) {
+          if (sessionRevision < term.serverRevision) continue
+          if (sessionRevision === term.serverRevision) {
+            // 同一修订号不可能携带不同的权威名称；保留本地尚未同步的自动标题。
+            continue
+          }
+        }
+        if (term.pendingLabel !== undefined && term.pendingLabel !== session.label) {
+          // 本地名称请求尚未确认时，旧快照不能把显示名回退到服务端旧值。
+          if (sessionRevision !== undefined) {
+            plan.revisions.push({ path, key: term.key, revision: sessionRevision })
+          }
           continue
         }
-        if (session.label !== term.label) {
-          plan.updates.push({
-            path,
-            key: term.key,
-            label: session.label,
-            ...(sessionRevision !== undefined ? { revision: sessionRevision } : {}),
-          })
+        if (session.label === term.label) {
+          const sourceNeedsUpdate = (session.labelSource === 'manual' && term.pinned !== true)
+            || (session.labelSource === 'auto' && term.pinned === true)
+          if (sourceNeedsUpdate) {
+            plan.updates.push({
+              path,
+              key: term.key,
+              label: session.label,
+              ...(sessionRevision !== undefined ? { revision: sessionRevision } : {}),
+              source: session.labelSource,
+            })
+          } else if (sessionRevision !== undefined) {
+            plan.revisions.push({ path, key: term.key, revision: sessionRevision })
+          }
+          continue
         }
+        const hasLocalAutomaticTitle = term.pinned !== true
+          && typeof term.autoLabel === 'string'
+          && term.autoLabel.length > 0
+          && term.label === term.autoLabel
+        if (session.labelSource === undefined
+          && hasLocalAutomaticTitle
+          && session.label !== term.autoLabel) {
+          // 旧服务端没有来源字段时，不能用无法判定的服务端名称覆盖本地自动标题。
+          if (sessionRevision !== undefined) {
+            plan.revisions.push({ path, key: term.key, revision: sessionRevision })
+          }
+          continue
+        }
+        plan.updates.push({
+          path,
+          key: term.key,
+          label: session.label,
+          ...(sessionRevision !== undefined ? { revision: sessionRevision } : {}),
+          ...(session.labelSource ? { source: session.labelSource } : {}),
+        })
         continue
       }
 

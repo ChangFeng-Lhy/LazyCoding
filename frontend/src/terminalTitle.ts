@@ -1,3 +1,5 @@
+import type { SessionLabelSource } from './sessionLifecycle'
+
 const MAX_TERMINAL_TITLE_LENGTH = 120
 export const DEFAULT_TERMINAL_TITLE_DISPLAY_LENGTH = 10
 export const MIN_TERMINAL_TITLE_DISPLAY_LENGTH = 1
@@ -35,6 +37,18 @@ export type RestoredTermTitle = {
   fallbackLabel: string
   autoLabel: string
   pinned: boolean
+}
+
+export type TerminalTitleState = RestoredTermTitle
+
+export type TerminalTitleTransition = {
+  state: TerminalTitleState
+  changed: boolean
+  labelChanged: boolean
+}
+
+export type ServerTerminalTitleTransition = TerminalTitleTransition & {
+  syncManual: boolean
 }
 
 export function normalizeTerminalTitleDisplayLength(value: unknown) {
@@ -124,4 +138,67 @@ export function restoreSavedTermTitle(saved: PersistedTermTitle, index: number):
     ? savedLabel || autoLabel || fallbackLabel
     : autoLabel || fallbackLabel
   return { label, fallbackLabel, autoLabel, pinned }
+}
+
+export function applyAutomaticTerminalTitle(
+  state: TerminalTitleState,
+  rawTitle: string,
+): TerminalTitleTransition {
+  const autoLabel = sanitizeTerminalTitle(rawTitle)
+  if (!autoLabel) return { state, changed: false, labelChanged: false }
+  const label = state.pinned ? state.label : autoLabel
+  const nextState = { ...state, autoLabel, label }
+  return {
+    state: nextState,
+    changed: nextState.autoLabel !== state.autoLabel || nextState.label !== state.label,
+    labelChanged: nextState.label !== state.label,
+  }
+}
+
+export function restoreAutomaticTerminalTitle(state: TerminalTitleState): TerminalTitleTransition {
+  if (!state.pinned) return { state, changed: false, labelChanged: false }
+  const label = state.autoLabel || state.fallbackLabel
+  return {
+    state: { ...state, label, pinned: false },
+    changed: true,
+    labelChanged: label !== state.label,
+  }
+}
+
+export function applyServerTerminalTitle(
+  state: TerminalTitleState,
+  update: { label: string; source?: SessionLabelSource },
+): ServerTerminalTitleTransition {
+  const label = sanitizeTerminalTitle(update.label)
+  if (!label) {
+    return { state, changed: false, labelChanged: false, syncManual: false }
+  }
+
+  if (update.source === 'auto') {
+    if (state.pinned) {
+      const nextState = { ...state, autoLabel: label }
+      return {
+        state: nextState,
+        changed: nextState.autoLabel !== state.autoLabel,
+        labelChanged: false,
+        syncManual: true,
+      }
+    }
+    const nextState = { ...state, autoLabel: label, label }
+    return {
+      state: nextState,
+      changed: nextState.autoLabel !== state.autoLabel || nextState.label !== state.label,
+      labelChanged: nextState.label !== state.label,
+      syncManual: false,
+    }
+  }
+
+  const pinned = update.source === 'manual' ? true : state.pinned
+  const nextState = { ...state, label, pinned }
+  return {
+    state: nextState,
+    changed: nextState.label !== state.label || nextState.pinned !== state.pinned,
+    labelChanged: nextState.label !== state.label,
+    syncManual: false,
+  }
 }

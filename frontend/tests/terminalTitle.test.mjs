@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  applyAutomaticTerminalTitle,
+  applyServerTerminalTitle,
   DEFAULT_TERMINAL_TITLE_DISPLAY_LENGTH,
   MAX_TERMINAL_TITLE_DISPLAY_LENGTH,
   MIN_TERMINAL_TITLE_DISPLAY_LENGTH,
@@ -8,6 +10,7 @@ import {
   isDefaultTerminalLabel,
   limitTerminalTitleDisplay,
   normalizeTerminalTitleDisplayLength,
+  restoreAutomaticTerminalTitle,
   restoreSavedTermTitle,
   sanitizeTerminalTitle,
   splitGraphemes,
@@ -65,6 +68,82 @@ test('saved automatic and pinned title state survives reload', () => {
     }, 1),
     { label: '手动名称', fallbackLabel: '终端 2', autoLabel: 'Codex 与 myserver', pinned: true },
   )
+})
+
+test('OSC titles update automatic terminals and respect manual overrides', () => {
+  const initial = {
+    label: '终端 1',
+    fallbackLabel: '终端 1',
+    autoLabel: '',
+    pinned: false,
+  }
+  const automatic = applyAutomaticTerminalTitle(initial, ' \tCodex\n项目\u0007 ')
+  assert.deepEqual(automatic.state, {
+    label: 'Codex 项目',
+    fallbackLabel: '终端 1',
+    autoLabel: 'Codex 项目',
+    pinned: false,
+  })
+  assert.equal(automatic.labelChanged, true)
+
+  const manual = { ...automatic.state, label: '手动名称', pinned: true }
+  const ignored = applyAutomaticTerminalTitle(manual, '⠋ myserver')
+  assert.equal(ignored.state.label, '手动名称')
+  assert.equal(ignored.state.autoLabel, '⠋ myserver')
+  assert.equal(ignored.state.pinned, true)
+  assert.equal(ignored.labelChanged, false)
+
+  const restored = restoreAutomaticTerminalTitle(ignored.state)
+  assert.equal(restored.state.pinned, false)
+  assert.equal(restored.state.label, '⠋ myserver')
+
+  const next = applyAutomaticTerminalTitle(restored.state, '新标题')
+  assert.equal(next.state.label, '新标题')
+  assert.equal(next.state.autoLabel, '新标题')
+  assert.equal(next.state.pinned, false)
+})
+
+test('repeated OSC titles repair a display label overwritten by a stale server value', () => {
+  const state = {
+    label: '旧名称',
+    fallbackLabel: '终端 1',
+    autoLabel: 'Codex',
+    pinned: false,
+  }
+  const transition = applyAutomaticTerminalTitle(state, 'Codex')
+  assert.equal(transition.state.label, 'Codex')
+  assert.equal(transition.labelChanged, true)
+})
+
+test('server title sources distinguish automatic confirmation from manual renames', () => {
+  const automatic = {
+    label: 'Codex',
+    fallbackLabel: '终端 1',
+    autoLabel: 'Codex',
+    pinned: false,
+  }
+  const confirmed = applyServerTerminalTitle(automatic, { label: 'Codex', source: 'auto' })
+  assert.equal(confirmed.state.label, 'Codex')
+  assert.equal(confirmed.state.pinned, false)
+  assert.equal(confirmed.changed, false)
+
+  const syncedAuto = applyServerTerminalTitle(automatic, { label: '新自动标题', source: 'auto' })
+  assert.equal(syncedAuto.state.label, '新自动标题')
+  assert.equal(syncedAuto.state.autoLabel, '新自动标题')
+  assert.equal(syncedAuto.state.pinned, false)
+
+  const manual = applyServerTerminalTitle(automatic, { label: '手动名称', source: 'manual' })
+  assert.equal(manual.state.label, '手动名称')
+  assert.equal(manual.state.pinned, true)
+
+  const autoWhilePinned = applyServerTerminalTitle(manual.state, {
+    label: '后台自动标题',
+    source: 'auto',
+  })
+  assert.equal(autoWhilePinned.state.label, '手动名称')
+  assert.equal(autoWhilePinned.state.autoLabel, '后台自动标题')
+  assert.equal(autoWhilePinned.state.pinned, true)
+  assert.equal(autoWhilePinned.syncManual, true)
 })
 
 test('terminal list titles count grapheme clusters instead of UTF-16 units', () => {

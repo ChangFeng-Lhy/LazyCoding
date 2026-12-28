@@ -9,6 +9,7 @@ import {
   sessionLifecycleRecords,
 } from '../src/sessionLifecycle.ts'
 import { planLocalSessionSync } from '../src/localSessionMerge.ts'
+import { applyServerTerminalTitle } from '../src/terminalTitle.ts'
 
 const session = (id, label = `终端 #${id}`, revision = 1, extra = {}) => ({
   id,
@@ -134,6 +135,14 @@ test('message parser rejects malformed lifecycle payloads', () => {
     parseSessionLifecycleMessage({ type: 'session_removed', epoch: 'e', revision: 3, sessionId: 4 }),
     { type: 'session_removed', epoch: 'e', revision: 3, sessionId: 4 },
   )
+  const parsed = parseSessionLifecycleMessage({
+    type: 'session_upsert',
+    epoch: 'e',
+    revision: 2,
+    session: session(1, '手动名称', 2, { labelSource: 'manual' }),
+  })
+  assert.equal(parsed?.type, 'session_upsert')
+  assert.equal(parsed.session.labelSource, 'manual')
 })
 
 const localTerm = (overrides = {}) => ({
@@ -266,4 +275,159 @@ test('a fresh /ws ready revision cannot be removed or downgraded by an older sna
     key: 'local-1',
     reason: 'ended',
   }])
+})
+
+test('stale snapshots cannot overwrite or pin a local automatic title', () => {
+  const path = '/home/me/myserver'
+  const terms = {
+    [path]: [{
+      key: 'auto-1',
+      path,
+      label: 'Codex 项目',
+      id: 7,
+      serverRevision: 1,
+      pendingLabel: 'Codex 项目',
+    }],
+  }
+  const sameRevision = planLocalSessionSync(
+    terms,
+    [path],
+    [session(7, '终端 #7', 1, { labelSource: 'auto' })],
+    true,
+    1,
+  )
+  assert.equal(sameRevision.updates.length, 0)
+  assert.equal(sameRevision.revisions.length, 0)
+
+  const pendingHigherRevision = planLocalSessionSync(
+    terms,
+    [path],
+    [session(7, '终端 #7', 2, { labelSource: 'auto' })],
+    true,
+    2,
+  )
+  assert.equal(pendingHigherRevision.updates.length, 0)
+  assert.deepEqual(pendingHigherRevision.revisions, [{
+    path,
+    key: 'auto-1',
+    revision: 2,
+  }])
+
+  const legacySnapshot = planLocalSessionSync(
+    {
+      [path]: [{
+        key: 'auto-1',
+        path,
+        label: 'Codex 项目',
+        autoLabel: 'Codex 项目',
+        pinned: false,
+        id: 7,
+        serverRevision: 1,
+      }],
+    },
+    [path],
+    [session(7, '终端 #7', 2)],
+    true,
+    2,
+  )
+  assert.equal(legacySnapshot.updates.length, 0)
+  assert.deepEqual(legacySnapshot.revisions, [{ path, key: 'auto-1', revision: 2 }])
+})
+
+test('server confirmation of the same automatic title advances revision without rollback', () => {
+  const path = '/home/me/myserver'
+  const plan = planLocalSessionSync(
+    {
+      [path]: [{
+        key: 'auto-1',
+        path,
+        label: 'Codex 项目',
+        id: 7,
+        serverRevision: 1,
+      }],
+    },
+    [path],
+    [session(7, 'Codex 项目', 2, { labelSource: 'auto' })],
+    true,
+    2,
+  )
+  assert.equal(plan.updates.length, 0)
+  assert.deepEqual(plan.revisions, [{ path, key: 'auto-1', revision: 2 }])
+})
+
+test('multi-tab name sync preserves automatic state and propagates explicit manual state', () => {
+  const path = '/home/me/myserver'
+  const automaticTerm = {
+    key: 'auto-1',
+    path,
+    label: '旧自动标题',
+    autoLabel: '旧自动标题',
+    fallbackLabel: '终端 1',
+    pinned: false,
+    id: 7,
+    serverRevision: 1,
+  }
+  const automaticPlan = planLocalSessionSync(
+    { [path]: [automaticTerm] },
+    [path],
+    [session(7, '新自动标题', 2, { labelSource: 'auto' })],
+    true,
+    2,
+  )
+  assert.deepEqual(automaticPlan.updates, [{
+    path,
+    key: 'auto-1',
+    label: '新自动标题',
+    revision: 2,
+    source: 'auto',
+  }])
+  const automaticTransition = applyServerTerminalTitle(automaticTerm, automaticPlan.updates[0])
+  assert.equal(automaticTransition.state.label, '新自动标题')
+  assert.equal(automaticTransition.state.pinned, false)
+
+  const manualPlan = planLocalSessionSync(
+    { [path]: [automaticTerm] },
+    [path],
+    [session(7, '手动名称', 3, { labelSource: 'manual' })],
+    true,
+    3,
+  )
+  assert.deepEqual(manualPlan.updates, [{
+    path,
+    key: 'auto-1',
+    label: '手动名称',
+    revision: 3,
+    source: 'manual',
+  }])
+  const manualTransition = applyServerTerminalTitle(automaticTerm, manualPlan.updates[0])
+  assert.equal(manualTransition.state.label, '手动名称')
+  assert.equal(manualTransition.state.pinned, true)
+
+  const sameLabelManualPlan = planLocalSessionSync(
+    {
+      [path]: [{
+        ...automaticTerm,
+        label: '手动名称',
+        autoLabel: '手动名称',
+        pinned: false,
+        serverRevision: 3,
+      }],
+    },
+    [path],
+    [session(7, '手动名称', 4, { labelSource: 'manual' })],
+    true,
+    4,
+  )
+  assert.deepEqual(sameLabelManualPlan.updates, [{
+    path,
+    key: 'auto-1',
+    label: '手动名称',
+    revision: 4,
+    source: 'manual',
+  }])
+  const sameLabelManualTransition = applyServerTerminalTitle(
+    { ...automaticTerm, label: '手动名称', autoLabel: '手动名称', pinned: false },
+    sameLabelManualPlan.updates[0],
+  )
+  assert.equal(sameLabelManualTransition.state.pinned, true)
 })

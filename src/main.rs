@@ -46,7 +46,7 @@ use url::Url;
 use crate::{
     pairing::{ClientRole, PairError, PairingManager, generate_pin},
     public_access::PublicAccessConfig,
-    session::{SessionManager, ShellSpec},
+    session::{SessionLabelSource, SessionManager, ShellSpec},
     state::{AppState, EndpointKind, OpenProject, Runtime, RuntimeConfig, Transport},
     tls::TlsMaterial,
     ws::{session_events_handler, websocket_handler},
@@ -124,6 +124,8 @@ struct SessionNameRequest {
     #[serde(rename = "sessionId")]
     session_id: u64,
     label: String,
+    #[serde(rename = "labelSource", default)]
+    label_source: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -808,12 +810,27 @@ async fn update_local_session_name(
     let Some(label) = sanitize_session_label(&request.label) else {
         return Err(api_error(StatusCode::BAD_REQUEST, "终端名称不能为空"));
     };
-    let Some(session) = state.sessions.update_label(request.session_id, label) else {
+    let label_source = match request.label_source.as_deref() {
+        Some("auto") => SessionLabelSource::Auto,
+        Some("manual") | None => SessionLabelSource::Manual,
+        Some(_) => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "终端名称来源只能是 auto 或 manual",
+            ));
+        }
+    };
+    let Some(session) =
+        state
+            .sessions
+            .update_label_with_source(request.session_id, label, label_source)
+    else {
         return Err(api_error(StatusCode::NOT_FOUND, "终端不存在或已结束"));
     };
     Ok(Json(json!({
         "sessionId": session.id,
         "label": session.label,
+        "labelSource": session.label_source.as_str(),
         "revision": session.revision,
     })))
 }
@@ -1068,6 +1085,7 @@ async fn remote_sessions(
             json!({
                 "id": session.id,
                 "label": session.label,
+                "labelSource": session.label_source.as_str(),
                 "directory": project_display_name(&session.cwd, &state.home),
                 "projectPath": session.cwd.to_string_lossy(),
                 "status": "online",
@@ -3984,6 +4002,7 @@ mod tests {
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["sessionId"], session_id);
         assert_eq!(value["label"], "Codex 任务");
+        assert_eq!(value["labelSource"], "manual");
 
         let remote_state = AppState {
             runtime: Arc::clone(&context.state.runtime),
@@ -4010,6 +4029,7 @@ mod tests {
             .unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["sessions"][0]["label"], "Codex 任务");
+        assert_eq!(value["sessions"][0]["labelSource"], "manual");
 
         let remote_token_app = build_router(context.state.clone());
         let response = remote_token_app
