@@ -6,6 +6,253 @@ export const HOVER_CARD_VIEWPORT_MARGIN_PX = 8
 export const HOVER_CARD_GAP_PX = 8
 export const HOVER_CARD_MIN_HEIGHT_PX = 72
 
+
+export type CommitHoverTarget = {
+  commit: TimelineCommit
+  anchor: HTMLElement
+}
+
+export type CommitHoverScheduler = {
+  setTimeout(task: () => void, delayMs: number): unknown
+  clearTimeout(handle: unknown): void
+  requestFrame(task: () => void): unknown
+  cancelFrame(handle: unknown): void
+}
+
+export type CommitHoverControllerOptions = {
+  onShow(target: CommitHoverTarget): void
+  onHide(): void
+  scheduler?: CommitHoverScheduler
+  openDelayMs?: number
+  closeDelayMs?: number
+}
+
+export type CommitHoverController = {
+  enter(commit: TimelineCommit, anchor: HTMLElement): void
+  leave(anchor: HTMLElement): void
+  focus(commit: TimelineCommit, anchor: HTMLElement): void
+  blur(anchor: HTMLElement): void
+  cardEnter(): void
+  cardLeave(): void
+  dismiss(): void
+  dispose(): void
+}
+
+const defaultCommitHoverScheduler: CommitHoverScheduler = {
+  setTimeout(task, delayMs) {
+    return setTimeout(task, delayMs)
+  },
+  clearTimeout(handle) {
+    clearTimeout(handle as ReturnType<typeof setTimeout>)
+  },
+  requestFrame(task) {
+    if (
+      typeof window !== 'undefined'
+      && typeof window.requestAnimationFrame === 'function'
+      && typeof window.cancelAnimationFrame === 'function'
+    ) {
+      return window.requestAnimationFrame(() => task())
+    }
+    return setTimeout(task, 16)
+  },
+  cancelFrame(handle) {
+    if (
+      typeof window !== 'undefined'
+      && typeof window.requestAnimationFrame === 'function'
+      && typeof window.cancelAnimationFrame === 'function'
+    ) {
+      window.cancelAnimationFrame(handle as number)
+      return
+    }
+    clearTimeout(handle as ReturnType<typeof setTimeout>)
+  },
+}
+
+/**
+ * 提交图 hover 状态机。
+ *
+ * 首次打开保留意图延迟，过滤快速扫过；卡片已经打开后，换行只合并到下一帧并
+ * 展示该帧最新目标，避免鼠标快速移动时旧卡片持续停留或逐行重绘。
+ */
+export function createCommitHoverController(
+  options: CommitHoverControllerOptions,
+): CommitHoverController {
+  const scheduler = options.scheduler ?? defaultCommitHoverScheduler
+  const openDelayMs = options.openDelayMs ?? HOVER_CARD_OPEN_DELAY_MS
+  const closeDelayMs = options.closeDelayMs ?? HOVER_CARD_CLOSE_DELAY_MS
+  let active: CommitHoverTarget | null = null
+  let hoverAnchor: HTMLElement | null = null
+  let focusAnchor: HTMLElement | null = null
+  let cardHovered = false
+  let openTimer: unknown
+  let closeTimer: unknown
+  let frame: unknown
+  let pending: CommitHoverTarget | null = null
+  let disposed = false
+
+  function clearOpenTimer() {
+    if (openTimer === undefined) return
+    scheduler.clearTimeout(openTimer)
+    openTimer = undefined
+  }
+
+  function clearCloseTimer() {
+    if (closeTimer === undefined) return
+    scheduler.clearTimeout(closeTimer)
+    closeTimer = undefined
+  }
+
+  function cancelFrame() {
+    if (frame !== undefined) {
+      scheduler.cancelFrame(frame)
+      frame = undefined
+    }
+    pending = null
+  }
+
+  function sameTarget(left: CommitHoverTarget, right: CommitHoverTarget) {
+    return left.commit.hash === right.commit.hash && left.anchor === right.anchor
+  }
+
+  function show(target: CommitHoverTarget) {
+    if (disposed || !target.anchor.isConnected) return
+    clearCloseTimer()
+    active = target
+    options.onShow(target)
+  }
+
+  function shouldKeepOpen() {
+    return cardHovered
+      || (focusAnchor !== null && active !== null && focusAnchor === active.anchor)
+      || (hoverAnchor !== null && active !== null && hoverAnchor === active.anchor)
+  }
+
+  function scheduleClose() {
+    clearOpenTimer()
+    clearCloseTimer()
+    if (active === null) {
+      pending = null
+      return
+    }
+    closeTimer = scheduler.setTimeout(() => {
+      closeTimer = undefined
+      if (shouldKeepOpen()) return
+      cancelFrame()
+      if (active !== null) {
+        active = null
+        options.onHide()
+      }
+    }, closeDelayMs)
+  }
+
+  function runFrame() {
+    frame = undefined
+    const target = pending
+    pending = null
+    if (!target || !target.anchor.isConnected) return
+    if (hoverAnchor !== target.anchor && !cardHovered) return
+    if (active !== null && sameTarget(active, target)) return
+    show(target)
+  }
+
+  function scheduleFrame(target: CommitHoverTarget) {
+    pending = target
+    if (frame !== undefined) return
+    frame = scheduler.requestFrame(runFrame)
+  }
+
+  function enter(commit: TimelineCommit, anchor: HTMLElement) {
+    if (disposed || !anchor.isConnected) return
+    hoverAnchor = anchor
+    const target = { commit, anchor }
+    if (active !== null && sameTarget(active, target)) {
+      clearOpenTimer()
+      clearCloseTimer()
+      cancelFrame()
+      return
+    }
+    clearOpenTimer()
+    clearCloseTimer()
+    if (active !== null) {
+      scheduleFrame(target)
+      return
+    }
+    pending = target
+    openTimer = scheduler.setTimeout(() => {
+      openTimer = undefined
+      const pendingTarget = pending
+      pending = null
+      if (!pendingTarget || !pendingTarget.anchor.isConnected) return
+      if (hoverAnchor !== pendingTarget.anchor && !cardHovered) return
+      show(pendingTarget)
+    }, openDelayMs)
+  }
+
+  function leave(anchor: HTMLElement) {
+    if (disposed) return
+    if (hoverAnchor === anchor) hoverAnchor = null
+    if (hoverAnchor === null) scheduleClose()
+  }
+
+  function focus(commit: TimelineCommit, anchor: HTMLElement) {
+    if (disposed || !anchor.isConnected) return
+    focusAnchor = anchor
+    clearOpenTimer()
+    clearCloseTimer()
+    cancelFrame()
+    const target = { commit, anchor }
+    if (active !== null && sameTarget(active, target)) return
+    show(target)
+  }
+
+  function blur(anchor: HTMLElement) {
+    if (disposed) return
+    if (focusAnchor === anchor) focusAnchor = null
+    if (hoverAnchor === null && !cardHovered) scheduleClose()
+  }
+
+  function cardEnter() {
+    if (disposed) return
+    cardHovered = true
+    clearCloseTimer()
+    if (pending !== null && frame === undefined) scheduleFrame(pending)
+  }
+
+  function cardLeave() {
+    if (disposed) return
+    cardHovered = false
+    if (hoverAnchor === null) scheduleClose()
+  }
+
+  function dismiss() {
+    if (disposed) return
+    clearOpenTimer()
+    clearCloseTimer()
+    cancelFrame()
+    hoverAnchor = null
+    focusAnchor = null
+    cardHovered = false
+    if (active !== null) {
+      active = null
+      options.onHide()
+    }
+  }
+
+  function dispose() {
+    if (disposed) return
+    disposed = true
+    clearOpenTimer()
+    clearCloseTimer()
+    cancelFrame()
+    active = null
+    hoverAnchor = null
+    focusAnchor = null
+    cardHovered = false
+  }
+
+  return { enter, leave, focus, blur, cardEnter, cardLeave, dismiss, dispose }
+}
+
 /**
  * 产品选择：卡片顶部显示 author/author date。
  * 后端同时返回 committer/committer date，切换这里即可改口径。

@@ -48,6 +48,7 @@ const authorInitial = computed(() => {
 let positionFrame = 0
 let anchorObserver: ResizeObserver | undefined
 let copyResetTimer: ReturnType<typeof setTimeout> | undefined
+let disposed = false
 
 function clearCopyResetTimer() {
   if (copyResetTimer !== undefined) {
@@ -59,12 +60,14 @@ function clearCopyResetTimer() {
 async function copyFullOid(event: MouseEvent) {
   event.preventDefault()
   event.stopPropagation()
+  const fullOid = hashes.value.full
   let copied = false
   try {
-    copied = await copyText(hashes.value.full)
+    copied = await copyText(fullOid)
   } catch {
     copied = false
   }
+  if (disposed || hashes.value.full !== fullOid) return
   copyState.value = copied ? 'copied' : 'failed'
   clearCopyResetTimer()
   copyResetTimer = setTimeout(() => {
@@ -74,7 +77,11 @@ async function copyFullOid(event: MouseEvent) {
 }
 
 function measureAndPosition() {
-  positionFrame = 0
+  if (positionFrame) {
+    window.cancelAnimationFrame(positionFrame)
+    positionFrame = 0
+  }
+  if (disposed) return
   const card = cardRef.value
   const anchor = props.anchor
   if (!card || !anchor || !anchor.isConnected) return
@@ -123,8 +130,15 @@ function measureAndPosition() {
 }
 
 function schedulePosition() {
-  if (positionFrame) return
+  if (disposed || positionFrame) return
   positionFrame = window.requestAnimationFrame(measureAndPosition)
+}
+
+function observeAnchor(anchor: HTMLElement | null) {
+  anchorObserver?.disconnect()
+  if (!anchor || typeof ResizeObserver === 'undefined') return
+  anchorObserver ??= new ResizeObserver(schedulePosition)
+  anchorObserver.observe(anchor)
 }
 
 function onViewportScroll(event: Event) {
@@ -135,11 +149,9 @@ function onViewportScroll(event: Event) {
 
 onMounted(async () => {
   await nextTick()
+  if (disposed) return
   measureAndPosition()
-  if (cardRef.value && typeof ResizeObserver !== 'undefined') {
-    anchorObserver = new ResizeObserver(schedulePosition)
-    anchorObserver.observe(props.anchor)
-  }
+  observeAnchor(props.anchor)
   window.addEventListener('resize', schedulePosition)
   window.addEventListener('scroll', onViewportScroll, true)
   window.visualViewport?.addEventListener('resize', schedulePosition)
@@ -147,12 +159,31 @@ onMounted(async () => {
   void document.fonts?.ready.then(schedulePosition)
 })
 
+watch(
+  () => [props.commit, props.anchor] as const,
+  async ([commit], previous) => {
+    const previousCommit = previous?.[0]
+    if (previousCommit && previousCommit.hash !== commit.hash) {
+      clearCopyResetTimer()
+      copyState.value = 'idle'
+      await nextTick()
+      if (disposed) return
+      const body = cardRef.value?.querySelector<HTMLElement>('.commit-card-body')
+      if (body) body.scrollTop = 0
+    }
+    observeAnchor(props.anchor)
+    measureAndPosition()
+  },
+  { flush: 'post' },
+)
+
 watch(copyState, async () => {
   await nextTick()
   schedulePosition()
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   if (positionFrame) window.cancelAnimationFrame(positionFrame)
   clearCopyResetTimer()
   anchorObserver?.disconnect()

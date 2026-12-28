@@ -1,11 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import CommitHoverCard from './CommitHoverCard.vue'
 import FileIcon from './FileIcon.vue'
 import { createBurstScheduler } from '../burstScheduler'
 import {
-  HOVER_CARD_CLOSE_DELAY_MS,
-  HOVER_CARD_OPEN_DELAY_MS,
+  createCommitHoverController,
   nextCommitTooltipId,
 } from '../commitHoverCard'
 import type {
@@ -49,13 +48,18 @@ const emit = defineEmits<{
 const listRef = ref<HTMLDivElement | null>(null)
 const loadMoreScheduler = createBurstScheduler(HISTORY_SCROLL_LOAD_DELAY_MS)
 const tooltipId = nextCommitTooltipId()
-const activeCommit = ref<TimelineCommit | null>(null)
-const activeAnchor = ref<HTMLElement | null>(null)
-let hoverAnchor: HTMLElement | null = null
-let focusVisibleAnchor: HTMLElement | null = null
-let cardHovered = false
-let openTimer: ReturnType<typeof setTimeout> | undefined
-let closeTimer: ReturnType<typeof setTimeout> | undefined
+const activeCommit = shallowRef<TimelineCommit | null>(null)
+const activeAnchor = shallowRef<HTMLElement | null>(null)
+const hoverController = createCommitHoverController({
+  onShow(target) {
+    activeCommit.value = target.commit
+    activeAnchor.value = target.anchor
+  },
+  onHide() {
+    activeCommit.value = null
+    activeAnchor.value = null
+  },
+})
 
 function maybeLoadMore() {
   const list = listRef.value
@@ -145,104 +149,38 @@ function detailFiles(hash: string): CommitFile[] {
   return props.details[hash]?.data?.files ?? []
 }
 
-function clearOpenTimer() {
-  if (openTimer !== undefined) {
-    clearTimeout(openTimer)
-    openTimer = undefined
-  }
-}
-
-function clearCloseTimer() {
-  if (closeTimer !== undefined) {
-    clearTimeout(closeTimer)
-    closeTimer = undefined
-  }
-}
-
-function showTooltip(commit: TimelineCommit, anchor: HTMLElement) {
-  clearCloseTimer()
-  activeCommit.value = commit
-  activeAnchor.value = anchor
-}
-
-function openTooltip(commit: TimelineCommit, anchor: HTMLElement, immediate = false) {
-  if (!anchor.isConnected) return
-  if (activeCommit.value?.hash === commit.hash && activeAnchor.value === anchor) return
-  clearOpenTimer()
-  clearCloseTimer()
-  if (immediate) {
-    showTooltip(commit, anchor)
-    return
-  }
-  openTimer = setTimeout(() => {
-    openTimer = undefined
-    showTooltip(commit, anchor)
-  }, HOVER_CARD_OPEN_DELAY_MS)
-}
-
 function closeTooltipNow() {
-  clearOpenTimer()
-  clearCloseTimer()
-  cardHovered = false
-  hoverAnchor = null
-  focusVisibleAnchor = null
-  activeCommit.value = null
-  activeAnchor.value = null
-}
-
-function shouldKeepTooltipOpen() {
-  return cardHovered
-    || (focusVisibleAnchor !== null && focusVisibleAnchor === activeAnchor.value)
-    || (hoverAnchor !== null && hoverAnchor === activeAnchor.value)
-}
-
-function scheduleClose() {
-  clearOpenTimer()
-  clearCloseTimer()
-  closeTimer = setTimeout(() => {
-    closeTimer = undefined
-    if (!shouldKeepTooltipOpen()) {
-      activeCommit.value = null
-      activeAnchor.value = null
-    }
-  }, HOVER_CARD_CLOSE_DELAY_MS)
+  hoverController.dismiss()
 }
 
 function onCommitPointerEnter(event: PointerEvent, commit: TimelineCommit) {
   // 触摸端不显示 hover card，保留点击展开/文件列表作为降级路径。
   if (event.pointerType !== 'mouse') return
-  const anchor = event.currentTarget as HTMLElement
-  hoverAnchor = anchor
-  openTooltip(commit, anchor)
+  hoverController.enter(commit, event.currentTarget as HTMLElement)
 }
 
 function onCommitPointerLeave(event: PointerEvent) {
   if (event.pointerType !== 'mouse') return
-  if (hoverAnchor === event.currentTarget) hoverAnchor = null
-  scheduleClose()
+  hoverController.leave(event.currentTarget as HTMLElement)
 }
 
 function onCommitFocus(event: FocusEvent, commit: TimelineCommit) {
   const anchor = event.currentTarget as HTMLElement
   // 鼠标点击也会让带 tabindex 的行获得焦点；仅在键盘焦点可见时展示 tooltip。
   if (!anchor.matches(':focus-visible')) return
-  focusVisibleAnchor = anchor
-  openTooltip(commit, anchor, true)
+  hoverController.focus(commit, anchor)
 }
 
 function onCommitBlur(event: FocusEvent) {
-  if (focusVisibleAnchor === event.currentTarget) focusVisibleAnchor = null
-  scheduleClose()
+  hoverController.blur(event.currentTarget as HTMLElement)
 }
 
 function onCardPointerEnter() {
-  cardHovered = true
-  clearCloseTimer()
+  hoverController.cardEnter()
 }
 
 function onCardPointerLeave() {
-  cardHovered = false
-  scheduleClose()
+  hoverController.cardLeave()
 }
 
 function onWindowKeydown(event: KeyboardEvent) {
@@ -271,8 +209,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   loadMoreScheduler.cancel()
-  clearOpenTimer()
-  clearCloseTimer()
+  hoverController.dispose()
   window.removeEventListener('keydown', onWindowKeydown)
 })
 </script>
@@ -413,7 +350,6 @@ onBeforeUnmount(() => {
 
     <CommitHoverCard
       v-if="activeCommit && activeAnchor"
-      :key="activeCommit.hash"
       :commit="activeCommit"
       :anchor="activeAnchor"
       :tooltip-id="tooltipId"

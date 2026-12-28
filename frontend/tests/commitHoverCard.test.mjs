@@ -10,6 +10,7 @@ import {
   commitStatsAriaLabel,
   commitStatsLabel,
   commitFileCountLabel,
+  createCommitHoverController,
   formatCommitDate,
   isAnchorVisible,
   viewportRelativeRect,
@@ -23,6 +24,58 @@ const rect = (left, top, width, height) => ({
   width,
   height,
 })
+
+
+function fakeHoverScheduler() {
+  let nextHandle = 0
+  const timers = new Map()
+  const frames = new Map()
+  return {
+    timers,
+    frames,
+    setTimeout(task, delayMs) {
+      const handle = ++nextHandle
+      timers.set(handle, { task, delayMs })
+      return handle
+    },
+    clearTimeout(handle) {
+      timers.delete(handle)
+    },
+    requestFrame(task) {
+      const handle = ++nextHandle
+      frames.set(handle, task)
+      return handle
+    },
+    cancelFrame(handle) {
+      frames.delete(handle)
+    },
+    fireTimers() {
+      const pending = [...timers.values()]
+      timers.clear()
+      for (const entry of pending) entry.task()
+    },
+    fireFrames() {
+      const pending = [...frames.values()]
+      frames.clear()
+      for (const task of pending) task()
+    },
+  }
+}
+
+function hoverHarness() {
+  const scheduler = fakeHoverScheduler()
+  const shown = []
+  const hidden = []
+  const controller = createCommitHoverController({
+    scheduler,
+    onShow: target => shown.push(target),
+    onHide: () => hidden.push(true),
+  })
+  return { scheduler, shown, hidden, controller }
+}
+
+const hoverAnchor = () => ({ isConnected: true })
+const hoverCommit = hash => ({ hash })
 
 test('commit card uses an explicit author/author-date product choice by default', () => {
   assert.equal(COMMIT_CARD_IDENTITY, 'author')
@@ -224,6 +277,158 @@ test('visual viewport zoom and pan coordinates are converted back to fixed layou
   assert.ok(position.top + viewport.top >= viewport.top + 8)
 })
 
+test('first hover waits for the intent delay before opening', () => {
+  const { scheduler, shown, controller } = hoverHarness()
+  const anchor = hoverAnchor()
+
+  controller.enter(hoverCommit('a'), anchor)
+  assert.equal(shown.length, 0)
+  assert.equal(scheduler.timers.size, 1)
+  assert.equal([...scheduler.timers.values()][0].delayMs, 100)
+
+  scheduler.fireTimers()
+  assert.equal(shown.length, 1)
+  assert.equal(shown[0].commit.hash, 'a')
+  assert.equal(shown[0].anchor, anchor)
+})
+
+test('an open card coalesces rapid row changes into one next-frame update', () => {
+  const { scheduler, shown, controller } = hoverHarness()
+  controller.enter(hoverCommit('a'), hoverAnchor())
+  scheduler.fireTimers()
+
+  const b = hoverAnchor()
+  const c = hoverAnchor()
+  const d = hoverAnchor()
+  controller.enter(hoverCommit('b'), b)
+  controller.enter(hoverCommit('c'), c)
+  controller.enter(hoverCommit('d'), d)
+
+  assert.equal(scheduler.timers.size, 0)
+  assert.equal(scheduler.frames.size, 1)
+  assert.equal(shown.length, 1)
+
+  scheduler.fireFrames()
+  assert.equal(shown.length, 2)
+  assert.equal(shown[1].commit.hash, 'd')
+  assert.equal(shown[1].anchor, d)
+})
+
+test('leaving the previous row after entering a new row does not schedule a close', () => {
+  const { scheduler, shown, controller } = hoverHarness()
+  const a = hoverAnchor()
+  controller.enter(hoverCommit('a'), a)
+  scheduler.fireTimers()
+
+  const b = hoverAnchor()
+  controller.enter(hoverCommit('b'), b)
+  controller.leave(a)
+
+  assert.equal(scheduler.timers.size, 0)
+  scheduler.fireFrames()
+  assert.equal(shown.length, 2)
+  assert.equal(shown[1].commit.hash, 'b')
+})
+
+test('returning to the active row cancels a pending switch', () => {
+  const { scheduler, shown, controller } = hoverHarness()
+  const a = hoverAnchor()
+  controller.enter(hoverCommit('a'), a)
+  scheduler.fireTimers()
+
+  controller.enter(hoverCommit('b'), hoverAnchor())
+  controller.enter(hoverCommit('a'), a)
+
+  assert.equal(scheduler.frames.size, 0)
+  scheduler.fireFrames()
+  assert.equal(shown.length, 1)
+})
+
+test('leaving a pending row before the frame does not show a stale target', () => {
+  const { scheduler, shown, hidden, controller } = hoverHarness()
+  controller.enter(hoverCommit('a'), hoverAnchor())
+  scheduler.fireTimers()
+
+  const b = hoverAnchor()
+  controller.enter(hoverCommit('b'), b)
+  controller.leave(b)
+  scheduler.fireFrames()
+
+  assert.equal(shown.length, 1)
+  assert.equal(hidden.length, 0)
+  assert.equal(scheduler.timers.size, 1)
+
+  scheduler.fireTimers()
+  assert.equal(hidden.length, 1)
+})
+
+test('moving from a pending row into the card applies that row and keeps the card open', () => {
+  const { scheduler, shown, controller } = hoverHarness()
+  controller.enter(hoverCommit('a'), hoverAnchor())
+  scheduler.fireTimers()
+
+  const b = hoverAnchor()
+  controller.enter(hoverCommit('b'), b)
+  controller.leave(b)
+  controller.cardEnter()
+
+  assert.equal(scheduler.timers.size, 0)
+  scheduler.fireFrames()
+  assert.equal(shown.length, 2)
+  assert.equal(shown[1].commit.hash, 'b')
+})
+
+test('re-entering during the close delay switches immediately instead of waiting again', () => {
+  const { scheduler, shown, controller } = hoverHarness()
+  const a = hoverAnchor()
+  controller.enter(hoverCommit('a'), a)
+  scheduler.fireTimers()
+
+  controller.leave(a)
+  assert.equal(scheduler.timers.size, 1)
+
+  const b = hoverAnchor()
+  controller.enter(hoverCommit('b'), b)
+  assert.equal(scheduler.timers.size, 0)
+  assert.equal(scheduler.frames.size, 1)
+
+  scheduler.fireFrames()
+  assert.equal(shown.length, 2)
+  assert.equal(shown[1].commit.hash, 'b')
+})
+
+test('keyboard focus opens immediately, blur closes after the delay, and dispose cancels pending work', () => {
+  const { scheduler, shown, hidden, controller } = hoverHarness()
+  const anchor = hoverAnchor()
+
+  controller.focus(hoverCommit('a'), anchor)
+  assert.equal(shown.length, 1)
+  assert.equal(scheduler.timers.size, 0)
+
+  controller.blur(anchor)
+  assert.equal(scheduler.timers.size, 1)
+  scheduler.fireTimers()
+  assert.equal(hidden.length, 1)
+
+  controller.enter(hoverCommit('b'), hoverAnchor())
+  controller.dispose()
+  assert.equal(scheduler.timers.size, 0)
+  scheduler.fireTimers()
+  assert.equal(shown.length, 1)
+})
+
+test('dismiss closes an open card immediately and cancels pending work', () => {
+  const { scheduler, shown, hidden, controller } = hoverHarness()
+  controller.focus(hoverCommit('a'), hoverAnchor())
+  controller.enter(hoverCommit('b'), hoverAnchor())
+  controller.dismiss()
+
+  assert.equal(shown.length, 1)
+  assert.equal(hidden.length, 1)
+  assert.equal(scheduler.timers.size, 0)
+  assert.equal(scheduler.frames.size, 0)
+})
+
 test('stats labels keep file grammar, line deltas, and binary accessibility explicit', () => {
   const stats = { files: 2, insertions: 2, deletions: 1, binaryFiles: 1 }
   assert.equal(commitStatsLabel(stats), '2 files · +2 -1')
@@ -247,6 +452,8 @@ test('hover card component contract keeps expansion and diff handlers while repl
   assert.match(history, /@focus="onCommitFocus/)
   assert.match(history, /event\.pointerType !== 'mouse'/)
   assert.match(history, /event\.key !== 'Escape'/)
+  assert.match(history, /createCommitHoverController/)
+  assert.doesNotMatch(history, /:key="activeCommit\.hash"/)
   assert.doesNotMatch(history, /commit\/stats/)
   assert.match(card, /<Teleport to="body">/)
   assert.match(card, /role="tooltip"/)
@@ -264,6 +471,8 @@ test('hover card component contract keeps expansion and diff handlers while repl
   assert.doesNotMatch(card, /tabindex=/)
   assert.doesNotMatch(app, /commit\/stats/)
   assert.match(card, /commit-card-full-oid/)
+  assert.match(card, /watch\(\s*\(\) => \[props\.commit, props\.anchor\]/)
+  assert.match(card, /observeAnchor\(props\.anchor\)/)
   assert.match(surfaces, /\.commit-hover-card/)
   assert.match(surfaces, /corner-shape: superellipse\(2\)/)
   assert.match(surfaces, /@include design\.continuous-shape/)
