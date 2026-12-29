@@ -39,6 +39,7 @@ import {
   visibleConnectedDevices,
 } from './lanAccess'
 import { createBurstScheduler, type BurstScheduler } from './burstScheduler'
+import { createNotify } from './notify'
 import {
   applyAutomaticTerminalTitle,
   applyServerTerminalTitle,
@@ -149,6 +150,7 @@ type Term = {
   fit?: FitAddon
   socket?: WebSocket
   status: 'idle' | 'connecting' | 'connected' | 'ended'
+  connectionError?: string
   host?: HTMLDivElement
   observer?: ResizeObserver
   fitScheduler?: BurstScheduler
@@ -208,6 +210,7 @@ type RenameTarget = { path: string; key: string }
 type TermDrag = { path: string; key: string; from: number; insertion: number }
 
 const TOKEN_KEY = 'myserver.session-token'
+const TERMINAL_CONNECTION_FAILURE = '终端连接失败'
 const PROJECTS_KEY = 'myserver.projects'
 const ACTIVE_PATH_KEY = 'myserver.active-path'
 const DEFAULT_PATH_KEY = 'myserver.default-folder'
@@ -326,6 +329,7 @@ const clientDeviceKind = currentDeviceKind()
 const authToken = ref(readSessionToken(sessionStorage))
 const sessionReady = ref(false)
 const sessionError = ref('')
+const { current: toast, notify, dispose: disposeNotify } = createNotify()
 const remoteServiceInfo = ref<RemoteServiceInfo | null>(null)
 const caTrustBusy = ref(false)
 const caTrustMessage = ref('')
@@ -2295,6 +2299,7 @@ async function selectTerm(term: Term) {
   if (term.terminal && term.host) {
     fitTerminal(term)
     term.terminal.focus()
+    if (term.status === 'idle' || term.connectionError) connect(term)
   } else {
     connect(term)
   }
@@ -2345,6 +2350,7 @@ function connect(term: Term) {
   const cwd = term.path
   term.terminal?.reset()
   term.reportedSize = undefined
+  term.connectionError = undefined
   term.status = 'connecting'
   const socket = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`)
   term.socket = socket
@@ -2358,6 +2364,7 @@ function connect(term: Term) {
     deviceKind: clientDeviceKind,
   }))
   socket.onmessage = async event => {
+    if (term.socket !== socket) return
     if (typeof event.data === 'string') {
       const message = JSON.parse(event.data)
       if (message.type === 'ready') {
@@ -2407,8 +2414,17 @@ function connect(term: Term) {
       } else if (message.type === 'ended' || message.type === 'exited') {
         removeTerm(term, false)
       } else if (message.type === 'error') {
+        const wasConnecting = term.status === 'connecting'
         term.status = 'ended'
-        alert(message.message ?? '连接失败')
+        if (wasConnecting) {
+          const reason = typeof message.message === 'string' && message.message
+            ? message.message
+            : TERMINAL_CONNECTION_FAILURE
+          term.connectionError = reason
+          notify(`terminal-connection:server:${reason}`, reason)
+        } else {
+          alert(message.message ?? '连接失败')
+        }
       } else if (message.type === 'auth_failed') {
         term.status = 'ended'
         alert('本机会话已失效，请刷新页面重新连接。')
@@ -2423,9 +2439,16 @@ function connect(term: Term) {
     }
   }
   socket.onclose = () => {
+    if (term.socket !== socket) return
+    term.socket = undefined
     term.reportedSize = undefined
-    if (term.status === 'connected') term.status = 'idle'
-    else if (term.status === 'connecting') term.status = 'idle'
+    // 握手失败也会触发 close。收到服务端错误后状态已结束，无需再提示。
+    if (term.status === 'connecting') {
+      term.status = 'idle'
+      notify('terminal-connection:transport', TERMINAL_CONNECTION_FAILURE)
+    } else if (term.status === 'connected') {
+      term.status = 'idle'
+    }
   }
 }
 
@@ -2956,6 +2979,7 @@ function onKeydown(event: KeyboardEvent) {
 }
 
 function cleanup() {
+  disposeNotify()
   clearInterval(refreshTimer)
   clearInterval(headProbeTimer)
   clearInterval(heartbeatTimer)
@@ -3101,7 +3125,17 @@ refreshTimer = window.setInterval(() => {
       <div class="git-resizer" :class="{ dragging: draggingResizer === 'git' }" title="拖动调整源代码管理宽度" @pointerdown="startGitResize"></div>
     </aside>
       <section class="main-pane"><div class="main-tabs"><button class="main-tab" :class="{active:mainView==='terminal'}" @click="mainView='terminal'"><span>›_</span> 终端</button><button v-if="selection" class="main-tab diff-tab" :class="{active:mainView==='diff'}" @click="mainView='diff'"><span>↔</span><span class="main-tab-name" :title="selection.file.path">{{selection.file.path}}</span><i class="tab-x" @click.stop="closeDiff()">×</i></button><div v-if="mainView==='terminal'" class="terminal-actions"><span class="connection" :class="{online:connected}"><i></i>{{connected?'已连接':'未连接'}}</span><button v-if="selectedTerm" class="end-action" @click="endTerm(selectedTerm!)">结束终端</button></div></div>
-        <div class="terminal-pane" v-show="mainView==='terminal'"><div class="terminal-hosts" :class="{ split: !!activeSplitTermKey }"><div v-for="t in Object.values(terms).flat()" :key="t.key" :ref="el=>t.host=el as HTMLDivElement" class="terminal-host" :class="{ visible: isTermVisible(t), 'primary-pane': activeTerm===t.key }" :style="{ order: activeTerm===t.key ? 0 : 1 }" @focusin="onTerminalFocus(t)" @contextmenu.prevent.stop="openTermMenu($event,t)"></div><div v-if="!currentTerms.length" class="terminal-empty"><span class="prompt">›_</span><h2>从终端开始</h2><p>在 <code>{{activeProject.path}}</code> 中运行 Codex、Git 或其他本机命令。</p><button @click="newTerm">＋ 新建终端</button></div></div><div class="terminal-status"><span><i></i>{{selectedTerm?.status==='connected'?'PTY 已就绪':selectedTerm?.status==='connecting'?'正在连接…':'等待终端'}}</span><span>{{selectedTerm?.label??'无活动终端'}}</span></div></div>
+        <div class="terminal-pane" v-show="mainView==='terminal'">
+          <div class="terminal-hosts" :class="{ split: !!activeSplitTermKey }"><div v-for="t in Object.values(terms).flat()" :key="t.key" :ref="el=>t.host=el as HTMLDivElement" class="terminal-host" :class="{ visible: isTermVisible(t), 'primary-pane': activeTerm===t.key }" :style="{ order: activeTerm===t.key ? 0 : 1 }" @focusin="onTerminalFocus(t)" @contextmenu.prevent.stop="openTermMenu($event,t)"></div><div v-if="!currentTerms.length" class="terminal-empty"><span class="prompt">›_</span><h2>从终端开始</h2><p>在 <code>{{activeProject.path}}</code> 中运行 Codex、Git 或其他本机命令。</p><button @click="newTerm">＋ 新建终端</button></div></div>
+          <div class="terminal-status">
+            <span class="terminal-status-detail">
+              <i></i>
+              <span v-if="selectedTerm?.connectionError" class="terminal-status-error" :title="selectedTerm.connectionError">{{ selectedTerm.connectionError }}</span>
+              <template v-else>{{ selectedTerm?.status === 'connected' ? 'PTY 已就绪' : selectedTerm?.status === 'connecting' ? '正在连接…' : '等待终端' }}</template>
+            </span>
+            <span>{{ selectedTerm?.label ?? '无活动终端' }}</span>
+          </div>
+        </div>
         <DiffPanel v-show="mainView==='diff'" :diff="diffData" :loading="diffLoading" :error="diffError" :title="selection?.commitHash ? selection.file.path : selection?.file.path" :subtitle="selection?.commitHash ? `${selection.commitTitle} · ${selection.commitSubtitle}` : selection?.file.origPath ? `${selection.file.origPath} → ${selection.file.path}` : undefined" @back="closeDiff" @retry="retryDiff" />
       </section>
       <aside class="term-pane">
@@ -3120,7 +3154,8 @@ refreshTimer = window.setInterval(() => {
               role="button"
               tabindex="0"
               :draggable="!(renamingTerm?.path===t.path && renamingTerm?.key===t.key)"
-              :aria-label="`${t.label}，${terminalStatusText(t.status)}，第 ${index+1} 个终端`"
+              :aria-label="`${t.label}，${t.connectionError ?? terminalStatusText(t.status)}，第 ${index+1} 个终端`"
+              :title="t.connectionError"
               :data-term-key="t.key"
               aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
               @click="selectTerm(t)"
@@ -3462,6 +3497,9 @@ refreshTimer = window.setInterval(() => {
       </section>
     </div>
   </main>
+  <div class="toast-host" role="status" aria-live="polite" aria-atomic="true">
+    <div v-if="toast" class="toast-message">{{ toast.message }}</div>
+  </div>
   <Teleport to="body">
     <template v-if="termMenu">
       <div class="terminal-context-backdrop" @pointerdown="closeTermMenu" @contextmenu.prevent="closeTermMenu"></div>
@@ -3479,3 +3517,48 @@ refreshTimer = window.setInterval(() => {
     </template>
   </Teleport>
 </template>
+
+<style scoped>
+.toast-host {
+  position: fixed;
+  z-index: 96;
+  inset-block-start: max(16px, env(safe-area-inset-top));
+  inset-inline: 0;
+  margin-inline: auto;
+  inline-size: fit-content;
+  max-inline-size: min(440px, calc(100% - 32px));
+  pointer-events: none;
+}
+
+.toast-message {
+  padding: 9px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 4px 14px #0006;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.terminal-status-detail {
+  min-inline-size: 0;
+}
+
+.terminal-status-error {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .toast-message {
+    animation: toast-appear 120ms ease-out;
+  }
+
+  @keyframes toast-appear {
+    from { opacity: .65; }
+  }
+}
+</style>

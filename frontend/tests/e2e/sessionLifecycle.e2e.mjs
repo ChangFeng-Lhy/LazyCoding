@@ -260,6 +260,159 @@ const trackWebSocketsScript = `(() => {
   window.WebSocket = tracked
 })()`
 
+function installTerminalFailureProbe() {
+  const probe = window.__terminalFailureProbe = { modes: [], sockets: [], alerts: 0 }
+  const nativeAlert = window.alert
+  window.alert = message => {
+    probe.alerts += 1
+    return nativeAlert.call(window, message)
+  }
+  window.WebSocket = new Proxy(window.WebSocket, {
+    construct(target, [url, ...protocols]) {
+      const mode = new URL(url).pathname === '/ws' ? probe.modes.shift() : undefined
+      // A real failed WebSocket upgrade. The home page responds with HTTP.
+      const socket = new target(mode === 'handshake' ? new URL('/', url) : url, ...protocols)
+      if (!mode) return socket
+      const trace = []
+      probe.sockets.push(trace)
+      socket.addEventListener('open', () => trace.push('open'))
+      socket.addEventListener('error', () => trace.push('error'))
+      socket.addEventListener('close', event => trace.push(`close:${event.code}:${event.wasClean}`))
+      socket.addEventListener('message', event => {
+        if (typeof event.data === 'string') trace.push(`message:${JSON.parse(event.data).type}`)
+      })
+      if (mode === 'missing-directory') {
+        const send = socket.send.bind(socket)
+        socket.send = data => {
+          const message = JSON.parse(data)
+          if (message.type === 'auth') message.cwd += '/__missing_terminal_failure_e2e_directory__'
+          send(JSON.stringify(message))
+        }
+      }
+      return socket
+    },
+  })
+}
+
+async function checkTerminalConnectionToasts(page) {
+  await page.cdp.send('Page.bringToFront')
+  const dismissDialog = event => {
+    if (JSON.parse(event.data).method === 'Page.javascriptDialogOpening') {
+      void page.cdp.send('Page.handleJavaScriptDialog', { accept: true }).catch(() => {})
+    }
+  }
+  const dialogCount = () => page.cdp.events.filter(event => event.method === 'Page.javascriptDialogOpening').length
+  const checks = {}
+  page.cdp.socket.addEventListener('message', dismissDialog)
+  try {
+    for (const [mode, reason, trace] of [
+      ['missing-directory', '项目目录不存在', ['open', 'message:error', 'close:1005:true']],
+      ['handshake', '终端连接失败', ['error', 'close:1006:false']],
+    ]) {
+      const reduceMotion = mode === 'handshake'
+      if (reduceMotion) {
+        await page.cdp.send('Emulation.setEmulatedMedia', {
+          features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
+        })
+      }
+      const hostCount = await evaluate(page, `(() => {
+        const probe = window.__terminalFailureProbe
+        const terminal = document.querySelector('.terminal-host.visible .xterm-helper-textarea')
+        terminal.focus()
+        probe.samples = []
+        probe.sockets = []
+        probe.lostFocus = 0
+        const onBlur = () => { probe.lostFocus += 1 }
+        terminal.addEventListener('blur', onBlur)
+        window.addEventListener('blur', onBlur)
+        const observer = new MutationObserver(() => {
+          const visible = Array.from(document.querySelectorAll('.toast-message'))
+            .filter(node => node.getClientRects().length > 0 && getComputedStyle(node).visibility === 'visible')
+          probe.samples.push({
+            at: performance.now(),
+            count: visible.length,
+            message: visible[0]?.textContent,
+            focused: terminal === document.activeElement && document.hasFocus(),
+            animation: visible[0] && getComputedStyle(visible[0]).animationName,
+          })
+        })
+        probe.stop = () => {
+          observer.disconnect()
+          terminal.removeEventListener('blur', onBlur)
+          window.removeEventListener('blur', onBlur)
+        }
+        const hosts = document.querySelectorAll('.toast-host')
+        if (hosts.length === 1) observer.observe(hosts[0], { childList: true, subtree: true, characterData: true })
+        const selected = document.querySelector('.term-item.selected')
+        const add = document.querySelector('.add-term')
+        probe.modes.push(${JSON.stringify(mode)}, ${JSON.stringify(mode)})
+        add.click()
+        add.click()
+        selected.click()
+        return hosts.length
+      })()`)
+      assert.equal(hostCount, 1, '应用只应挂载一个 toast host')
+      await waitFor(page, `window.__terminalFailureProbe.sockets.filter(trace => trace.at(-1)?.startsWith('close:')).length === 2`)
+      assert.equal(await evaluate(page, 'window.__terminalFailureProbe.alerts'), 0)
+      assert.equal(dialogCount(), 0)
+      await waitFor(page, `document.querySelector('#app > .toast-host[role="status"][aria-live="polite"][aria-atomic="true"] > .toast-message')?.textContent === ${JSON.stringify(reason)}`)
+      assert.equal(await evaluate(page, "document.querySelector('.toast-host').tabIndex"), -1)
+      assert.equal(await evaluate(page, "document.querySelector('.toast-message').tabIndex"), -1)
+
+      const text = 'toast-focus-probe'
+      const previousInputCount = await evaluate(page, 'window.__myserverTerminalInputs.length')
+      await page.cdp.send('Input.insertText', { text })
+      await waitFor(page, `window.__myserverTerminalInputs.slice(${previousInputCount}).join('').includes(${JSON.stringify(text)}) && !!document.querySelector('.toast-message')`, 1500)
+      await pressChord(page, 'c', 'KeyC', 67, 2)
+
+      await waitFor(page, `window.__terminalFailureProbe.samples.some(sample => sample.count === 0)`, 3500)
+      const report = await evaluate(page, `(() => {
+        const { samples, sockets, alerts, lostFocus, stop } = window.__terminalFailureProbe
+        stop()
+        return { samples, sockets, alerts, lostFocus }
+      })()`)
+      assert.deepEqual(report.sockets, [trace, trace])
+      assert.equal(report.alerts, 0)
+      assert.equal(dialogCount(), 0)
+      assert.equal(report.lostFocus, 0)
+      assert.ok(report.samples.every(sample => sample.focused))
+      assert.deepEqual(report.samples.map(sample => sample.count), [1, 0])
+      assert.equal(report.samples[0].message, reason)
+      if (reduceMotion) assert.equal(report.samples[0].animation, 'none')
+      const durationMs = report.samples[1].at - report.samples[0].at
+      assert.ok(durationMs >= 1800 && durationMs <= 2400, `toast 可见时长为 ${durationMs}ms`)
+      checks[mode] = {
+        durationMs, alertCalls: report.alerts, dialogs: dialogCount(),
+        maxVisibleToasts: 1, focusStayedInTerminal: true, terminalInputDelivered: true,
+      }
+    }
+
+    const failedKeys = await evaluate(page, `Array.from(document.querySelectorAll('.term-item:not(.selected)'), item => item.dataset.termKey)`)
+    assert.equal(failedKeys.length, 4)
+    assert.equal(await evaluate(page, `document.querySelectorAll('.term-item[title="项目目录不存在"]').length`), 2)
+    for (const key of failedKeys) {
+      await evaluate(page, `document.querySelector(${JSON.stringify(`[data-term-key="${key}"]`)}).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))`)
+      await evaluate(page, `Array.from(document.querySelectorAll('.terminal-context-menu button')).find(button => button.textContent.includes('终止终端')).click()`)
+    }
+    await waitFor(page, `document.querySelectorAll('.term-item').length === 1`)
+    await evaluate(page, `(() => {
+      const socket = window.__trackedWebSockets.find(socket =>
+        new URL(socket.url).pathname === '/ws' && socket.readyState === WebSocket.OPEN)
+      socket.close()
+    })()`)
+    await waitFor(page, `!!document.querySelector('.term-item.selected i.idle')`)
+    assert.equal(await evaluate(page, `document.querySelectorAll('.toast-message').length`), 0)
+    await evaluate(page, `document.querySelector('.term-item.selected').click()`)
+    await waitFor(page, `document.querySelector('.terminal-status')?.textContent?.includes('PTY 已就绪')`)
+    assert.equal(dialogCount(), 0)
+    checks.reselectReconnectedExistingTerminal = true
+    return checks
+  } finally {
+    page.cdp.socket.removeEventListener('message', dismissDialog)
+    await page.cdp.send('Emulation.setEmulatedMedia', { features: [] })
+  }
+}
+
 function readLocalTermsExpression() {
   return `Array.from(document.querySelectorAll('.term-item')).map(item => ({
     key: item.getAttribute('data-term-key'),
@@ -458,7 +611,7 @@ try {
   const localTab1 = await newPage(
     debugPort,
     `http://127.0.0.1:${localPort}/`,
-    { initScripts: [terminalInputRecorder, trackWebSocketsScript, localSeed] },
+    { initScripts: [terminalInputRecorder, trackWebSocketsScript, `(${installTerminalFailureProbe.toString()})()`, localSeed] },
   )
   await waitFor(localTab1, `document.querySelectorAll('.term-item').length === 1`)
   await waitFor(localTab1, `!!sessionStorage.getItem('myserver.session-token')`)
@@ -529,6 +682,7 @@ try {
     assert.equal(await evaluate(localTab1, 'window.__myserverTerminalInputs.length'), inputCount, 'Ctrl+Insert must copy without sending terminal input')
     result.checks.windowsTerminalClipboard = ['Ctrl+V', 'Ctrl+C', 'Ctrl+Insert', 'Shift+Insert']
   }
+  result.checks.terminalConnectionToasts = await checkTerminalConnectionToasts(localTab1)
   await evaluate(localTab1, `(async () => {
     await fetch('/api/local/projects', {
       method: 'POST',
