@@ -89,15 +89,7 @@ pub fn request_host_allowed_with_authority(
         let Some(config) = state.runtime.public.validated_config() else {
             return false;
         };
-        let header_host = headers.get(HOST).and_then(|value| value.to_str().ok());
-        return match (header_host, authority) {
-            (Some(header_host), Some(authority)) => {
-                config.authority_matches(header_host) && config.authority_matches(authority)
-            }
-            (Some(header_host), None) => config.authority_matches(header_host),
-            (None, Some(authority)) => config.authority_matches(authority),
-            (None, None) => false,
-        };
+        return config.request_authority_port(headers, authority).is_some();
     }
     let Some(host) = request_authority(headers, authority) else {
         return false;
@@ -120,8 +112,10 @@ pub fn origin_matches_host_with_authority(
         let Some(config) = state.runtime.public.validated_config() else {
             return false;
         };
-        return config.origin_matches(origin)
-            && request_host_allowed_with_authority(headers, authority, state);
+        let Some(request_port) = config.request_authority_port(headers, authority) else {
+            return false;
+        };
+        return config.origin_matches_port(origin, request_port);
     }
     let Some((origin_host, origin_port, scheme)) = parse_origin(origin) else {
         return false;
@@ -963,28 +957,55 @@ mod tests {
                 enabled: true,
             })
             .unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(HOST, "remote.example:3397".parse().unwrap());
-        assert!(origin_matches_host(
-            "https://remote.example:3397",
-            &headers,
-            &public
-        ));
+        for (host, origin) in [
+            ("remote.example", "https://remote.example"),
+            ("remote.example:443", "https://remote.example:443"),
+            ("remote.example:3397", "https://remote.example:3397"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(HOST, host.parse().unwrap());
+            assert!(
+                origin_matches_host(origin, &headers, &public),
+                "{host} {origin}"
+            );
+            assert!(request_host_allowed(&headers, &public), "{host}");
+        }
+
+        let mut direct_headers = HeaderMap::new();
+        direct_headers.insert(HOST, "remote.example:3397".parse().unwrap());
         assert!(!origin_matches_host(
             "https://attacker.example:3397",
-            &headers,
+            &direct_headers,
             &public
         ));
         assert!(!origin_matches_host(
             "http://remote.example:3397",
-            &headers,
+            &direct_headers,
+            &public
+        ));
+        assert!(!origin_matches_host(
+            "https://remote.example",
+            &direct_headers,
             &public
         ));
         assert!(!request_host_allowed_with_authority(
-            &headers,
+            &direct_headers,
             Some("remote.example:3398"),
             &public
         ));
+
+        let mut proxied_headers = HeaderMap::new();
+        proxied_headers.insert(HOST, "remote.example".parse().unwrap());
+        assert!(!origin_matches_host(
+            "https://remote.example:3397",
+            &proxied_headers,
+            &public
+        ));
+
+        let mut duplicate_host = HeaderMap::new();
+        duplicate_host.append(HOST, "remote.example".parse().unwrap());
+        duplicate_host.append(HOST, "remote.example".parse().unwrap());
+        assert!(!request_host_allowed(&duplicate_host, &public));
     }
 
     #[tokio::test]

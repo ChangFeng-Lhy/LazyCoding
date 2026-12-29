@@ -8,7 +8,7 @@ Lazy Coding 是一个运行在本机的浏览器终端。Rust 服务在项目目
 - 支持本机 shell、终端重连和多标签页会话同步
 - 提供 Git 状态、提交历史和差异查看
 - 可通过局域网连接手机、平板和其他电脑
-- 支持通过固定 `3397` 端口的直接 HTTPS / WSS 入口提供公网远程访问
+- 支持固定 `3397` 端口的公网 HTTPS / WSS 入口，并可由 HTTPS 反向代理在标准 `443` 提供公网远程访问
 - Windows 使用 ConPTY，支持 CMD、Windows PowerShell、PowerShell 7 和 Git Bash
 
 ## 环境要求
@@ -109,7 +109,7 @@ cargo build --release --bins
 
 `MYSERVER_HTTPS=1` 或 `--https` 会为本机工作台启用 HTTPS。`MYSERVER_HTTP=1` 或 `--http` 会让本机和局域网入口使用 HTTP / WS；公网入口始终使用 HTTPS / WSS。
 
-本机工作台只监听 IPv4 回环地址。局域网入口由工作台设置单独启停，默认端口为 `3443`；公网入口由工作台设置单独启停，固定监听 IPv4 `0.0.0.0:3397`。
+本机工作台只监听 IPv4 回环地址。局域网入口由工作台设置单独启停，默认端口为 `3443`；公网入口由工作台设置单独启停，固定监听 IPv4 `0.0.0.0:3397`，也可由同机 HTTPS 反向代理转发这个固定上游。
 
 ## 远程访问
 
@@ -121,9 +121,11 @@ cargo build --release --bins
 
 ### 公网
 
-在工作台设置中只填写公网域名或 IPv4 地址并开启“公网远程访问”。服务会直接监听 IPv4 `0.0.0.0:3397`，使用 HTTPS / WSS 提供 `/remote`、远程静态资源、允许的远程 API、终端 `/ws` 和 session-event `/ws/events`，无需外部反向代理，也没有可配置的端口或代理来源字段。
+在工作台设置中只填写公网域名或 IPv4 地址并开启“公网远程访问”。服务会固定监听 IPv4 `0.0.0.0:3397`，使用 HTTPS / WSS 提供 `/remote`、远程静态资源、允许的远程 API、终端 `/ws` 和 session-event `/ws/events`。设置中没有可配置的端口或代理字段。
 
-公网服务器证书由 myserver 本地 CA 签发，SAN 包含配置的公网域名或 IPv4 地址。远程设备可先打开 `https://<address>:3397/remote`，按浏览器提示继续一次并下载 `/ca.crt`，安装信任 CA 后即可无警告连接。服务只接受 TCP 对端地址作为客户端 IP，不信任 `X-Forwarded-For`。公网入口默认关闭；开启后 12 位一次性配对码显示在本机设置中，5 分钟后过期。关闭入口会立即停止监听、断开公网 WebSocket 并撤销公网令牌。
+配置域名时，界面生成 `https://<domain>/remote`，可由 Nginx 等 HTTPS 反向代理在标准 `443` 转发到固定 `3397` 上游；代理需要保留 `Host`、写入 `X-Real-IP` 并转发 WebSocket Upgrade。IPv4 地址仍生成 `https://<address>:3397/remote`，也可直接访问该固定端口。
+
+公网服务器证书由 myserver 本地 CA 签发，SAN 包含配置的公网域名或 IPv4 地址。直连 `3397` 时，远程设备可先打开 `https://<address>:3397/remote`，按浏览器提示继续一次并下载 `/ca.crt`，安装信任 CA 后即可无警告连接；通过标准 `443` 反向代理访问时，浏览器验证的是反向代理的证书。公网配对限速在直连时使用 TCP 对端地址，只有 TCP 对端为本机回环地址（同机反向代理）时才使用单个 `X-Real-IP`，并且始终忽略 `X-Forwarded-For`。公网入口默认关闭；开启后 12 位一次性配对码显示在本机设置中，5 分钟后过期。关闭入口会立即停止监听、断开公网 WebSocket 并撤销公网令牌。
 
 ## 安全与数据
 

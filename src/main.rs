@@ -904,6 +904,7 @@ fn sanitize_session_label(value: &str) -> Option<String> {
 async fn pair(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(request): Json<PairRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let result = match state.endpoint {
@@ -920,9 +921,10 @@ async fn pair(
             peer.ip(),
         ),
         EndpointKind::Public => {
+            let client_ip = public_client_ip(&headers, peer.ip());
             let result = state
                 .pairing
-                .verify_public_challenge(&request.code, peer.ip());
+                .verify_public_challenge(&request.code, client_ip);
             if !state.public.is_enabled() {
                 state.pairing.revoke_public_access();
                 return Err(api_error(StatusCode::SERVICE_UNAVAILABLE, "公网访问已关闭"));
@@ -1392,10 +1394,9 @@ async fn request_guard(
             return api_error(StatusCode::FORBIDDEN, "无法验证客户端连接").into_response();
         }
 
-        let host_matches = public_request_host_matches(request.headers(), authority, &config);
-        if !host_matches {
+        let Some(request_port) = config.request_authority_port(request.headers(), authority) else {
             return api_error(StatusCode::FORBIDDEN, "请求主机不受允许").into_response();
-        }
+        };
         let path = request.uri().path();
         let origin = single_header(request.headers(), &axum::http::header::ORIGIN);
         if request.headers().contains_key(axum::http::header::ORIGIN) && origin.is_none() {
@@ -1406,7 +1407,7 @@ async fn request_guard(
             || ((path == "/api" || path.starts_with("/api/"))
                 && request.method() != axum::http::Method::GET
                 && request.method() != axum::http::Method::HEAD);
-        if origin.is_some_and(|origin| !config.origin_matches(origin))
+        if origin.is_some_and(|origin| !config.origin_matches_port(origin, request_port))
             || (origin_required && origin.is_none())
         {
             return api_error(StatusCode::FORBIDDEN, "请求来源不受允许").into_response();
@@ -1475,23 +1476,14 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a st
     values.next().is_none().then_some(value)
 }
 
-fn public_request_host_matches(
-    headers: &HeaderMap,
-    authority: Option<&str>,
-    config: &public_access::ValidatedPublicAccess,
-) -> bool {
-    let header_host = single_header(headers, &axum::http::header::HOST);
-    if headers.contains_key(axum::http::header::HOST) && header_host.is_none() {
-        return false;
+fn public_client_ip(headers: &HeaderMap, peer: IpAddr) -> IpAddr {
+    if !peer.is_loopback() {
+        return peer;
     }
-    match (header_host, authority) {
-        (Some(header_host), Some(authority)) => {
-            config.authority_matches(header_host) && config.authority_matches(authority)
-        }
-        (Some(header_host), None) => config.authority_matches(header_host),
-        (None, Some(authority)) => config.authority_matches(authority),
-        (None, None) => false,
-    }
+    let real_ip_header = HeaderName::from_static("x-real-ip");
+    single_header(headers, &real_ip_header)
+        .and_then(|value| value.trim().parse::<IpAddr>().ok())
+        .unwrap_or(peer)
 }
 
 fn public_api_route_allowed(path: &str, method: &axum::http::Method) -> bool {
@@ -3104,7 +3096,12 @@ mod tests {
             .unwrap()
     }
 
-    fn public_pair_request(peer: &str, forwarded_for: &str, code: &str) -> Request<Body> {
+    fn public_pair_request(
+        peer: &str,
+        real_ip: Option<&str>,
+        forwarded_for: &str,
+        code: &str,
+    ) -> Request<Body> {
         let mut request = Request::builder()
             .method(axum::http::Method::POST)
             .uri("/api/pair")
@@ -3114,6 +3111,11 @@ mod tests {
             .header("x-forwarded-for", forwarded_for)
             .body(Body::from(json!({ "code": code }).to_string()))
             .unwrap();
+        if let Some(real_ip) = real_ip {
+            request
+                .headers_mut()
+                .insert("x-real-ip", real_ip.parse().unwrap());
+        }
         request.extensions_mut().insert(ConnectInfo(
             format!("{peer}:50000").parse::<SocketAddr>().unwrap(),
         ));
@@ -3223,19 +3225,25 @@ mod tests {
     async fn public_endpoint_checks_exact_host_origin_and_direct_peer() {
         let context = public_context();
         let app = build_router(context.state.clone());
-        let accepted = app
-            .clone()
-            .oneshot(public_request_with(
-                "/api/pair/info",
-                axum::http::Method::GET,
-                None,
-                Some("remote.example:3397"),
-                Some("https://remote.example:3397"),
-                "203.0.113.20",
-            ))
-            .await
-            .unwrap();
-        assert_eq!(accepted.status(), StatusCode::OK);
+        for (host, origin) in [
+            ("remote.example:3397", "https://remote.example:3397"),
+            ("remote.example", "https://remote.example"),
+            ("remote.example:443", "https://remote.example:443"),
+        ] {
+            let accepted = app
+                .clone()
+                .oneshot(public_request_with(
+                    "/api/pair/info",
+                    axum::http::Method::GET,
+                    None,
+                    Some(host),
+                    Some(origin),
+                    "203.0.113.20",
+                ))
+                .await
+                .unwrap();
+            assert_eq!(accepted.status(), StatusCode::OK, "{host} {origin}");
+        }
 
         let mut mismatched_authority = Request::builder()
             .uri("https://remote.example:3398/api/pair/info")
@@ -3282,6 +3290,13 @@ mod tests {
                 Some("remote.example:3397"),
                 Some("https://remote.example:3398"),
             ),
+            (Some("remote.example:3397"), Some("https://remote.example")),
+            (Some("remote.example"), Some("https://remote.example:3397")),
+            (
+                Some("remote.example:443"),
+                Some("https://remote.example:3397"),
+            ),
+            (Some("remote.example:3397"), Some("https://remote.example/")),
             (Some("remote.example:3397"), Some("null")),
             (Some("remote.example:3397"), Some("")),
         ] {
@@ -3895,7 +3910,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_pairing_limits_direct_tcp_peer_and_ignores_forwarded_headers() {
+    async fn public_pairing_limits_direct_tcp_peer_and_ignores_proxy_headers() {
         let context = public_context();
         let code = context
             .state
@@ -3909,6 +3924,7 @@ mod tests {
                 .clone()
                 .oneshot(public_pair_request(
                     "203.0.113.9",
+                    Some(&format!("10.0.0.{}", index + 1)),
                     &format!("198.51.100.{}", index + 1),
                     "000000000000",
                 ))
@@ -3923,15 +3939,76 @@ mod tests {
         }
         let locked = app
             .clone()
-            .oneshot(public_pair_request("203.0.113.9", "8.8.8.8", &code))
+            .oneshot(public_pair_request(
+                "203.0.113.9",
+                Some("8.8.8.8"),
+                "8.8.8.8",
+                &code,
+            ))
             .await
             .unwrap();
         assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
         let other_peer = app
-            .oneshot(public_pair_request("198.51.100.4", "203.0.113.9", &code))
+            .oneshot(public_pair_request(
+                "198.51.100.4",
+                Some("203.0.113.9"),
+                "203.0.113.9",
+                &code,
+            ))
             .await
             .unwrap();
         assert_eq!(other_peer.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn public_pairing_uses_real_ip_only_for_loopback_proxy_peers() {
+        let context = public_context();
+        let code = context
+            .state
+            .pairing
+            .create_public_challenge()
+            .unwrap()
+            .code;
+        let app = build_router(context.state.clone());
+        for index in 0..5 {
+            let response = app
+                .clone()
+                .oneshot(public_pair_request(
+                    "127.0.0.1",
+                    Some("198.51.100.7"),
+                    &format!("203.0.113.{}", index + 1),
+                    "000000000000",
+                ))
+                .await
+                .unwrap();
+            let expected = if index == 4 {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            assert_eq!(response.status(), expected);
+        }
+        let locked = app
+            .clone()
+            .oneshot(public_pair_request(
+                "127.0.0.1",
+                Some("198.51.100.7"),
+                "8.8.8.8",
+                &code,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+        let other_client = app
+            .oneshot(public_pair_request(
+                "127.0.0.1",
+                Some("198.51.100.8"),
+                "198.51.100.7",
+                &code,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(other_client.status(), StatusCode::OK);
     }
 
     #[tokio::test]

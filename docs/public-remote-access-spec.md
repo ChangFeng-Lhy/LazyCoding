@@ -1,17 +1,17 @@
-# 公网远程访问直连规格
+# 公网远程访问规格
 
 ## 状态与范围
 
 - 日期：2026-12-29。
-- 状态：已实现，按本文的直连公网入口验收。
-- 目标：由 myserver 直接提供公网网页、API、事件和终端转发，复用现有 SessionManager、PTY 与远程终端协议。
-- 公网入口只设置地址和启停状态；监听端口固定为 IPv4 `0.0.0.0:3397`。
+- 状态：已实现，按本文的公网直连入口和标准 HTTPS 反向代理入口验收。
+- 目标：由 myserver 提供公网网页、API、事件和终端转发，复用现有 SessionManager、PTY 与远程终端协议。
+- 公网入口只设置地址和启停状态；监听端口固定为 IPv4 `0.0.0.0:3397`，域名可由同机 HTTPS 反向代理转发到该固定上游。
 
 ## 架构决策
 
-采用直接公网 endpoint。公网监听器绑定 `0.0.0.0:3397`，终止 TLS 后直接挂载现有 Axum 路由，路由状态使用 `EndpointKind::Public`。本机、局域网和公网三个入口共享同一份 session、PTY、配对和授权运行时。
+采用固定公网 endpoint，并允许同机 HTTPS 反向代理转发。公网监听器绑定 `0.0.0.0:3397`，终止 TLS 后直接挂载现有 Axum 路由，路由状态使用 `EndpointKind::Public`。域名场景下，反向代理在标准 `443` 终止浏览器 TLS，再把请求转发到同一个固定 `3397` HTTPS 上游。本机、局域网和公网三个入口共享同一份 session、PTY、配对和授权运行时。
 
-未采用“公网边缘反向代理到独立 loopback upstream”的方案。该方案会再增加一层 HTTP/WebSocket 转发路径、代理生命周期和独立 upstream 端口，同时仍无法由直接 TCP peer 表示真实公网客户端。直接 endpoint 复用现有 router 与停用监听器时的 WebSocket 关闭机制，边界和错误状态更少。
+不增加单独的 loopback upstream 端口、代理生命周期或代理配置字段。反向代理直接复用到固定公网 endpoint，从而复用同一套 router、鉴权与停用监听器时的 WebSocket 关闭机制。
 
 ## 配置与兼容
 
@@ -35,8 +35,9 @@
 
 - 公网监听器始终使用 HTTPS / WSS，不受本机或局域网 `--http` 设置影响。
 - 服务器叶证书继续由 myserver 本地 CA 签发，SAN 包含当前配置的公网域名或 IPv4 地址，并保留当前局域网 IPv4 SAN。
-- 本地 CA 可从 `/ca.crt` 下载。远程页面向浏览器提示证书信任流程，并允许在同一公网入口下载 CA；信任后浏览器可按配置地址和 SAN 验证证书。
-- 公网入口直接绑定 IPv4 wildcard 地址，无需外部反向代理。开启失败时返回明确端口冲突错误，包含固定端口和 `0.0.0.0:<port>` 地址。
+- 直连 `3397` 时，本地 CA 可从 `/ca.crt` 下载。远程页面向浏览器提示证书信任流程，并允许在同一公网入口下载 CA；信任后浏览器可按配置地址和 SAN 验证证书。
+- 域名通过标准 `443` 反向代理访问时，浏览器验证反向代理证书；代理再验证 myserver 本地 CA 签发的上游证书。远程页面在标准 HTTPS 端口不显示下载本机 CA 的提示。
+- 公网入口固定绑定 IPv4 wildcard 地址。开启失败时返回明确端口冲突错误，包含固定端口和 `0.0.0.0:<port>` 地址。
 
 ## 路由边界
 
@@ -59,17 +60,19 @@
 
 ### Host 与 Origin
 
-公网请求的 HTTP authority / `Host` 必须精确匹配 `https://<configured-host>:<fixed-port>` 对应的主机和端口。所有 WebSocket 和修改类 API 要求 exact HTTPS Origin，错误 scheme、错误主机、错误端口、`null`、空值和其他来源均拒绝。HTTP/2 authority 同样检查，不能只依赖 `Host` header。
+公网请求的 HTTP authority / `Host` 必须匹配配置的公网主机。域名入口接受标准 HTTPS 443 形式（省略端口或显式 `:443`），也接受固定端口形式 `:3397`。IPv4 远程链接固定使用 `:3397`。
+
+所有 WebSocket 和修改类 API 要求 HTTPS Origin。`Host` 与 `Origin` 必须使用相同主机和相同端口，不能把 `:443` 与 `:3397` 混用。错误 scheme、错误主机、错误端口、`null`、空值和其他来源均拒绝。HTTP/2 authority 同样检查，不能只依赖 `Host` header。
 
 ### 客户端 IP
 
-公网配对限速的客户端 IP 直接取自 TLS/TCP 连接的 `ConnectInfo<SocketAddr>`。`X-Forwarded-For`、`X-Forwarded-Proto` 或其他转发 header 不参与身份判断，伪造 header 不能绕过按来源 IP 的失败限制。
+公网配对限速在直连时使用 TLS/TCP 连接的 `ConnectInfo<SocketAddr>`。只有该 TCP 对端是本机回环地址时（即同机反向代理），才采用单个 `X-Real-IP` header 作为客户端 IP；缺失、重复或无效时回退到回环地址。`X-Forwarded-For`、`X-Forwarded-Proto` 或其他转发 header 不参与身份判断。非回环直连客户端伪造 `X-Real-IP` 不会影响限速结果。
 
 ### 配对与令牌
 
 - 公网配对使用 12 位数字、5 分钟有效、成功即消费的一次性 challenge。
 - challenge 只在本机工作台显示，可手动重新生成。
-- 失败受按直接客户端 IP 和全局窗口限制；成功签发 32 字节随机 token，并绑定 `EndpointKind::Public` 与 `ClientRole::Remote` 角色。
+- 失败受按客户端 IP 和全局窗口限制；成功签发 32 字节随机 token，并绑定 `EndpointKind::Public` 与 `ClientRole::Remote` 角色。
 - token 只通过受保护请求的 `Authorization` header 或 WebSocket 首条认证消息传递，不进入 URL。
 
 ### PTY 复用与授权
@@ -90,12 +93,13 @@
 | 验证 | 预期结果 |
 | --- | --- |
 | 固定监听 | 开启公网后只绑定 IPv4 `0.0.0.0:3397`；测试覆盖端口时可改用内部环境变量 |
+| 反向代理入口 | 标准 HTTPS 443 的 `Host`/`Origin` 可经反向代理到达固定 `3397` 上游，WebSocket 可升级 |
 | 最小配置 | 持久化、HTTP API 与界面只配置 `address` 和 `enabled`；无代理 CIDR/hop/upstream 字段 |
 | 旧设置加载 | 含 `origin`/`trustedProxyPeers`/`trustedProxyHops` 的旧 JSON 能加载且保留地址 |
 | TLS 身份 | 使用配置域名或 IPv4 作为 SNI 时，本地 CA 链和 SAN 验证通过 |
 | 网页与资源 | HTTPS `/remote`、`/assets/*`、`/fonts/*`、`/favicon.svg` 可用，`/ca.crt` 可下载 |
 | WebSocket 转发 | HTTPS 升级后的 `/ws` 与 `/ws/events` 连接同一 PTY/session 运行时 |
-| Host/Origin | 错误主机、错误端口、错误 scheme、未知 Origin、缺失修改请求 Origin 均被拒绝 |
-| 直连客户端 IP | 变化的转发 header 不改变按 TCP peer 限速结果 |
+| Host/Origin | 443/3397 端口混用、错误主机、错误端口、错误 scheme、未知 Origin、缺失修改请求 Origin 均被拒绝 |
+| 客户端 IP | 非回环直连忽略代理 header；回环反向代理按单个 `X-Real-IP` 限速 |
 | 路由边界 | 公网只开放列出的远程路由，local/public 设置与本机管理 API 保持拒绝 |
 | 停用与冲突 | 关闭立即释放端口、断开 socket 并撤销公网凭据；端口占用返回明确错误 |

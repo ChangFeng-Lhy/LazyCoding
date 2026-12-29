@@ -1,7 +1,10 @@
 use std::net::Ipv4Addr;
 
+use axum::http::{HeaderMap, HeaderName, header::HOST};
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
+
+const STANDARD_HTTPS_PORT: u16 = 443;
 
 /// Persisted public endpoint settings. The listener port is fixed by the runtime.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,7 +81,10 @@ impl PublicAccessConfig {
             None => return Err("公网地址缺少主机名".to_string()),
         };
         let canonical_address = host.text();
-        let origin = format!("https://{canonical_address}:{port}");
+        let origin = match &host {
+            PublicHost::Domain(_) => format!("https://{canonical_address}"),
+            PublicHost::Ipv4(_) => format!("https://{canonical_address}:{port}"),
+        };
 
         Ok(ValidatedPublicAccess {
             address: canonical_address,
@@ -102,24 +108,73 @@ impl ValidatedPublicAccess {
         &self.address
     }
 
-    pub fn authority_matches(&self, authority: &str) -> bool {
-        let Ok(url) = Url::parse(&format!("https://{authority}")) else {
-            return false;
-        };
-        url.username().is_empty()
-            && url.password().is_none()
-            && url.path() == "/"
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && url.host_str().is_some_and(|host| {
-                host.eq_ignore_ascii_case(&self.address)
-                    && url.port_or_known_default() == Some(self.port)
-            })
+    pub fn authority_port(&self, authority: &str) -> Option<u16> {
+        if !is_plain_authority(authority) {
+            return None;
+        }
+        let url = Url::parse(&format!("https://{authority}")).ok()?;
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case(&self.address))
+        {
+            return None;
+        }
+        let port = url.port_or_known_default()?;
+        (port == STANDARD_HTTPS_PORT || port == self.port).then_some(port)
     }
 
-    pub fn origin_matches(&self, origin: &str) -> bool {
-        origin == self.origin
+    pub fn request_authority_port(
+        &self,
+        headers: &HeaderMap,
+        authority: Option<&str>,
+    ) -> Option<u16> {
+        let host_header = single_header(headers, &HOST);
+        if headers.contains_key(HOST) && host_header.is_none() {
+            return None;
+        }
+        let header_port = match host_header {
+            Some(host_header) => Some(self.authority_port(host_header)?),
+            None => None,
+        };
+        let authority_port = match authority {
+            Some(authority) => Some(self.authority_port(authority)?),
+            None => None,
+        };
+        match (header_port, authority_port) {
+            (Some(port), Some(other)) if port == other => Some(port),
+            (Some(port), None) | (None, Some(port)) => Some(port),
+            _ => None,
+        }
     }
+
+    pub fn origin_matches_port(&self, origin: &str, request_port: u16) -> bool {
+        self.origin_port(origin) == Some(request_port)
+    }
+
+    fn origin_port(&self, origin: &str) -> Option<u16> {
+        let authority = origin.strip_prefix("https://")?;
+        self.authority_port(authority)
+    }
+}
+
+fn single_header<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+fn is_plain_authority(authority: &str) -> bool {
+    !authority.is_empty()
+        && !authority.chars().any(|character| {
+            character.is_control()
+                || character.is_whitespace()
+                || matches!(character, '/' | '\\' | '?' | '#' | '@')
+        })
 }
 
 fn parse_address(address: &str) -> Result<Url, String> {
@@ -184,16 +239,23 @@ mod tests {
     }
 
     #[test]
-    fn validates_a_hostname_with_the_fixed_public_port() {
+    fn validates_a_hostname_for_nginx_and_fixed_port_access() {
         let validated = config("Remote.Example").validate(3397).unwrap();
         assert_eq!(validated.address(), "remote.example");
-        assert_eq!(validated.origin(), "https://remote.example:3397");
+        assert_eq!(validated.origin(), "https://remote.example");
         assert_eq!(validated.host_for_tls(), "remote.example");
-        assert!(validated.authority_matches("REMOTE.EXAMPLE:3397"));
-        assert!(!validated.authority_matches("remote.example:3398"));
-        assert!(validated.origin_matches("https://remote.example:3397"));
-        assert!(!validated.origin_matches("http://remote.example:3397"));
-        assert!(!validated.origin_matches("https://remote.example:3397/"));
+        assert_eq!(validated.authority_port("remote.example"), Some(443));
+        assert_eq!(validated.authority_port("REMOTE.EXAMPLE:443"), Some(443));
+        assert_eq!(validated.authority_port("remote.example:3397"), Some(3397));
+        assert_eq!(validated.authority_port("REMOTE.EXAMPLE:3397"), Some(3397));
+        assert_eq!(validated.authority_port("remote.example:3398"), None);
+        assert!(validated.origin_matches_port("https://remote.example", 443));
+        assert!(validated.origin_matches_port("https://remote.example:443", 443));
+        assert!(validated.origin_matches_port("https://remote.example:3397", 3397));
+        assert!(!validated.origin_matches_port("https://remote.example:3397", 443));
+        assert!(!validated.origin_matches_port("http://remote.example:3397", 3397));
+        assert!(!validated.origin_matches_port("https://remote.example/", 443));
+        assert!(!validated.origin_matches_port("https://remote.example:3397/", 3397));
     }
 
     #[test]
@@ -206,7 +268,7 @@ mod tests {
             .validate(3397)
             .unwrap();
         assert_eq!(legacy.address(), "remote.example");
-        assert_eq!(legacy.origin(), "https://remote.example:3397");
+        assert_eq!(legacy.origin(), "https://remote.example");
     }
 
     #[test]

@@ -525,9 +525,17 @@ const activeRemoteAddress = computed(() => (
 ))
 const connectedLanDevices = computed(() => normalizeConnectedDevices(remoteServiceInfo.value?.connectedDevices))
 const visibleLanDevices = computed(() => visibleConnectedDevices(connectedLanDevices.value, 3))
+function isIpv4Literal(value: string) {
+  const parts = value.split('.')
+  return parts.length === 4
+    && parts.every(part => /^\d{1,3}$/.test(part) && Number(part) <= 255)
+}
 const publicRemoteOrigin = computed(() => {
   const address = publicAccessInfo.value?.address?.trim()
-  return address ? `https://${address}:${PUBLIC_REMOTE_PORT}` : ''
+  if (!address) return ''
+  return isIpv4Literal(address)
+    ? `https://${address}:${PUBLIC_REMOTE_PORT}`
+    : `https://${address}`
 })
 
 function authHeaders(token = authToken.value, json = false) {
@@ -3495,7 +3503,7 @@ refreshTimer = window.setInterval(() => {
             </div>
 
             <div class="public-access-panel">
-              <p class="public-access-copy">服务直接监听 IPv4 0.0.0.0:3397，提供远程页面、API、终端和事件转发，无需外部反向代理。证书由本机 CA 签发。</p>
+              <p class="public-access-copy">公网入口固定监听 IPv4 0.0.0.0:3397，提供远程页面、API、终端和事件转发。配置域名后可通过现有 HTTPS 反向代理以标准 443 访问。</p>
               <label class="public-access-field" for="public-address-input">
                 <span>公网地址</span>
                 <input
@@ -3509,7 +3517,7 @@ refreshTimer = window.setInterval(() => {
                   @input="publicAddressDraft = ($event.target as HTMLInputElement).value; publicConfigDirty = true"
                 />
               </label>
-              <p class="public-access-upstream">端口固定为 <code>3397</code>。远程设备首次连接时可下载 <a href="/ca.crt" download>本地 CA 证书</a>，信任后即可通过 HTTPS / WSS 验证当前公网地址。</p>
+              <p class="public-access-upstream">端口固定为 <code>3397</code>。配置域名时远程链接使用标准 HTTPS；直连 <code>3397</code> 时可下载 <a href="/ca.crt" download>本地 CA 证书</a>，信任后即可验证当前公网地址。</p>
               <div v-if="publicAccessInfo?.enabled" class="public-access-challenge">
                 <div>
                   <span>一次性配对码</span>
