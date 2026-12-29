@@ -26,7 +26,7 @@ import {
   terminalTheme,
   wallpaperValidationError,
 } from './wallpaper'
-import { terminalClipboardAction } from './terminalClipboard'
+import { isCtrlVPaste, terminalClipboardAction } from './terminalClipboard'
 import {
   normalizePowerShellReadlineRedraw,
   parseWindowsPtyInfo,
@@ -2470,6 +2470,8 @@ function mountTerminal(term: Term) {
   terminal.open(term.host)
   if (term.windowsPty) terminal.options.windowsPty = term.windowsPty
   terminal.attachCustomKeyEventHandler(event => {
+    // Keep the browser's paste event and let xterm handle it once.
+    if (term.windowsPty && isCtrlVPaste(event)) return false
     const action = terminalClipboardAction(event, terminal.hasSelection())
     if (!action) return true
     event.preventDefault()

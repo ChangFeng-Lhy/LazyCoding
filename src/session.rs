@@ -11,12 +11,10 @@ use std::{
 };
 
 use crate::platform::ShellDialect;
+use crate::platform::session_process::{ProcessTree, spawn as spawn_session_process};
 use anyhow::{Context, Result};
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{ChildKiller, MasterPty, PtySize, native_pty_system};
 use tokio::sync::broadcast;
-
-#[cfg(windows)]
-use crate::platform::windows::process::{ProcessJob, terminate_unmanaged_process_tree};
 
 const HISTORY_BYTES: usize = 128 * 1024;
 const EVENT_CAPACITY: usize = 512;
@@ -260,10 +258,7 @@ pub struct Session {
     shell_dialect: ShellDialect,
     viewport: Mutex<ViewportSet>,
     cleanup_result: Arc<Mutex<Option<SessionEndStatus>>>,
-    #[cfg(windows)]
-    process_job: Option<Arc<ProcessJob>>,
-    #[cfg(windows)]
-    fallback_pid: Option<u32>,
+    process_tree: ProcessTree,
 }
 
 impl Session {
@@ -272,81 +267,18 @@ impl Session {
         spec: &ShellSpec,
         on_exit: Option<Arc<dyn Fn(SessionEndStatus) + Send + Sync>>,
     ) -> Result<Self> {
-        #[cfg(windows)]
-        let mut pending_job = ProcessJob::create(id).ok();
-
         let pty = native_pty_system().openpty(PtySize {
             rows: INITIAL_ROWS,
             cols: INITIAL_COLS,
             pixel_width: 0,
             pixel_height: 0,
         })?;
-
-        #[cfg(windows)]
-        let mut command = if pending_job.is_some() {
-            CommandBuilder::new(pty_host_program()?)
-        } else {
-            CommandBuilder::new(&spec.program)
-        };
-        #[cfg(not(windows))]
-        let mut command = CommandBuilder::new(&spec.program);
-        command.cwd(&spec.home);
-        command.env("TERM", "xterm-256color");
-
-        #[cfg(windows)]
-        if let Some(job) = pending_job.as_ref() {
-            command.env("MYSERVER_PTY_HOST_JOB", job.job_name());
-            command.env("MYSERVER_PTY_HOST_PIPE", job.pipe_name());
-            command.env("MYSERVER_PTY_HOST_TOKEN", job.token());
-            command.env(
-                "MYSERVER_PTY_HOST_SERVER_PID",
-                std::process::id().to_string(),
-            );
-            command.env("MYSERVER_PTY_HOST_SHELL", &spec.program);
-            command.env(
-                "MYSERVER_PTY_HOST_DIALECT",
-                windows_shell_dialect(&spec.program),
-            );
-            command.env("MYSERVER_PTY_HOST_CWD", &spec.home);
-        }
-
-        let child = pty
-            .slave
-            .spawn_command(command)
-            .context("启动本机 shell 失败")?;
-        #[cfg(windows)]
-        let mut child = child;
-        let killer = child.clone_killer();
-        #[cfg(windows)]
-        let mut killer = killer;
-        #[cfg(windows)]
-        let fallback_pid = if pending_job.is_none() {
-            child.process_id()
-        } else {
-            None
-        };
-        #[cfg(windows)]
-        let process_job = if let Some(mut job) = pending_job.take() {
-            job.host_pid(child.process_id());
-            if let Err(error) = job.complete_handshake() {
-                let host_status = child.try_wait().ok().flatten();
-                let report = job.cleanup();
-                let _ = killer.kill();
-                anyhow::bail!(
-                    "myserver-pty-host ready/resume 握手失败：{error:#}; hostStatus={host_status:?}; treeCleanup={} residual={}",
-                    if report.degraded {
-                        "degraded"
-                    } else {
-                        "complete"
-                    },
-                    report.residual_count
-                );
-            }
-            Some(Arc::new(job))
-        } else {
-            None
-        };
+        let spawned = spawn_session_process(pty.slave.as_ref(), id, &spec.program, &spec.home)?;
         drop(pty.slave);
+
+        let child = spawned.child;
+        let killer = spawned.killer;
+        let process_tree = spawned.tree;
 
         let mut reader = pty.master.try_clone_reader()?;
         let writer = pty.master.take_writer()?;
@@ -378,22 +310,13 @@ impl Session {
         let monitor_end_lock = Arc::clone(&end_lock);
         let monitor_cleanup_result = Arc::clone(&cleanup_result);
         let monitor_events = events.clone();
-        #[cfg(windows)]
-        let monitor_job = process_job.as_ref().map(Arc::clone);
-        #[cfg(windows)]
-        let monitor_fallback_pid = fallback_pid;
+        let monitor_process_tree = process_tree.clone();
         thread::spawn(move || {
             let mut child = child;
             let _ = child.wait();
             let _end_guard = lock(&monitor_end_lock);
             if monitor_alive.swap(false, Ordering::AcqRel) {
-                #[cfg(windows)]
-                let cleanup = windows_cleanup_status(monitor_job.as_ref(), monitor_fallback_pid);
-                #[cfg(not(windows))]
-                let cleanup = SessionEndStatus {
-                    tree_cleanup: "complete",
-                    ..SessionEndStatus::default()
-                };
+                let cleanup = process_cleanup_status(monitor_process_tree.cleanup());
                 *lock(&monitor_cleanup_result) = Some(cleanup.clone());
                 let _ = monitor_events.send(SessionEvent::Exited);
                 if let Some(on_exit) = on_exit {
@@ -416,10 +339,7 @@ impl Session {
             shell_dialect,
             viewport: Mutex::new(ViewportSet::new(INITIAL_COLS, INITIAL_ROWS)),
             cleanup_result,
-            #[cfg(windows)]
-            process_job,
-            #[cfg(windows)]
-            fallback_pid,
+            process_tree,
         })
     }
 
@@ -516,13 +436,7 @@ impl Session {
     pub fn end(&self) -> SessionEndStatus {
         let _end_guard = lock(&self.end_lock);
         if self.alive.swap(false, Ordering::AcqRel) {
-            #[cfg(windows)]
-            let status = windows_cleanup_status(self.process_job.as_ref(), self.fallback_pid);
-            #[cfg(not(windows))]
-            let status = SessionEndStatus {
-                tree_cleanup: "complete",
-                ..SessionEndStatus::default()
-            };
+            let status = process_cleanup_status(self.process_tree.cleanup());
 
             #[cfg(unix)]
             if let Some(foreground_group) = lock(&self.master).process_group_leader() {
@@ -919,14 +833,11 @@ impl SessionManager {
     }
 }
 
-#[cfg(windows)]
-fn windows_cleanup_status(
-    process_job: Option<&Arc<ProcessJob>>,
-    fallback_pid: Option<u32>,
+fn process_cleanup_status(
+    report: Option<crate::platform::session_process::ProcessCleanup>,
 ) -> SessionEndStatus {
-    if let Some(job) = process_job {
-        let report = job.cleanup();
-        SessionEndStatus {
+    match report {
+        Some(report) => SessionEndStatus {
             tree_cleanup: if report.degraded {
                 "degraded"
             } else {
@@ -934,44 +845,8 @@ fn windows_cleanup_status(
             },
             residual_count: report.residual_count,
             detail: report.detail,
-        }
-    } else if let Some(pid) = fallback_pid {
-        let report = terminate_unmanaged_process_tree(pid);
-        SessionEndStatus {
-            tree_cleanup: "degraded",
-            residual_count: report.residual_count,
-            detail: report.detail,
-        }
-    } else {
-        SessionEndStatus::default()
-    }
-}
-
-#[cfg(windows)]
-fn pty_host_program() -> Result<PathBuf> {
-    let current = std::env::current_exe().context("无法定位 myserver 当前可执行文件")?;
-    let file_name = "myserver-pty-host.exe";
-    current
-        .ancestors()
-        .map(|directory| directory.join(file_name))
-        .find(|candidate| candidate.is_file())
-        .with_context(|| format!("未找到 {file_name}，请同时构建 myserver-pty-host.exe"))
-}
-
-#[cfg(windows)]
-fn windows_shell_dialect(program: &str) -> &'static str {
-    let name = std::path::Path::new(program)
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy();
-    if name.eq_ignore_ascii_case("pwsh.exe") {
-        "powershell-7"
-    } else if name.eq_ignore_ascii_case("powershell.exe") {
-        "windows-powershell"
-    } else if name.eq_ignore_ascii_case("bash.exe") {
-        "git-bash"
-    } else {
-        "cmd"
+        },
+        None => SessionEndStatus::default(),
     }
 }
 
@@ -1010,6 +885,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    use crate::platform::{session_process::pty_host_program, windows::process::ProcessJob};
+    #[cfg(windows)]
+    use portable_pty::CommandBuilder;
+
     fn shell_spec() -> ShellSpec {
         let shell = crate::platform::shell::resolve_shells(None)
             .selected
@@ -1027,12 +907,23 @@ mod tests {
     #[test]
     fn a_desktop_create_request_reuses_its_session_after_reconnect() {
         let manager = SessionManager::new(shell_spec());
+        let cwd = dunce::canonicalize(std::env::current_dir().unwrap()).unwrap();
         let first = manager
-            .create_for_request("desktop-create-1", std::env::temp_dir())
+            .create_for_request("desktop-create-1", cwd.clone())
             .unwrap()
             .unwrap();
+        assert_eq!(first.cwd(), cwd);
+        let show_directory = match first.shell_dialect() {
+            ShellDialect::Cmd => "cd\r",
+            ShellDialect::WindowsPowerShell | ShellDialect::PowerShell7 => "(Get-Location).Path\r",
+            ShellDialect::GitBash => "pwd\r",
+            #[cfg(not(windows))]
+            ShellDialect::Posix => "pwd\n",
+        };
+        first.write(show_directory.as_bytes()).unwrap();
+        wait_for_output(&first, cwd.file_name().unwrap().to_str().unwrap());
         let reconnected = manager
-            .create_for_request("desktop-create-1", std::env::temp_dir())
+            .create_for_request("desktop-create-1", cwd)
             .unwrap()
             .unwrap();
         assert_eq!(first.id(), reconnected.id());
@@ -1051,14 +942,19 @@ mod tests {
     fn duplicate_create_requests_only_publish_one_upsert() {
         let manager = SessionManager::new(shell_spec());
         let mut events = manager.subscribe_lifecycle();
-        let first = manager
-            .create_for_request("same-request", std::env::temp_dir())
-            .unwrap()
-            .unwrap();
-        let second = manager
-            .create_for_request("same-request", std::env::temp_dir())
-            .unwrap()
-            .unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let create = || {
+            barrier.wait();
+            manager
+                .create_for_request("same-request", std::env::temp_dir())
+                .unwrap()
+                .unwrap()
+        };
+        let (first, second) = thread::scope(|scope| {
+            let first = scope.spawn(create);
+            let second = create();
+            (first.join().unwrap(), second)
+        });
         assert_eq!(first.id(), second.id());
         assert!(matches!(
             events.try_recv().unwrap(),
@@ -1258,54 +1154,100 @@ mod tests {
                 home: std::env::temp_dir(),
             });
             let session = manager.create(std::env::temp_dir()).unwrap();
-            let job = session
-                .process_job
-                .as_ref()
-                .expect("native Windows sessions must use the named Job Object")
-                .clone();
-            assert!(job.active_processes().unwrap() >= 1);
+            let process_tree = session.process_tree.clone();
+            assert!(process_tree.active_processes().unwrap() >= 1);
             session
                 .set_viewport(1, ViewportPriority::Local, 120, 40)
                 .unwrap();
+            let size = lock(&session.master).get_size().unwrap();
+            assert_eq!((size.cols, size.rows), (120, 40));
 
-            let marker = format!("MYSERVER_NATIVE_{}_中文", shell.dialect.as_str());
+            let prefix = format!("MYSERVER_NATIVE_{}_", shell.dialect.as_str());
             let command = match shell.dialect {
-                ShellDialect::Cmd => format!("chcp 65001>nul & echo {marker}\r"),
-                ShellDialect::WindowsPowerShell | ShellDialect::PowerShell7 => {
-                    format!("Write-Output {marker}\r")
+                ShellDialect::Cmd => {
+                    session
+                        .write("chcp 65001>nul\rset MYSERVER_TEST_SUFFIX=中文\r".as_bytes())
+                        .unwrap();
+                    format!("echo {prefix}%MYSERVER_TEST_SUFFIX%\r")
                 }
-                ShellDialect::GitBash => format!("printf '{marker}\\n'\r"),
-                #[cfg(not(windows))]
-                ShellDialect::Posix => unreachable!(),
+                ShellDialect::WindowsPowerShell | ShellDialect::PowerShell7 => {
+                    format!("Write-Output ('{prefix}' + '中文')\r")
+                }
+                ShellDialect::GitBash => format!("printf '%s%s\\n' '{prefix}' '中文'\r"),
             };
             session.write(command.as_bytes()).unwrap();
-            wait_for_output(&session, &marker);
+            wait_for_output(&session, &format!("{prefix}中文"));
 
             if shell.dialect == ShellDialect::Cmd {
-                session.write(b"ping.exe -t 127.0.0.1\r").unwrap();
-                wait_for_output(&session, "Pinging");
-                session.write(&[0x03]).unwrap();
-                session.write(b"echo MYSERVER_AFTER_CTRL_C\r").unwrap();
-                wait_for_output(&session, "MYSERVER_AFTER_CTRL_C");
-
                 session
                     .write(b"start /b cmd.exe /c ping.exe -n 20 127.0.0.1\r")
                     .unwrap();
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                while job.active_processes().unwrap_or_default() < 2
+                while process_tree.active_processes().unwrap_or_default() < 2
                     && std::time::Instant::now() < deadline
                 {
                     thread::sleep(std::time::Duration::from_millis(20));
                 }
-                assert!(job.active_processes().unwrap() >= 2);
+                assert!(process_tree.active_processes().unwrap() >= 2);
             }
 
             let status = session.end();
             assert_eq!(status.tree_cleanup, "complete", "{shell:?}: {status:?}");
             assert_eq!(status.residual_count, 0);
-            assert_eq!(job.active_processes().unwrap(), 0);
+            assert_eq!(process_tree.active_processes().unwrap(), 0);
             assert_eq!(session.end(), status);
+            eprintln!(
+                "{}: resize=120x40 Unicode I/O=ok Job residual=0",
+                shell.dialect.as_str()
+            );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_conpty_cmd_ctrl_c_stops_foreground_command_and_preserves_shell() {
+        let shell = crate::platform::shell::resolve_shells(None)
+            .shells
+            .into_iter()
+            .find(|shell| shell.dialect == ShellDialect::Cmd)
+            .expect("Windows CI must provide cmd.exe");
+        let manager = SessionManager::new(ShellSpec {
+            program: shell.program.to_string_lossy().into_owned(),
+            home: std::env::temp_dir(),
+        });
+        let session = manager.create(std::env::temp_dir()).unwrap();
+        let process_tree = session.process_tree.clone();
+
+        session.write(b"set MYSERVER_TEST_SUFFIX=CTRL_C\r").unwrap();
+        session.write(b"ping.exe -t 127.0.0.1\r").unwrap();
+        wait_for_output(&session, "TTL=");
+        assert_eq!(process_tree.active_processes().unwrap(), 2);
+        session.write(b"\x03").unwrap();
+
+        let interrupt_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while process_tree.active_processes().unwrap_or_default() > 1
+            && std::time::Instant::now() < interrupt_deadline
+        {
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let active_processes = process_tree.active_processes().unwrap();
+        let recent_output = lock(&session.history)
+            .chunks
+            .iter()
+            .map(|chunk| String::from_utf8_lossy(&chunk.data))
+            .collect::<String>();
+        assert_eq!(
+            active_processes, 1,
+            "CMD Ctrl+C did not return control to the shell, active processes={active_processes}; output={recent_output:?}"
+        );
+
+        session
+            .write(b"echo MYSERVER_AFTER_%MYSERVER_TEST_SUFFIX%\r")
+            .unwrap();
+        wait_for_output(&session, "MYSERVER_AFTER_CTRL_C");
+        let status = session.end();
+        assert_eq!(status.tree_cleanup, "complete", "{status:?}");
+        assert_eq!(status.residual_count, 0);
     }
 
     // This process-tree loop exercises native Job Object accounting, so Linux only runs shared state tests.
@@ -1323,20 +1265,20 @@ mod tests {
                 home: std::env::temp_dir(),
             });
             let session = manager.create(std::env::temp_dir()).unwrap();
-            let job = session.process_job.as_ref().unwrap().clone();
+            let process_tree = session.process_tree.clone();
             session
                 .write(b"start /b cmd.exe /c ping.exe -n 20 127.0.0.1\r")
                 .unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while job.active_processes().unwrap_or_default() < 2
+            while process_tree.active_processes().unwrap_or_default() < 2
                 && std::time::Instant::now() < deadline
             {
                 thread::sleep(std::time::Duration::from_millis(20));
             }
-            assert!(job.active_processes().unwrap() >= 2);
+            assert!(process_tree.active_processes().unwrap() >= 2);
             let status = session.end();
             assert_eq!(status.tree_cleanup, "complete", "{status:?}");
-            assert_eq!(job.active_processes().unwrap(), 0);
+            assert_eq!(process_tree.active_processes().unwrap(), 0);
         }
     }
 
@@ -1354,26 +1296,26 @@ mod tests {
             home: std::env::temp_dir(),
         });
         let session = manager.create(std::env::temp_dir()).unwrap();
-        let job = session.process_job.as_ref().unwrap().clone();
+        let process_tree = session.process_tree.clone();
         session
             .write(b"start /b cmd.exe /c ping.exe -n 30 127.0.0.1\r")
             .unwrap();
         let start_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while job.active_processes().unwrap_or_default() < 2
+        while process_tree.active_processes().unwrap_or_default() < 2
             && std::time::Instant::now() < start_deadline
         {
             thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(job.active_processes().unwrap() >= 2);
+        assert!(process_tree.active_processes().unwrap() >= 2);
 
         session.write(b"exit\r").unwrap();
         let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while job.active_processes().unwrap_or_default() > 0
+        while process_tree.active_processes().unwrap_or_default() > 0
             && std::time::Instant::now() < exit_deadline
         {
             thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert_eq!(job.active_processes().unwrap(), 0);
+        assert_eq!(process_tree.active_processes().unwrap(), 0);
         let (revision, status) = manager.end_with_status(session.id()).unwrap();
         assert!(revision >= 2);
         assert_eq!(status.tree_cleanup, "complete", "{status:?}");
@@ -1394,13 +1336,9 @@ mod tests {
             home: std::env::temp_dir(),
         });
         let session = manager.create(std::env::temp_dir()).unwrap();
-        let job = session
-            .process_job
-            .as_ref()
-            .expect("native Windows sessions must use the named Job Object")
-            .clone();
-        let host_pid = job.host_process_id().expect("PTY host process ID");
-        assert!(job.active_processes().unwrap() >= 1);
+        let process_tree = session.process_tree.clone();
+        let host_pid = process_tree.host_process_id().expect("PTY host process ID");
+        assert!(process_tree.active_processes().unwrap() >= 1);
 
         let host =
             unsafe { windows_sys::Win32::System::Threading::OpenProcess(0x0001, 0, host_pid) };
@@ -1414,11 +1352,12 @@ mod tests {
         assert_ne!(terminated, 0, "TerminateProcess must inject the host crash");
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while job.active_processes().unwrap_or_default() > 0 && std::time::Instant::now() < deadline
+        while process_tree.active_processes().unwrap_or_default() > 0
+            && std::time::Instant::now() < deadline
         {
             thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert_eq!(job.active_processes().unwrap(), 0);
+        assert_eq!(process_tree.active_processes().unwrap(), 0);
         let status = session.end();
         assert_eq!(status.tree_cleanup, "complete", "{status:?}");
         assert_eq!(status.residual_count, 0);
@@ -1490,23 +1429,27 @@ mod tests {
         assert_eq!(report.residual_count, 0);
     }
 
-    // This helper inspects native shell output after ConPTY starts each Windows shell.
-    #[cfg(windows)]
     fn wait_for_output(session: &Session, marker: &str) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
-            let found = lock(&session.history)
+            let output: Vec<_> = lock(&session.history)
                 .chunks
                 .iter()
-                .any(|chunk| String::from_utf8_lossy(&chunk.data).contains(marker));
-            if found {
+                .flat_map(|chunk| chunk.data.iter().copied())
+                .collect();
+            if String::from_utf8_lossy(&output).contains(marker) {
                 return;
             }
             thread::sleep(std::time::Duration::from_millis(20));
         }
         panic!(
-            "shell {} did not emit {marker}",
-            session.shell_dialect.as_str()
+            "shell {} did not emit {marker}; output={:?}",
+            session.shell_dialect.as_str(),
+            lock(&session.history)
+                .chunks
+                .iter()
+                .map(|chunk| String::from_utf8_lossy(&chunk.data))
+                .collect::<String>()
         );
     }
 

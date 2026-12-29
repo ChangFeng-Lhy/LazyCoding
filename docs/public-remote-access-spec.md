@@ -7,6 +7,8 @@
 - 本文依据当前仓库源码与既有的局域网远程终端规格整理。
 - 目标地址沿用用户已有的服务器地址，示例为 https://<existing-server-address>/remote。
 
+2026-12-28 更新说明。本文的 draft 标签和“尚未开始实现”反映 2026-12-27 新建文档时的状态。后续代码已加入独立 public endpoint、短期一次性 challenge、endpoint-scoped token、trusted proxy 校验和 disable/revoke 流程。可定位实现包括 `src/main.rs::configure_public_access`、`src/main.rs::public_api_route_allowed`、`src/public_access.rs`、`src/pairing.rs` 与对应 Rust tests。公网生产证书、实际反向代理和外部网络实连仍按本文部署范围单独验收。
+
 ## 规格范围
 
 myserver 远程终端通过用户已有的服务器地址支持局域网以外访问。远程浏览器连接运行 myserver 的主机上已有的 PTY。浏览器承载终端视图和输入，Rust 服务管理 PTY、配对与访问控制。

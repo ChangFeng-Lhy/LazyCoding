@@ -525,7 +525,7 @@ fn resolve_file(repo: &Repo, raw: &str) -> Result<(String, PathBuf), Response> {
     }
     let parent_ok = match absolute.parent() {
         Some(parent) if parent.exists() => dunce::canonicalize(parent)
-            .map(|canonical| canonical.starts_with(&repo.root))
+            .map(|canonical| path_is_within_repo(&repo.root, &canonical))
             .unwrap_or(false),
         Some(_) => true,
         None => false,
@@ -534,6 +534,16 @@ fn resolve_file(repo: &Repo, raw: &str) -> Result<(String, PathBuf), Response> {
         return Err(api_error(StatusCode::FORBIDDEN, "文件路径越界"));
     }
     Ok((relative, absolute))
+}
+
+#[cfg(windows)]
+fn path_is_within_repo(root: &Path, candidate: &Path) -> bool {
+    crate::platform::windows_path::contains(root, candidate)
+}
+
+#[cfg(not(windows))]
+fn path_is_within_repo(root: &Path, candidate: &Path) -> bool {
+    candidate.starts_with(root)
 }
 
 fn read_worktree_file(absolute: &Path) -> Result<Vec<u8>, Response> {
@@ -1188,6 +1198,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        let dir = dunce::canonicalize(dir).unwrap();
         Command::new("git")
             .arg("-C")
             .arg(&dir)

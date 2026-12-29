@@ -1,31 +1,29 @@
 # myserver Windows 原生执行矩阵与终端支持规格
 
-> 状态：实现已落地，Phase 0 真实 Windows 探针仍为硬门禁
+> 状态：2026-12-29 已在 Windows 11/MSVC 完成自动原生门禁，桌面与网络人工项按验收记录跟踪
 >
 > 基线：`myserver` 当前 Rust + Vue 架构；参考 `ZCode` 的终端、进程隔离和 Windows 测试实现。
 >
 > 范围：Windows 10 22H2 / Windows 11 x64；运行时最低要求 ConPTY 可用的 Windows 10 1809 或更新版本。MSVC 是权威发布目标，`x86_64-pc-windows-gnullvm` 只作 Linux 侧交叉回归门禁。ARM64、Server、Windows 10 早期版本暂不承诺。
 
-## 当前实施状态（2026-12-27）
-
-Phase 1–3 的 Rust、Vue、测试和本机探针代码已接入，Windows 原生 CI workflow 已建立，`start.ps1` 和 README 已同步。当前开发机是 Linux，因此本轮没有运行真实 Windows/MSVC 探针。原生 PTY、Job、桌面选择器、Windows ACL、证书存储、防火墙和真实 WLAN 的状态均为 **Native-real pending**，不能由 gnullvm 检查或 Wine 结果替代。
+代码复用、真实 Windows 运行与待验项见 [2026-12-29 验收记录](evidence/windows-reuse/final-acceptance-20261229.md)。原生运行覆盖 CMD、Windows PowerShell 5.1、PowerShell 7 和 Git Bash 的 ConPTY 输入输出、resize、Job accounting、进程故障、项目授权和启动产物。历史基线记录于 [阶段 0](evidence/windows-reuse/phase-0-behavior-freeze.md)。
 
 Windows runner 执行 `.github/workflows/windows-native.yml`。真实机器的基础探针命令为：
 
 ```powershell
-pwsh .\scripts\windows-native-probe.ps1 -SkipBuild
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-native-probe.ps1 -SkipBuild
 ```
 
 桌面交互选择器需在可交互会话中执行：
 
 ```powershell
-pwsh .\scripts\windows-native-probe.ps1 -SkipBuild -InteractivePicker
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-native-probe.ps1 -SkipBuild -InteractivePicker
 ```
 
 CA 信任探针需由用户明确触发，并会写入当前用户的 Root 证书存储：
 
 ```powershell
-pwsh .\scripts\windows-native-probe.ps1 -SkipBuild -TrustCa
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-native-probe.ps1 -SkipBuild -TrustCa
 ```
 
 原生发布门禁仍包括四种 shell 的真实输入输出、中文与 resize、20 轮后代进程清理、host/server 崩溃、Windows runner 全量测试，以及规格矩阵中标为 Native-real/Manual 的项目。
@@ -76,7 +74,7 @@ ZCode 有两个不同的 shell 层，不能混为一谈：`terminalService.ts` �
 
 ### 关于 Ctrl+V 的修正
 
-当前 xterm.js 已在 `textarea` 和终端元素上安装 `paste` 监听，`terminalClipboard.ts` 对 Ctrl+V 返回 `null` 正是让浏览器默认 paste 流程继续。**不要把 Ctrl+V 另写一套粘贴处理**；在 Windows 浏览器 e2e 中验证 Ctrl+V 只粘贴一次、Ctrl+C 无选区时仍发送 SIGINT 即可。
+xterm.js 5.5 已在 `textarea` 和终端元素上安装 `paste` 监听。该版本还会把 Ctrl+V 编码为 `0x16` 并取消默认按键。ConPTY 元数据就绪后，两个终端的键盘回调跳过 xterm 的 Ctrl+V 编码，浏览器继续派发 `paste`。验收检查粘贴一次、无 `0x16`，并验证 Ctrl+C 无选区时发出 ETX。
 
 ## 4. 目标架构
 
@@ -204,6 +202,7 @@ end / server shutdown / natural shell exit
 - **host 的控制权不靠 PID 数字**。ready 必须带随机 token，并核对 Job accounting；PID 只用于诊断。
 - **不按进程名或全局进程表强杀**。只有 Job API 不可用或被用户明确允许降级时，才使用已持有 root handle 的 `taskkill.exe /PID <owned-pid> /T /F`，超时 2 秒并报告 residual。
 - **host 自身处理 Ctrl+C 但 shell 正常接收**：host 安装每进程 console ctrl handler；不要设置会影响子进程继承的全局忽略标志。用户在终端按 Ctrl+C 不应杀掉 host。
+- **Ctrl+C 输入**在 host 创建 shell 前调用 `SetConsoleCtrlHandler(NULL, FALSE)` 清除子进程可继承的忽略标志，再为 host 自身注册处理器。本地和远端 xterm 继续经 WebSocket `input` 发送 ETX。原生 CMD 验收检查前台进程退出、Job 成员数回到 1、下一条命令输出与最终 Job 归零。
 - **server 关闭先显式调用 `SessionManager::end_all()`**，并发收口所有 Session，总 deadline 5 秒；随后再退出进程。`start.ps1` 对 backend 的 `Stop-Process` 只能作为最后防线，真正的 PTY 清理由 server Job handle 完成。
 
 并行实验结论与门禁：
@@ -224,7 +223,7 @@ end / server shutdown / natural shell exit
    term.options.windowsPty = { backend: 'conpty', buildNumber }
    ```
 4. 前端仅在服务端 shell 是 PowerShell/`pwsh` 且数据满足 ZCode `normalizePowerShellReadlineRedraw` 的窄条件时，把该行编辑重绘中的 ANSI `40m` 改成 `49m`；普通命令输出不改写。
-5. 现有 `terminalClipboard.ts` 不新增 Ctrl+V 分支；用浏览器 e2e 验证默认 paste 事件和 Ctrl+C 语义。
+5. ConPTY 上 Ctrl+V 通过浏览器原生 paste 事件和 xterm 的现有监听。有选区时本机 Ctrl+C 复制，无选区时 Ctrl+C 发出 ETX。
 
 ### 4.6 项目根目录、Windows 路径与选择器
 
@@ -340,7 +339,7 @@ end / server shutdown / natural shell exit
 
 在真实 Windows/MSVC 上完成并记录结果：
 
-1. 复现当前 `cmd`/PowerShell/PowerShell 7/Git Bash 启动、中文输出、resize、Ctrl+C、自然退出和 end；
+1. 复现当前 `cmd`/Windows PowerShell/PowerShell 7/Git Bash 启动、中文输出、resize、Ctrl+C、自然退出和 end；
 2. 跑 `myserver-pty-host` 形状的 ConPTY 探针，验证 Job before resume、ready/resume、host 退出、server 崩溃和 Job accounting；
 3. 跑 PowerShell picker 绝对路径、环境变量起始目录和手工回退；
 4. 验证 xterm `windowsPty` 与 PowerShell redraw 归一化；

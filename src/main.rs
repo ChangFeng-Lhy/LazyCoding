@@ -2787,6 +2787,9 @@ mod tests {
 
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let home = dunce::canonicalize(std::env::temp_dir()).unwrap();
+        let shell = crate::platform::shell::resolve_shells(None)
+            .selected
+            .expect("the test host must provide a shell");
         let config = std::env::temp_dir().join(format!(
             "myserver-main-test-{}-{}",
             std::process::id(),
@@ -2803,7 +2806,7 @@ mod tests {
         let runtime = Arc::new(Runtime::new(RuntimeConfig {
             pairing,
             sessions: Arc::new(SessionManager::new(ShellSpec {
-                program: if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.into(),
+                program: shell.program.to_string_lossy().into_owned(),
                 home: home.clone(),
             })),
             home,

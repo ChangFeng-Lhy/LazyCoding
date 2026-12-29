@@ -360,13 +360,19 @@ pub fn discover_system_windows_shells() -> ShellResolution {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, time::SystemTime};
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     fn fixture() -> (PathBuf, Vec<(OsString, OsString)>, Vec<PathBuf>) {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "myserver-shell-discovery-{}-{:?}",
-            std::process::id(),
-            SystemTime::now()
+            "myserver-shell-discovery-{}-{suffix:032x}",
+            std::process::id()
         ));
         fs::create_dir_all(root.join("system/System32/WindowsPowerShell/v1.0")).unwrap();
         fs::create_dir_all(root.join("path")).unwrap();

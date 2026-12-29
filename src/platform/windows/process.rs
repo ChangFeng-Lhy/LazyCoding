@@ -9,6 +9,7 @@ use std::{
 };
 
 use crate::platform::job_state::JobLifecycle;
+use crate::platform::session_process::ProcessCleanup;
 use anyhow::{Context, Result, anyhow, bail};
 use windows_sys::Win32::{
     Foundation::{
@@ -35,13 +36,6 @@ use windows_sys::Win32::{
 const JOB_WAIT: Duration = Duration::from_secs(2);
 const HANDSHAKE_WAIT: u32 = 10_000;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TreeCleanup {
-    pub degraded: bool,
-    pub residual_count: u32,
-    pub detail: Option<String>,
-}
-
 pub struct ProcessJob {
     handle: HANDLE,
     name: OsString,
@@ -51,7 +45,7 @@ pub struct ProcessJob {
     host_pid: Option<u32>,
     assigned: bool,
     degraded: bool,
-    cleanup_result: Mutex<Option<TreeCleanup>>,
+    cleanup_result: Mutex<Option<ProcessCleanup>>,
     lifecycle: Mutex<JobLifecycle>,
 }
 
@@ -215,7 +209,7 @@ impl ProcessJob {
         Ok(accounting.ActiveProcesses)
     }
 
-    pub fn cleanup(&self) -> TreeCleanup {
+    pub fn cleanup(&self) -> ProcessCleanup {
         let mut cleanup_result = self
             .cleanup_result
             .lock()
@@ -275,7 +269,7 @@ impl ProcessJob {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .finish_cleanup(residual);
-        let report = TreeCleanup {
+        let report = ProcessCleanup {
             degraded,
             residual_count: residual,
             detail,
@@ -369,11 +363,11 @@ pub(crate) fn terminate_process_tree(pid: u32) -> Result<()> {
     }
 }
 
-pub fn terminate_unmanaged_process_tree(pid: u32) -> TreeCleanup {
+pub fn terminate_unmanaged_process_tree(pid: u32) -> ProcessCleanup {
     let detail = terminate_process_tree(pid)
         .err()
         .map(|error| error.to_string());
-    TreeCleanup {
+    ProcessCleanup {
         degraded: true,
         residual_count: u32::from(detail.is_some()),
         detail: Some(match detail {

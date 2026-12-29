@@ -2,6 +2,7 @@
 pub mod job_state;
 #[cfg(any(windows, test))]
 pub mod picker;
+pub(crate) mod session_process;
 pub mod shell;
 pub mod windows_path;
 

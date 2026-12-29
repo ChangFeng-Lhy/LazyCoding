@@ -44,6 +44,7 @@ import {
   type SessionLifecycleState,
 } from '../sessionLifecycle'
 import { BRAND_MARK, BRAND_MARK_COLORS, BRAND_MARK_VIEWBOX } from '../brandMark'
+import { isCtrlVPaste } from '../terminalClipboard'
 import { ensureTerminalFontLoaded, TERMINAL_FONT_FAMILY } from '../terminalFont'
 import {
   normalizePowerShellReadlineRedraw,
@@ -1054,6 +1055,7 @@ onMounted(() => {
   isPortrait.value = orientationMedia.matches
   orientationMedia.addEventListener('change', updateOrientation)
   terminal.options.disableStdin = true
+  terminal.attachCustomKeyEventHandler(event => !(windowsPty && isCtrlVPaste(event)))
   terminal.onData(data => {
     if (connectionState.value === 'connected' && socket?.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify({ type: 'input', data }))

@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const scriptDir = dirname(fileURLToPath(import.meta.url))
@@ -33,6 +33,7 @@ function commandPath() {
     process.env.CHROME_PATH,
     process.env.ProgramFiles && join(process.env.ProgramFiles, 'Google/Chrome/Application/chrome.exe'),
     process.env.ProgramFiles && join(process.env.ProgramFiles, 'Microsoft/Edge/Application/msedge.exe'),
+    process.env['ProgramFiles(x86)'] && join(process.env['ProgramFiles(x86)'], 'Microsoft/Edge/Application/msedge.exe'),
     process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'Google/Chrome/Application/chrome.exe'),
   ] : []
   const candidates = [
@@ -44,7 +45,7 @@ function commandPath() {
     '/usr/bin/google-chrome',
   ].filter(Boolean)
   for (const candidate of candidates) {
-    if (candidate.startsWith('/') && existsSync(candidate)) return candidate
+    if (isAbsolute(candidate) && existsSync(candidate)) return candidate
     const result = spawnSync(process.platform === 'win32' ? 'where.exe' : 'which', [candidate], { encoding: 'utf8' })
     if (result.status === 0 && result.stdout.trim()) return result.stdout.trim()
   }
@@ -67,7 +68,7 @@ const terminalInputRecorder = `(() => {
   }
 })()`
 
-async function pressChord(page, key, code, virtualKey, modifiers) {
+async function pressChord(page, key, code, virtualKey, modifiers, commands) {
   const parameters = {
     key,
     code,
@@ -75,37 +76,40 @@ async function pressChord(page, key, code, virtualKey, modifiers) {
     nativeVirtualKeyCode: virtualKey,
     modifiers,
   }
-  await page.cdp.send('Input.dispatchKeyEvent', { ...parameters, type: 'rawKeyDown' })
+  await page.cdp.send('Input.dispatchKeyEvent', { ...parameters, type: 'rawKeyDown', commands })
   await page.cdp.send('Input.dispatchKeyEvent', { ...parameters, type: 'keyUp' })
 }
 
 async function selectTerminalMarker(page, marker) {
   const target = await evaluate(page, `(() => {
     const row = Array.from(document.querySelectorAll('.xterm-rows > div'))
-      .find(candidate => candidate.textContent?.includes(${JSON.stringify(marker)}))
+      .find(candidate => candidate.textContent?.trim() === ${JSON.stringify(marker)})
     if (!row) return null
-    const text = row.textContent || ''
-    const start = text.indexOf(${JSON.stringify(marker)})
-    const rect = row.getBoundingClientRect()
-    const style = getComputedStyle(row)
-    const canvas = document.createElement('canvas')
-    const context = canvas.getContext('2d')
-    context.font = style.font
-    const cellWidth = context.measureText('M').width
-    return { left: rect.left + 4 + start * cellWidth, top: rect.top + rect.height / 2, width: cellWidth * ${marker.length} }
+    const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT)
+    let offset = row.textContent.indexOf(${JSON.stringify(marker)}) + ${Math.floor(marker.length / 2)}
+    while (walker.nextNode()) {
+      const node = walker.currentNode
+      if (offset >= node.length) {
+        offset -= node.length
+        continue
+      }
+      const range = document.createRange()
+      range.setStart(node, offset)
+      range.setEnd(node, offset + 1)
+      const rect = range.getBoundingClientRect()
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+    }
+    return null
   })()`)
   assert.ok(target, `终端中未出现可选择的文本 ${marker}`)
   await page.cdp.send('Input.dispatchMouseEvent', {
-    type: 'mouseMoved', x: target.left, y: target.top,
+    ...target, type: 'mouseMoved',
   })
   await page.cdp.send('Input.dispatchMouseEvent', {
-    type: 'mousePressed', x: target.left, y: target.top, button: 'left', buttons: 1, clickCount: 1,
+    ...target, type: 'mousePressed', button: 'left', buttons: 1, clickCount: 2,
   })
   await page.cdp.send('Input.dispatchMouseEvent', {
-    type: 'mouseMoved', x: target.left + target.width, y: target.top, button: 'left', buttons: 1,
-  })
-  await page.cdp.send('Input.dispatchMouseEvent', {
-    type: 'mouseReleased', x: target.left + target.width, y: target.top, button: 'left', buttons: 0,
+    ...target, type: 'mouseReleased', button: 'left', buttons: 0, clickCount: 2,
   })
 }
 
@@ -159,8 +163,24 @@ class CDP {
 
   async connect() {
     await new Promise((resolveOpen, reject) => {
-      this.socket.addEventListener('open', resolveOpen, { once: true })
-      this.socket.addEventListener('error', reject, { once: true })
+      const timeout = setTimeout(() => {
+        this.socket.close()
+        reject(new Error('Chromium DevTools WebSocket connection timed out'))
+      }, 10_000)
+      this.socket.addEventListener('open', () => {
+        clearTimeout(timeout)
+        resolveOpen()
+      }, { once: true })
+      this.socket.addEventListener('error', error => {
+        clearTimeout(timeout)
+        reject(error)
+      }, { once: true })
+    })
+    this.socket.addEventListener('close', () => {
+      for (const { reject } of this.pending.values()) {
+        reject(new Error('Chromium DevTools WebSocket closed'))
+      }
+      this.pending.clear()
     })
     this.socket.addEventListener('message', event => {
       const message = JSON.parse(event.data)
@@ -180,8 +200,22 @@ class CDP {
   send(method, params = {}) {
     const id = ++this.nextId
     return new Promise((resolveSend, reject) => {
-      this.pending.set(id, { resolve: resolveSend, reject })
-      this.socket.send(JSON.stringify({ id, method, params }))
+      const timeout = setTimeout(() => {
+        this.pending.delete(id)
+        const detail = method === 'Runtime.evaluate' ? ` (${params.expression.slice(0, 100)})` : ''
+        reject(new Error(`Chromium DevTools ${method} timed out${detail}`))
+      }, 10_000)
+      this.pending.set(id, {
+        resolve: value => { clearTimeout(timeout); resolveSend(value) },
+        reject: error => { clearTimeout(timeout); reject(error) },
+      })
+      try {
+        this.socket.send(JSON.stringify({ id, method, params }))
+      } catch (error) {
+        clearTimeout(timeout)
+        this.pending.delete(id)
+        reject(error)
+      }
     })
   }
 
@@ -578,12 +612,24 @@ try {
   })
   const pin = await waitForServer(server)
   await waitHttp(`http://127.0.0.1:${localPort}/`)
+  const localSession = await fetch(`http://127.0.0.1:${localPort}/api/local/session`, {
+    method: 'POST',
+  })
+  assert.ok(localSession.ok, '无法创建验收用本机会话令牌')
+  localToken = (await localSession.json()).token
+  const projectRoot = await fetch(`http://127.0.0.1:${localPort}/api/local/project-roots`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${localToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: workspace }),
+  })
+  assert.ok(projectRoot.ok, '无法授权验收工作目录')
 
   chrome = spawn(browserPath, [
     '--headless=new',
     '--no-sandbox',
     '--disable-gpu',
     '--disable-dev-shm-usage',
+    '--window-size=1440,1000',
     `--remote-debugging-port=${debugPort}`,
     `--user-data-dir=${profileDir}`,
     'about:blank',
@@ -636,8 +682,9 @@ try {
   assert.ok(localTerminalRowOverflow.paddingRight >= localTerminalRowOverflow.fontSize * 0.15)
   result.checks.localTerminalGlyphOverhangVisible = true
 
-  localToken = await evaluate(localTab1, `sessionStorage.getItem('myserver.session-token')`)
   if (process.platform === 'win32') {
+    await localTab1.cdp.send('Page.bringToFront')
+    await waitFor(localTab1, 'document.hasFocus()')
     const ready = parseLifecycleFrames(localTab1)
       .map(frame => frame.message)
       .find(message => message.type === 'ready' && message.sessionId === 1)
@@ -656,11 +703,14 @@ try {
     const ctrlVPaste = 'echo MYSERVER_CLIPBOARD_CTRL_V\r'
     await evaluate(localTab1, `navigator.clipboard.writeText(${JSON.stringify(ctrlVPaste)})`)
     let inputCount = await evaluate(localTab1, 'window.__myserverTerminalInputs.length')
-    await pressChord(localTab1, 'v', 'KeyV', 86, 2)
-    await waitFor(localTab1, `window.__myserverTerminalInputs.length > ${inputCount}`)
+    // Match ChromeDriver's edit command for a synthetic Ctrl+V. Chromium runs
+    // it only if xterm leaves the key's default action enabled.
+    await pressChord(localTab1, 'v', 'KeyV', 86, 2, ['Paste'])
+    await waitFor(localTab1, `window.__myserverTerminalInputs.slice(${inputCount}).join('').includes('MYSERVER_CLIPBOARD_CTRL_V')`)
+    await waitFor(localTab1, `Array.from(document.querySelectorAll('.xterm-rows > div')).some(row => row.textContent?.includes('MYSERVER_CLIPBOARD_CTRL_V'))`)
     let inputText = await evaluate(localTab1, `window.__myserverTerminalInputs.slice(${inputCount}).join('')`)
     assert.equal(inputText.split('MYSERVER_CLIPBOARD_CTRL_V').length - 1, 1, 'Ctrl+V must paste once')
-    await waitFor(localTab1, `Array.from(document.querySelectorAll('.xterm-rows > div')).some(row => row.textContent?.includes('MYSERVER_CLIPBOARD_CTRL_V'))`)
+    assert.ok(!inputText.includes('\x16'), 'Ctrl+V must not send the raw terminal control character')
 
     inputCount = await evaluate(localTab1, 'window.__myserverTerminalInputs.length')
     await pressChord(localTab1, 'c', 'KeyC', 67, 2)
@@ -670,11 +720,12 @@ try {
     await evaluate(localTab1, `navigator.clipboard.writeText(${JSON.stringify(shiftInsertPaste)})`)
     inputCount = await evaluate(localTab1, 'window.__myserverTerminalInputs.length')
     await pressChord(localTab1, 'Insert', 'Insert', 45, 8)
-    await waitFor(localTab1, `window.__myserverTerminalInputs.length > ${inputCount}`)
+    await waitFor(localTab1, `window.__myserverTerminalInputs.slice(${inputCount}).join('').includes('MYSERVER_CLIPBOARD_SHIFT_INSERT')`)
+    await waitFor(localTab1, `Array.from(document.querySelectorAll('.xterm-rows > div')).some(row => row.textContent?.includes('MYSERVER_CLIPBOARD_SHIFT_INSERT'))`)
     inputText = await evaluate(localTab1, `window.__myserverTerminalInputs.slice(${inputCount}).join('')`)
     assert.equal(inputText.split('MYSERVER_CLIPBOARD_SHIFT_INSERT').length - 1, 1, 'Shift+Insert must paste once')
-    await waitFor(localTab1, `Array.from(document.querySelectorAll('.xterm-rows > div')).some(row => row.textContent?.includes('MYSERVER_CLIPBOARD_SHIFT_INSERT'))`)
 
+    await evaluate(localTab1, "navigator.clipboard.writeText('clipboard-before-copy')")
     await selectTerminalMarker(localTab1, 'MYSERVER_CLIPBOARD_SHIFT_INSERT')
     inputCount = await evaluate(localTab1, 'window.__myserverTerminalInputs.length')
     await pressChord(localTab1, 'Insert', 'Insert', 45, 2)

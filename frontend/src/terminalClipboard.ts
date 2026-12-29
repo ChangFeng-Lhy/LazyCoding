@@ -9,6 +9,11 @@ function matchesKey(event: ClipboardKeyEvent, code: string, key: string) {
   return event.code === code || event.key.toLowerCase() === key
 }
 
+export function isCtrlVPaste(event: ClipboardKeyEvent) {
+  return event.type === 'keydown' && event.ctrlKey && !event.metaKey
+    && !event.altKey && !event.shiftKey && matchesKey(event, 'KeyV', 'v')
+}
+
 export function terminalClipboardAction(event: ClipboardKeyEvent, hasSelection: boolean): TerminalClipboardAction {
   if (event.type !== 'keydown' || event.altKey) return null
 

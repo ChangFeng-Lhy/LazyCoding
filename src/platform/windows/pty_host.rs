@@ -57,31 +57,21 @@ pub fn run() -> Result<u32> {
     let job_name = std::env::var_os("MYSERVER_PTY_HOST_JOB");
     let job = job_name.as_deref().and_then(open_job);
 
-    let (process, thread, pid) =
-        match create_suspended_shell(shell.as_os_str(), &dialect, cwd.as_os_str()) {
-            Ok(process) => process,
-            Err(error) => {
-                let safe_detail = error.to_string().replace(['|', '\r', '\n'], " ");
-                let _ = write_line(pipe, &format!("error|{token}|{safe_detail}\n"));
-                close_handle(pipe);
-                if let Some(job) = job {
-                    close_handle(job);
-                }
-                close_handle(server_process);
-                return Err(error);
+    let (process, thread, pid) = match configure_console()
+        .and_then(|()| create_suspended_shell(shell.as_os_str(), &dialect, cwd.as_os_str()))
+    {
+        Ok(process) => process,
+        Err(error) => {
+            let safe_detail = error.to_string().replace(['|', '\r', '\n'], " ");
+            let _ = write_line(pipe, &format!("error|{token}|{safe_detail}\n"));
+            close_handle(pipe);
+            if let Some(job) = job {
+                close_handle(job);
             }
-        };
-
-    if unsafe { SetConsoleCtrlHandler(Some(host_control_handler), 1) } == 0 {
-        terminate_suspended_shell(process, thread);
-        close_handle(pipe);
-        if let Some(job) = job {
-            close_handle(job);
+            close_handle(server_process);
+            return Err(error);
         }
-        close_handle(server_process);
-        return Err(std::io::Error::last_os_error())
-            .context("无法注册 PTY host 的 Ctrl+C 控制处理器");
-    }
+    };
 
     let assigned = job.is_some_and(|job| assign_process(job, process));
     if !assigned && let Some(job) = job {
@@ -145,6 +135,19 @@ pub fn run() -> Result<u32> {
     close_handle(process);
     close_handle(pipe);
     Ok(exit_code)
+}
+
+fn configure_console() -> Result<()> {
+    // Children inherit the ignore flag. Reset it before shell creation so
+    // ConPTY can deliver Ctrl+C; only the host gets this custom handler.
+    if unsafe { SetConsoleCtrlHandler(None, 0) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("无法恢复 PTY shell 的 Ctrl+C 处理");
+    }
+    if unsafe { SetConsoleCtrlHandler(Some(host_control_handler), 1) } == 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("无法注册 PTY host 的 Ctrl+C 控制处理器");
+    }
+    Ok(())
 }
 
 fn wait_for_shell_or_server(shell: HANDLE, server: HANDLE) -> Result<bool> {
