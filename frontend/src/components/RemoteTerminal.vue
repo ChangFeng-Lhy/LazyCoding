@@ -1347,12 +1347,9 @@ onBeforeUnmount(() => {
         <button type="submit" :disabled="pairingState === 'checking'">{{ pairingState === 'checking' ? '正在验证…' : '连接电脑' }}</button>
       </form>
       <p v-if="pairingState === 'error' && message" class="remote-pair-error">{{ message }}</p>
-      <div v-if="secureTransport && !isPublicPairing" class="remote-trust-note">
-        <span>浏览器提示证书不受信任时，可先继续一次并下载本地 CA 证书；安装信任后即可无警告连接。</span>
+      <div v-if="secureTransport" class="remote-trust-note">
+        <span>当前使用 HTTPS 和 WSS，证书由 myserver 本地 CA 签发。浏览器提示不受信任时，可先继续一次并下载 CA 证书；安装信任后即可无警告连接。</span>
         <a href="/ca.crt" download>下载 CA 证书</a>
-      </div>
-      <div v-else-if="secureTransport" class="remote-trust-note">
-        <span>公网连接使用 HTTPS 和 WSS。浏览器证书必须由受信任 CA 签发并匹配当前公网地址。</span>
       </div>
       <div v-else class="remote-trust-note remote-plaintext-note">
         <span>当前使用明文 HTTP / WS。PIN、会话令牌和终端内容不会加密，仅应在可信局域网使用。</span>

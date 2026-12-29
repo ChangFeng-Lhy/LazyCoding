@@ -456,8 +456,7 @@
   font-size: 11px;
 }
 
-.settings-modal .public-access-field input,
-.settings-modal .public-access-field textarea {
+.settings-modal .public-access-field input {
   width: 100%;
   min-height: 38px;
   padding: 9px 11px;
@@ -467,30 +466,29 @@
   background: #171e22;
   color: #e4eae7;
   font: 12px var(--mono);
-  resize: vertical;
 }
 
-.settings-modal .public-access-field input:focus-visible,
-.settings-modal .public-access-field textarea:focus-visible {
+.settings-modal .public-access-field input:focus-visible {
   border-color: #9a7836;
   outline: 2px solid rgb(224 173 79 / 26%);
   outline-offset: 1px;
 }
 
-.settings-modal .public-access-field input::placeholder,
-.settings-modal .public-access-field textarea::placeholder {
+.settings-modal .public-access-field input::placeholder {
   color: #657375;
   opacity: 1;
-}
-
-.settings-modal .public-proxy-hops input {
-  width: 76px;
 }
 
 .public-access-upstream code,
 .public-access-challenge code {
   color: #e2b65f;
   font: 12px var(--mono);
+}
+
+.public-access-upstream a {
+  color: #e2b65f;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .public-access-challenge,

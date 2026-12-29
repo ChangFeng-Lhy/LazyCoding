@@ -1,8 +1,8 @@
-/* Keep glyph overhang inside terminal rows without clipping it at the final cell. */
+/* Keep right-edge glyph overhang while letting xterm layer selected text above its selection background. */
 .terminal-host .xterm-rows > div,
 .remote-terminal-host .xterm-rows > div {
-  overflow: visible !important;
-  clip-path: inset(0 -0.15em 0 0);
+  overflow-x: visible !important;
+  overflow-y: clip !important;
 }
 
 /* ===== Right terminal stack: list above, new-terminal zone below ===== */

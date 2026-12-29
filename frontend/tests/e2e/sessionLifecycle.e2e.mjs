@@ -113,6 +113,63 @@ async function selectTerminalMarker(page, marker) {
   })
 }
 
+const terminalSelectionMarker = 'MYSERVERSELECTION'
+
+async function assertTerminalRowRendering(page, host) {
+  const rowSelector = JSON.stringify(`${host} .xterm-rows > div`)
+  const marker = JSON.stringify(terminalSelectionMarker)
+  await waitFor(page, `Array.from(document.querySelectorAll(${rowSelector})).some(row => row.textContent.trim() === ${marker})`)
+  await page.cdp.send('Page.bringToFront')
+  await selectTerminalMarker(page, terminalSelectionMarker)
+  const selection = await waitFor(page, `(() => {
+    const box = document.querySelector(${JSON.stringify(`${host} .xterm-selection > div`)})
+    if (!box) return null
+    const rect = box.getBoundingClientRect()
+    return {
+      clip: { x: Math.ceil(rect.x) + 1, y: Math.ceil(rect.y) + 1,
+        width: Math.floor(rect.width) - 3, height: Math.floor(rect.height) - 3, scale: 1 },
+      background: getComputedStyle(box).backgroundColor,
+    }
+  })()`)
+  const screenshot = await page.cdp.send('Page.captureScreenshot', { format: 'png', clip: selection.clip })
+  const painted = await evaluate(page, `(${(async (png, background) => {
+    const response = await fetch('data:image/png;base64,' + png)
+    const image = await createImageBitmap(await response.blob())
+    const canvas = document.createElement('canvas')
+    canvas.width = image.width
+    canvas.height = image.height
+    const context = canvas.getContext('2d')
+    context.fillStyle = background
+    context.fillRect(0, 0, 1, 1)
+    const [red, green, blue] = context.getImageData(0, 0, 1, 1).data
+    context.drawImage(image, 0, 0)
+    const { data } = context.getImageData(0, 0, image.width, image.height)
+    let backgroundPixels = 0
+    let textPixels = 0
+    for (let i = 0; i < data.length; i += 4) {
+      const difference = Math.max(Math.abs(data[i] - red), Math.abs(data[i + 1] - green), Math.abs(data[i + 2] - blue))
+      if (difference === 0) backgroundPixels++
+      if (difference > 40) textPixels++
+    }
+    return { backgroundPixels, textPixels }
+  }).toString()})(${JSON.stringify(screenshot.data)}, ${JSON.stringify(selection.background)})`)
+  assert.ok(painted.backgroundPixels > 20 && painted.textPixels > 20, `${host} 应同时绘出选区底色和文字，实际像素 ${JSON.stringify(painted)}`)
+
+  const overflow = await evaluate(page, `(() => {
+    const row = document.querySelector(${rowSelector})
+    const style = getComputedStyle(row)
+    return {
+      x: style.overflowX,
+      y: style.overflowY,
+      fontSize: Number.parseFloat(style.fontSize),
+      paddingRight: Number.parseFloat(getComputedStyle(row.closest('.xterm')).paddingRight),
+    }
+  })()`)
+  assert.equal(overflow.x, 'visible', `${host} 应保留水平方向伸出的字形`)
+  assert.equal(overflow.y, 'clip', `${host} 应裁住行的上下边界`)
+  assert.ok(overflow.paddingRight >= overflow.fontSize * 0.15)
+}
+
 function run(command, args, options) {
   const result = spawnSync(command, args, { stdio: 'inherit', ...options })
   if (result.status !== 0) throw new Error(`${command} ${args.join(' ')} 失败`)
@@ -665,22 +722,13 @@ try {
   await waitFor(localTab1, `document.querySelector('.terminal-status')?.textContent?.includes('PTY 已就绪')`)
   await sleep(250)
 
-  const localTerminalRowOverflow = await evaluate(localTab1, `(() => {
-    const row = document.querySelector('.terminal-host.visible .xterm-rows > div')
-    if (!row) return null
-    const style = getComputedStyle(row)
-    const xterm = getComputedStyle(row.closest('.xterm'))
-    return {
-      overflowX: style.overflowX,
-      clipPath: style.clipPath,
-      fontSize: Number.parseFloat(style.fontSize),
-      paddingRight: Number.parseFloat(xterm.paddingRight),
-    }
+  await evaluate(localTab1, `(() => {
+    const socket = window.__trackedWebSockets.find(socket =>
+      new URL(socket.url).pathname === '/ws' && socket.readyState === WebSocket.OPEN)
+    socket.send(JSON.stringify({ type: 'input', data: ${JSON.stringify(`echo ${terminalSelectionMarker}\r`)} }))
   })()`)
-  assert.equal(localTerminalRowOverflow?.overflowX, 'visible', '本机终端行必须允许最后一个字形超出字宽绘制')
-  assert.match(localTerminalRowOverflow.clipPath, /^inset\(/, '本机终端行仍需裁住上下边界')
-  assert.ok(localTerminalRowOverflow.paddingRight >= localTerminalRowOverflow.fontSize * 0.15)
-  result.checks.localTerminalGlyphOverhangVisible = true
+  await assertTerminalRowRendering(localTab1, '.terminal-host.visible')
+  result.checks.localTerminalRowRendering = true
 
   if (process.platform === 'win32') {
     await localTab1.cdp.send('Page.bringToFront')
@@ -786,23 +834,13 @@ try {
   await waitFor(remote, `document.querySelector('.remote-pair-state')?.textContent?.includes('已配对')`)
   await waitFor(remote, `!!document.querySelector('#remote-session-select')`)
   await waitFor(remote, `${readRemoteOptionsExpression()}.some(option => option.value === '1')`)
-  await waitFor(remote, `!!document.querySelector('.remote-terminal-host .xterm-rows > div')`)
-  const remoteTerminalRowOverflow = await evaluate(remote, `(() => {
-    const row = document.querySelector('.remote-terminal-host .xterm-rows > div')
-    if (!row) return null
-    const style = getComputedStyle(row)
-    const xterm = getComputedStyle(row.closest('.xterm'))
-    return {
-      overflowX: style.overflowX,
-      clipPath: style.clipPath,
-      fontSize: Number.parseFloat(style.fontSize),
-      paddingRight: Number.parseFloat(xterm.paddingRight),
-    }
+  await evaluate(remote, `(() => {
+    const picker = document.querySelector('#remote-session-select')
+    picker.value = '1'
+    picker.dispatchEvent(new Event('change', { bubbles: true }))
   })()`)
-  assert.equal(remoteTerminalRowOverflow?.overflowX, 'visible', '远程终端行必须允许最后一个字形超出字宽绘制')
-  assert.match(remoteTerminalRowOverflow.clipPath, /^inset\(/, '远程终端行仍需裁住上下边界')
-  assert.ok(remoteTerminalRowOverflow.paddingRight >= remoteTerminalRowOverflow.fontSize * 0.15)
-  result.checks.remoteTerminalGlyphOverhangVisible = true
+  await assertTerminalRowRendering(remote, '.remote-terminal-host')
+  result.checks.remoteTerminalRowRendering = true
 
   const createStartedAt = await remoteCreate(remote)
   await waitFor(localTab1, `document.querySelectorAll('.term-item').length === 2`)

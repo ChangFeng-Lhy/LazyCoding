@@ -959,9 +959,8 @@ mod tests {
             .runtime
             .public
             .update_config(PublicAccessConfig {
-                origin: "https://remote.example:3397".into(),
-                trusted_proxy_peers: vec!["127.0.0.1/32".into()],
-                trusted_proxy_hops: 1,
+                address: "remote.example".into(),
+                enabled: true,
             })
             .unwrap();
         let mut headers = HeaderMap::new();

@@ -25,7 +25,7 @@ use ashpd::{
 use axum::{
     Json, Router,
     body::Body,
-    extract::{ConnectInfo, Extension, Query, RawQuery, Request, State},
+    extract::{ConnectInfo, Query, RawQuery, Request, State},
     http::{
         HeaderMap, HeaderName, StatusCode,
         header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE},
@@ -98,13 +98,9 @@ struct LanSettingRequest {
 #[serde(rename_all = "camelCase")]
 struct PublicAccessRequest {
     enabled: bool,
-    origin: String,
-    trusted_proxy_peers: Vec<String>,
-    trusted_proxy_hops: usize,
+    #[serde(default, alias = "origin")]
+    address: String,
 }
-
-#[derive(Clone, Copy)]
-struct TrustedClientIp(IpAddr);
 
 #[derive(Deserialize)]
 struct OpenProjectsRequest {
@@ -150,8 +146,6 @@ struct ShellSelectionRequest {
 }
 
 const MAX_SESSION_LABEL_CHARS: usize = 120;
-const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
-const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -187,31 +181,29 @@ async fn main() -> Result<()> {
     } else {
         Transport::Https
     };
-    let tls_material = if local_transport.is_https() {
-        match TlsMaterial::load_or_create(
-            &config_dir,
-            &lan_ips.iter().map(|(_, ip)| *ip).collect::<Vec<_>>(),
-        ) {
-            Ok(material) => Some(Arc::new(material)),
-            Err(error) => {
-                eprintln!("本机 HTTPS 暂不可用，继续提供仅绑定回环地址的 HTTP 终端：{error:#}");
-                local_transport = Transport::Http;
-                None
-            }
+    let saved_public_host = saved_settings
+        .public_access
+        .enabled
+        .then(|| {
+            saved_settings
+                .public_access
+                .validate(state::configured_public_port())
+                .ok()
+                .map(|config| config.address().to_string())
+        })
+        .flatten();
+    // 公网入口始终使用 TLS；即使本机和局域网被强制为 HTTP，也需要保留证书材料。
+    let tls_material = match TlsMaterial::load_or_create(
+        &config_dir,
+        &lan_ips.iter().map(|(_, ip)| *ip).collect::<Vec<_>>(),
+        saved_public_host.as_deref(),
+    ) {
+        Ok(material) => Some(Arc::new(material)),
+        Err(error) => {
+            eprintln!("TLS 证书暂不可用：{error:#}");
+            local_transport = Transport::Http;
+            None
         }
-    } else if lan_transport.is_https() {
-        match TlsMaterial::load_or_create(
-            &config_dir,
-            &lan_ips.iter().map(|(_, ip)| *ip).collect::<Vec<_>>(),
-        ) {
-            Ok(material) => Some(Arc::new(material)),
-            Err(error) => {
-                eprintln!("局域网 HTTPS 暂不可用，保留本机终端：{error:#}");
-                None
-            }
-        }
-    } else {
-        None
     };
     let pin = generate_pin()?;
     let pairing = PairingManager::new(pin.clone());
@@ -255,10 +247,10 @@ async fn main() -> Result<()> {
         );
     }
 
-    if saved_settings.lan_enabled
-        && let Err(error) = start_lan_server(&runtime).await
-    {
+    let mut recovered_lan_enabled = saved_settings.lan_enabled;
+    if recovered_lan_enabled && let Err(error) = start_lan_server(&runtime).await {
         eprintln!("无法恢复局域网监听：{error:#}");
+        recovered_lan_enabled = false;
         let _ = save_settings(
             &config_dir,
             &SavedSettings {
@@ -268,6 +260,23 @@ async fn main() -> Result<()> {
                 project_roots: saved_settings.project_roots.clone(),
             },
         );
+    }
+    if saved_settings.public_access.enabled {
+        let mut restored = saved_settings.public_access.clone();
+        restored.enabled = true;
+        if let Err(error) = configure_public_access(&runtime, restored.clone(), true, false).await {
+            eprintln!("无法恢复公网监听：{error:#}");
+            restored.enabled = false;
+            let _ = save_settings(
+                &config_dir,
+                &SavedSettings {
+                    lan_enabled: recovered_lan_enabled,
+                    public_access: restored,
+                    shell_id: saved_settings.shell_id.clone(),
+                    project_roots: saved_settings.project_roots.clone(),
+                },
+            );
+        }
     }
     let lan_address_monitor = tokio::spawn(monitor_lan_addresses(Arc::clone(&runtime)));
 
@@ -295,6 +304,14 @@ async fn main() -> Result<()> {
             material.ca_cert_path.display(),
             material.ca_fingerprint
         );
+    }
+    if let Some(public) = runtime
+        .public
+        .is_enabled()
+        .then(|| runtime.public.validated_config())
+        .flatten()
+    {
+        println!("公网远程访问：{}/remote", public.origin());
     }
     print_remote_access(&runtime, &lan_usable_addresses());
 
@@ -333,6 +350,7 @@ async fn main() -> Result<()> {
         _ = wait_for_shutdown(runtime.subscribe_shutdown()) => None,
     };
     stop_lan_server(&runtime).await;
+    stop_public_server_for_shutdown(&runtime).await;
     lan_address_monitor.abort();
     shutdown_sessions(&runtime);
     local_handle.shutdown();
@@ -886,7 +904,6 @@ fn sanitize_session_label(value: &str) -> Option<String> {
 async fn pair(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    source_ip: Option<axum::extract::Extension<TrustedClientIp>>,
     Json(request): Json<PairRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let result = match state.endpoint {
@@ -903,12 +920,9 @@ async fn pair(
             peer.ip(),
         ),
         EndpointKind::Public => {
-            let Some(Extension(TrustedClientIp(client_ip))) = source_ip else {
-                return Err(api_error(StatusCode::FORBIDDEN, "请求来源不受允许"));
-            };
             let result = state
                 .pairing
-                .verify_public_challenge(&request.code, client_ip);
+                .verify_public_challenge(&request.code, peer.ip());
             if !state.public.is_enabled() {
                 state.pairing.revoke_public_access();
                 return Err(api_error(StatusCode::SERVICE_UNAVAILABLE, "公网访问已关闭"));
@@ -975,16 +989,31 @@ async fn update_public_access_settings(
             "只能在本机工作台设置公网访问",
         ));
     }
-    let public_config = PublicAccessConfig {
-        origin: request.origin,
-        trusted_proxy_peers: request.trusted_proxy_peers,
-        trusted_proxy_hops: request.trusted_proxy_hops,
+
+    let port = state.public.port();
+    let requested = PublicAccessConfig {
+        address: request.address.trim().to_string(),
+        enabled: request.enabled,
     };
-    if request.enabled {
-        public_config
-            .validate()
-            .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
-    }
+    let normalized_address = if request.enabled {
+        requested
+            .validate(port)
+            .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?
+            .address()
+            .to_string()
+    } else if requested.address.is_empty() {
+        let current = state.public.saved_config().address;
+        current.trim().to_string()
+    } else {
+        requested
+            .validate(port)
+            .map(|validated| validated.address().to_string())
+            .unwrap_or_else(|_| requested.address.clone())
+    };
+    let public_config = PublicAccessConfig {
+        address: normalized_address,
+        enabled: request.enabled,
+    };
 
     let mut settings = load_settings(&state.config_dir);
     settings.public_access = public_config.clone();
@@ -999,11 +1028,37 @@ async fn update_public_access_settings(
         return Ok(Json(public_access_payload(&state)));
     }
 
-    save_settings(&state.config_dir, &settings)
-        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    configure_public_access(&state.runtime, public_config, true, false)
-        .await
-        .map_err(|error| api_error(StatusCode::CONFLICT, format!("无法开启公网访问：{error:#}")))?;
+    if let Err(error) =
+        configure_public_access(&state.runtime, public_config.clone(), true, false).await
+    {
+        let failed = PublicAccessConfig {
+            address: public_config.address,
+            enabled: false,
+        };
+        state.public.load_config(failed.clone());
+        settings.public_access = failed;
+        let _ = save_settings(&state.config_dir, &settings);
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            format!("无法开启公网访问：{error:#}"),
+        ));
+    }
+    if let Err(error) = save_settings(&state.config_dir, &settings) {
+        let _ = configure_public_access(
+            &state.runtime,
+            PublicAccessConfig {
+                address: public_config.address,
+                enabled: false,
+            },
+            false,
+            false,
+        )
+        .await;
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error.to_string(),
+        ));
+    }
     Ok(Json(public_access_payload(&state)))
 }
 
@@ -1029,20 +1084,20 @@ async fn rotate_public_challenge(
 
 fn public_access_payload(state: &AppState) -> Value {
     let config = state.public.saved_config();
-    let challenge = if state.public.is_enabled() {
-        state.pairing.public_challenge_status()
-    } else {
-        None
-    };
-    json!({
+    let mut payload = json!({
         "enabled": state.public.is_enabled(),
-        "origin": config.origin,
-        "trustedProxyPeers": config.trusted_proxy_peers,
-        "trustedProxyHops": config.trusted_proxy_hops,
-        "upstream": format!("http://127.0.0.1:{}", state.public.upstream_port()),
-        "pairingChallenge": challenge.as_ref().map(|challenge| challenge.code.as_str()),
-        "challengeExpiresInSeconds": challenge.map(|challenge| challenge.expires_in_seconds),
-    })
+        "address": config.address,
+    });
+    if let Some(challenge) = state
+        .public
+        .is_enabled()
+        .then(|| state.pairing.public_challenge_status())
+        .flatten()
+    {
+        payload["pairingChallenge"] = json!(challenge.code);
+        payload["challengeExpiresInSeconds"] = json!(challenge.expires_in_seconds);
+    }
+    payload
 }
 
 async fn remote_sessions(
@@ -1231,9 +1286,6 @@ fn remote_service_payload(state: &AppState, include_pin: bool) -> Value {
 }
 
 async fn ca_certificate(State(state): State<AppState>) -> Response {
-    if state.endpoint == EndpointKind::Public {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     let Some(material) = state.tls.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -1317,7 +1369,7 @@ async fn trust_local_ca(
 
 async fn request_guard(
     State(state): State<AppState>,
-    mut request: Request<Body>,
+    request: Request<Body>,
     next: Next,
 ) -> Response {
     let authority = request
@@ -1332,19 +1384,13 @@ async fn request_guard(
         let Some(config) = state.public.validated_config() else {
             return api_error(StatusCode::SERVICE_UNAVAILABLE, "公网访问配置无效").into_response();
         };
-        let Some(ConnectInfo(peer)) = request.extensions().get::<ConnectInfo<SocketAddr>>() else {
-            return api_error(StatusCode::FORBIDDEN, "无法验证反向代理来源").into_response();
-        };
-        let Some(forwarded_for) = single_header(request.headers(), &X_FORWARDED_FOR) else {
-            return api_error(StatusCode::FORBIDDEN, "无法验证反向代理客户端地址").into_response();
-        };
-        let Some(forwarded_proto) = single_header(request.headers(), &X_FORWARDED_PROTO) else {
-            return api_error(StatusCode::FORBIDDEN, "无法验证 HTTPS 入口").into_response();
-        };
-        let Some(client_ip) = config.client_ip(peer.ip(), forwarded_for, forwarded_proto) else {
-            return api_error(StatusCode::FORBIDDEN, "反向代理来源不受允许").into_response();
-        };
-        request.extensions_mut().insert(TrustedClientIp(client_ip));
+        if request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .is_none()
+        {
+            return api_error(StatusCode::FORBIDDEN, "无法验证客户端连接").into_response();
+        }
 
         let host_matches = public_request_host_matches(request.headers(), authority, &config);
         if !host_matches {
@@ -1469,7 +1515,9 @@ fn public_api_route_allowed(path: &str, method: &axum::http::Method) -> bool {
 
 fn public_static_route_allowed(path: &str, method: &axum::http::Method) -> bool {
     (method == axum::http::Method::GET || method == axum::http::Method::HEAD)
-        && (path == "/remote" || path == "/favicon.svg" || path.starts_with("/assets/"))
+        && (matches!(path, "/remote" | "/favicon.svg" | "/ca.crt")
+            || path.starts_with("/assets/")
+            || path.starts_with("/fonts/"))
 }
 
 fn remote_git_read_allowed(request: &Request<Body>, state: &AppState) -> bool {
@@ -1543,8 +1591,15 @@ async fn enable_lan_with_addresses(
 
     if runtime.lan_transport.is_https() {
         let material = runtime.tls.as_ref().context("HTTPS 已启用但未加载证书")?;
+        let public_host = runtime
+            .public
+            .is_enabled()
+            .then(|| runtime.public.validated_config())
+            .flatten()
+            .map(|config| config.address().to_string());
         material.regenerate_server_certificate(
             &addresses.iter().map(|(_, ip)| *ip).collect::<Vec<_>>(),
+            public_host.as_deref(),
         )?;
     }
 
@@ -1634,8 +1689,15 @@ async fn restart_lan_for_address_change(
     }
     if runtime.lan_transport.is_https() {
         let material = runtime.tls.as_ref().context("HTTPS 已启用但未加载证书")?;
+        let public_host = runtime
+            .public
+            .is_enabled()
+            .then(|| runtime.public.validated_config())
+            .flatten()
+            .map(|config| config.address().to_string());
         material.regenerate_server_certificate(
             &addresses.iter().map(|(_, ip)| *ip).collect::<Vec<_>>(),
+            public_host.as_deref(),
         )?;
     }
     enable_lan_with_addresses(runtime, addresses).await
@@ -1681,14 +1743,22 @@ async fn configure_public_access(
     let mut slot = runtime.public.slot().await;
     if !enabled {
         stop_public_server(runtime, &mut slot).await;
-        runtime.public.load_config(config);
+        runtime.public.load_config(PublicAccessConfig {
+            address: config.address,
+            enabled: false,
+        });
         return Ok(());
     }
 
-    config.validate().map_err(anyhow::Error::msg)?;
+    let port = runtime.public.port();
+    let validated = config.validate(port).map_err(anyhow::Error::msg)?;
+    let normalized = PublicAccessConfig {
+        address: validated.address().to_string(),
+        enabled: true,
+    };
     if runtime.public.is_enabled()
         && slot.handle.is_some()
-        && runtime.public.saved_config() == config
+        && runtime.public.saved_config() == normalized
     {
         if rotate_challenge {
             runtime.pairing.create_public_challenge()?;
@@ -1699,41 +1769,92 @@ async fn configure_public_access(
     stop_public_server(runtime, &mut slot).await;
     runtime
         .public
-        .update_config(config)
+        .update_config(normalized)
         .map_err(anyhow::Error::msg)?;
-    runtime.pairing.create_public_challenge()?;
 
-    let address = SocketAddr::from(([127, 0, 0, 1], runtime.public.upstream_port()));
+    let material = match runtime.tls.as_ref() {
+        Some(material) => material,
+        None => {
+            runtime.public.set_enabled(false);
+            runtime.pairing.revoke_public_access();
+            anyhow::bail!("公网访问需要 HTTPS 证书，但证书材料不可用");
+        }
+    };
+    let lan_ips = lan_usable_addresses()
+        .into_iter()
+        .map(|(_, ip)| ip)
+        .collect::<Vec<_>>();
+    if let Err(error) =
+        material.regenerate_server_certificate(&lan_ips, Some(validated.host_for_tls()))
+    {
+        runtime.public.set_enabled(false);
+        runtime.pairing.revoke_public_access();
+        return Err(error.context("无法生成公网 HTTPS 证书"));
+    }
+    let tls = match RustlsConfig::from_pem_file(&material.cert_path, &material.key_path).await {
+        Ok(config) => config,
+        Err(error) => {
+            runtime.public.set_enabled(false);
+            runtime.pairing.revoke_public_access();
+            return Err(error).context("无法加载公网 HTTPS 证书");
+        }
+    };
+
+    let address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
     let listener = match std::net::TcpListener::bind(address) {
         Ok(listener) => listener,
         Err(error) => {
+            runtime.public.set_enabled(false);
             runtime.pairing.revoke_public_access();
-            return Err(error).with_context(|| format!("无法绑定 loopback upstream {address}"));
+            return Err(error)
+                .with_context(|| format!("无法绑定公网端口 {port}（{address} 可能已被占用）"));
         }
     };
-    runtime
-        .public
-        .set_upstream_port(listener.local_addr()?.port());
-    listener.set_nonblocking(true)?;
+    if let Err(error) = listener.set_nonblocking(true) {
+        runtime.public.set_enabled(false);
+        runtime.pairing.revoke_public_access();
+        return Err(error.into());
+    }
     let app = build_router(AppState {
         runtime: Arc::clone(runtime),
         endpoint: EndpointKind::Public,
     });
     let handle = Handle::new();
-    let server = axum_server::from_tcp(listener)?.handle(handle.clone());
-    slot.handle = Some(handle);
+    let server = match axum_server::from_tcp_rustls(listener, tls) {
+        Ok(server) => server.handle(handle.clone()),
+        Err(error) => {
+            runtime.public.set_enabled(false);
+            runtime.pairing.revoke_public_access();
+            return Err(error.into());
+        }
+    };
+
+    if let Err(error) = runtime.pairing.create_public_challenge() {
+        runtime.public.set_enabled(false);
+        runtime.pairing.revoke_public_access();
+        return Err(error);
+    }
     runtime.public.set_enabled(true);
     let server_runtime = Arc::clone(runtime);
     let task = tokio::spawn(async move {
-        if let Err(error) = server
+        let result = server
             .serve(app.into_make_service_with_connect_info::<SocketAddr>())
-            .await
-        {
+            .await;
+        if server_runtime.public.is_enabled() {
             server_runtime.public.set_enabled(false);
             server_runtime.pairing.revoke_public_access();
-            eprintln!("公网 loopback upstream 异常退出：{error}");
+            let mut slot = server_runtime.public.slot().await;
+            slot.handle.take();
+            slot.task.take();
+            match result {
+                Ok(()) => eprintln!("公网 HTTPS 服务意外结束，已关闭公网访问并撤销令牌"),
+                Err(error) => {
+                    eprintln!("公网 HTTPS 服务异常退出，已关闭公网访问并撤销令牌：{error}")
+                }
+            }
         }
     });
+    slot.handle = Some(handle);
     slot.task = Some(task);
     Ok(())
 }
@@ -1754,6 +1875,11 @@ async fn stop_public_server(runtime: &Arc<Runtime>, slot: &mut state::PublicServ
         task.abort();
         let _ = task.await;
     }
+}
+
+async fn stop_public_server_for_shutdown(runtime: &Arc<Runtime>) {
+    let mut slot = runtime.public.slot().await;
+    stop_public_server(runtime, &mut slot).await;
 }
 
 fn resolve_home() -> Result<PathBuf> {
@@ -2773,7 +2899,7 @@ async fn git_commit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::LAN_PORT;
+    use crate::state::{LAN_PORT, PUBLIC_PORT};
     use tower::ServiceExt;
 
     struct TestContext {
@@ -2795,7 +2921,7 @@ mod tests {
             std::process::id(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ));
-        let tls = Arc::new(TlsMaterial::load_or_create(&config, &[]).unwrap());
+        let tls = Arc::new(TlsMaterial::load_or_create(&config, &[], None).unwrap());
         let pairing = PairingManager::new("12345".into());
         let local_token = pairing
             .issue_token_for(ClientRole::Local, EndpointKind::Local)
@@ -2831,24 +2957,28 @@ mod tests {
             .state
             .public
             .update_config(PublicAccessConfig {
-                origin: "https://remote.example:3397".into(),
-                trusted_proxy_peers: vec!["127.0.0.1/32".into()],
-                trusted_proxy_hops: 1,
+                address: "remote.example".into(),
+                enabled: true,
             })
             .unwrap();
         context.state.public.set_enabled(true);
         context
     }
 
+    fn reserve_tcp_port() -> u16 {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
     fn test_state() -> AppState {
         test_context(EndpointKind::Local).state
     }
 
-    fn host_for(endpoint: EndpointKind) -> &'static str {
+    fn host_for(endpoint: EndpointKind) -> String {
         match endpoint {
-            EndpointKind::Local => "127.0.0.1:3000",
-            EndpointKind::Lan => "192.168.1.2:3443",
-            EndpointKind::Public => "remote.example:3397",
+            EndpointKind::Local => "127.0.0.1:3000".to_string(),
+            EndpointKind::Lan => "192.168.1.2:3443".to_string(),
+            EndpointKind::Public => format!("remote.example:{}", PUBLIC_PORT),
         }
     }
 
@@ -2867,10 +2997,7 @@ mod tests {
             .uri(path)
             .header("host", host_for(endpoint));
         if endpoint == EndpointKind::Public {
-            builder = builder
-                .header("origin", "https://remote.example:3397")
-                .header("x-forwarded-for", "198.51.100.20")
-                .header("x-forwarded-proto", "https");
+            builder = builder.header("origin", format!("https://remote.example:{PUBLIC_PORT}"));
         }
         if let Some(token) = token {
             builder = builder.header("authorization", format!("Bearer {token}"));
@@ -2878,7 +3005,7 @@ mod tests {
         let mut request = builder.body(Body::empty()).unwrap();
         if endpoint == EndpointKind::Public {
             request.extensions_mut().insert(ConnectInfo(
-                "127.0.0.1:50000".parse::<SocketAddr>().unwrap(),
+                "198.51.100.20:50000".parse::<SocketAddr>().unwrap(),
             ));
         }
         request
@@ -2897,10 +3024,7 @@ mod tests {
             .header("host", host_for(endpoint))
             .header("content-type", "application/json");
         if endpoint == EndpointKind::Public {
-            builder = builder
-                .header("origin", "https://remote.example:3397")
-                .header("x-forwarded-for", "198.51.100.20")
-                .header("x-forwarded-proto", "https");
+            builder = builder.header("origin", format!("https://remote.example:{PUBLIC_PORT}"));
         }
         if let Some(token) = token {
             builder = builder.header("authorization", format!("Bearer {token}"));
@@ -2908,7 +3032,7 @@ mod tests {
         let mut request = builder.body(Body::from(body.to_string())).unwrap();
         if endpoint == EndpointKind::Public {
             request.extensions_mut().insert(ConnectInfo(
-                "127.0.0.1:50000".parse::<SocketAddr>().unwrap(),
+                "198.51.100.20:50000".parse::<SocketAddr>().unwrap(),
             ));
         }
         request
@@ -2921,13 +3045,8 @@ mod tests {
         host: Option<&str>,
         origin: Option<&str>,
         peer: &str,
-        forwarded_for: &str,
     ) -> Request<Body> {
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("x-forwarded-for", forwarded_for)
-            .header("x-forwarded-proto", "https");
+        let mut builder = Request::builder().method(method).uri(path);
         if let Some(host) = host {
             builder = builder.header("host", host);
         }
@@ -2938,6 +3057,63 @@ mod tests {
             builder = builder.header("authorization", format!("Bearer {token}"));
         }
         let mut request = builder.body(Body::empty()).unwrap();
+        request.extensions_mut().insert(ConnectInfo(
+            format!("{peer}:50000").parse::<SocketAddr>().unwrap(),
+        ));
+        request
+    }
+
+    fn public_tls_request(host: &str, port: u16, path: &str) -> String {
+        format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n")
+    }
+
+    #[allow(deprecated)]
+    async fn connect_public_tls(
+        state: &AppState,
+        port: u16,
+        host: &str,
+    ) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+        let material = state.tls.as_ref().expect("test TLS material");
+        let mut roots = rustls::RootCertStore::empty();
+        for certificate in
+            rustls_pemfile::certs(&mut std::io::Cursor::new(material.ca_pem.as_bytes()))
+        {
+            roots.add(certificate.unwrap()).unwrap();
+        }
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let tcp = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from(host.to_string()).unwrap();
+        connector.connect(server_name, tcp).await.unwrap()
+    }
+
+    fn public_websocket_request(port: u16, path: &str) -> Request<()> {
+        Request::builder()
+            .uri(format!("wss://remote.example:{port}{path}"))
+            .header("host", format!("remote.example:{port}"))
+            .header("origin", format!("https://remote.example:{port}"))
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(())
+            .unwrap()
+    }
+
+    fn public_pair_request(peer: &str, forwarded_for: &str, code: &str) -> Request<Body> {
+        let mut request = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/api/pair")
+            .header("host", format!("remote.example:{PUBLIC_PORT}"))
+            .header("origin", format!("https://remote.example:{PUBLIC_PORT}"))
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", forwarded_for)
+            .body(Body::from(json!({ "code": code }).to_string()))
+            .unwrap();
         request.extensions_mut().insert(ConnectInfo(
             format!("{peer}:50000").parse::<SocketAddr>().unwrap(),
         ));
@@ -2991,12 +3167,11 @@ mod tests {
     }
 
     #[test]
-    fn public_configuration_persists_without_reopening_the_endpoint_on_restart() {
+    fn public_configuration_persists_address_and_enabled_and_loads_legacy_proxy_settings() {
         let context = test_context(EndpointKind::Local);
         let config = PublicAccessConfig {
-            origin: "https://remote.example:3397".into(),
-            trusted_proxy_peers: vec!["127.0.0.1/32".into()],
-            trusted_proxy_hops: 1,
+            address: "remote.example".into(),
+            enabled: true,
         };
         let serialized = serde_json::to_value(&SavedSettings {
             lan_enabled: true,
@@ -3004,7 +3179,13 @@ mod tests {
             ..SavedSettings::default()
         })
         .unwrap();
-        assert!(serialized.get("publicEnabled").is_none());
+        assert_eq!(serialized["publicAccess"]["address"], "remote.example");
+        assert_eq!(serialized["publicAccess"]["enabled"], true);
+        assert!(
+            serialized["publicAccess"]
+                .get("trustedProxyPeers")
+                .is_none()
+        );
         save_settings(
             &context.state.config_dir,
             &SavedSettings {
@@ -3016,12 +3197,30 @@ mod tests {
         .unwrap();
         let restored = load_settings(&context.state.config_dir);
         assert_eq!(restored.public_access, config);
-        context.state.public.load_config(restored.public_access);
-        assert!(!context.state.public.is_enabled());
+
+        let legacy: SavedSettings = serde_json::from_value(json!({
+            "lanEnabled": true,
+            "publicAccess": {
+                "origin": "https://legacy.example:3397",
+                "trustedProxyPeers": ["127.0.0.1/32"],
+                "trustedProxyHops": 2
+            }
+        }))
+        .unwrap();
+        assert_eq!(legacy.public_access.address, "https://legacy.example:3397");
+        assert!(!legacy.public_access.enabled);
+        assert_eq!(
+            legacy
+                .public_access
+                .validate(PUBLIC_PORT)
+                .unwrap()
+                .address(),
+            "legacy.example"
+        );
     }
 
     #[tokio::test]
-    async fn public_endpoint_checks_exact_host_origin_and_proxy_peer() {
+    async fn public_endpoint_checks_exact_host_origin_and_direct_peer() {
         let context = public_context();
         let app = build_router(context.state.clone());
         let accepted = app
@@ -3032,8 +3231,7 @@ mod tests {
                 None,
                 Some("remote.example:3397"),
                 Some("https://remote.example:3397"),
-                "127.0.0.1",
-                "198.51.100.20",
+                "203.0.113.20",
             ))
             .await
             .unwrap();
@@ -3043,12 +3241,10 @@ mod tests {
             .uri("https://remote.example:3398/api/pair/info")
             .header("host", "remote.example:3397")
             .header("origin", "https://remote.example:3397")
-            .header("x-forwarded-for", "198.51.100.20")
-            .header("x-forwarded-proto", "https")
             .body(Body::empty())
             .unwrap();
         mismatched_authority.extensions_mut().insert(ConnectInfo(
-            "127.0.0.1:50000".parse::<SocketAddr>().unwrap(),
+            "203.0.113.20:50000".parse::<SocketAddr>().unwrap(),
         ));
         let response = app.clone().oneshot(mismatched_authority).await.unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
@@ -3056,12 +3252,10 @@ mod tests {
         let mut authority_only = Request::builder()
             .uri("https://remote.example:3397/api/pair/info")
             .header("origin", "https://remote.example:3397")
-            .header("x-forwarded-for", "198.51.100.20")
-            .header("x-forwarded-proto", "https")
             .body(Body::empty())
             .unwrap();
         authority_only.extensions_mut().insert(ConnectInfo(
-            "127.0.0.1:50000".parse::<SocketAddr>().unwrap(),
+            "203.0.113.20:50000".parse::<SocketAddr>().unwrap(),
         ));
         let response = app.clone().oneshot(authority_only).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -3099,8 +3293,7 @@ mod tests {
                     None,
                     host,
                     origin,
-                    "127.0.0.1",
-                    "198.51.100.20",
+                    "203.0.113.20",
                 ))
                 .await
                 .unwrap();
@@ -3119,26 +3312,25 @@ mod tests {
                 None,
                 Some("remote.example:3397"),
                 None,
-                "127.0.0.1",
-                "198.51.100.20",
+                "203.0.113.20",
             ))
             .await
             .unwrap();
         assert_eq!(missing_origin.status(), StatusCode::FORBIDDEN);
 
-        let untrusted_proxy = app
-            .oneshot(public_request_with(
-                "/api/pair/info",
-                axum::http::Method::GET,
-                None,
-                Some("remote.example:3397"),
-                Some("https://remote.example:3397"),
-                "127.0.0.2",
-                "203.0.113.9",
-            ))
-            .await
+        let mut spoofed_forwarded = Request::builder()
+            .uri("/api/pair/info")
+            .header("host", "remote.example:3397")
+            .header("origin", "https://remote.example:3397")
+            .header("x-forwarded-for", "8.8.8.8")
+            .header("x-forwarded-proto", "http")
+            .body(Body::empty())
             .unwrap();
-        assert_eq!(untrusted_proxy.status(), StatusCode::FORBIDDEN);
+        spoofed_forwarded.extensions_mut().insert(ConnectInfo(
+            "203.0.113.20:50000".parse::<SocketAddr>().unwrap(),
+        ));
+        let response = app.oneshot(spoofed_forwarded).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -3207,7 +3399,7 @@ mod tests {
             assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
         }
 
-        for path in ["/", "/ca.crt", "/index.html"] {
+        for path in ["/", "/index.html"] {
             let response = app
                 .clone()
                 .oneshot(api_request_for(
@@ -3219,6 +3411,19 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+        for path in ["/ca.crt", "/fonts/JetBrainsMonoNerdSymbols.woff2"] {
+            let response = app
+                .clone()
+                .oneshot(api_request_for(
+                    EndpointKind::Public,
+                    path,
+                    axum::http::Method::GET,
+                    Some(&context.remote_token),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
         }
 
         let query = form_urlencoded::Serializer::new(String::new())
@@ -3252,8 +3457,16 @@ mod tests {
             &axum::http::Method::HEAD
         ));
         assert!(!public_static_route_allowed("/", &axum::http::Method::GET));
-        assert!(!public_static_route_allowed(
+        assert!(public_static_route_allowed(
             "/ca.crt",
+            &axum::http::Method::GET
+        ));
+        assert!(public_static_route_allowed(
+            "/fonts/JetBrainsMonoNerdSymbols.woff2",
+            &axum::http::Method::GET
+        ));
+        assert!(!public_static_route_allowed(
+            "/index.html",
             &axum::http::Method::GET
         ));
         assert!(!public_static_route_allowed(
@@ -3341,9 +3554,7 @@ mod tests {
                 Some(&context.local_token),
                 json!({
                     "enabled": false,
-                    "origin": "https://remote.example:3397",
-                    "trustedProxyPeers": ["127.0.0.1/32"],
-                    "trustedProxyHops": 1,
+                    "address": "remote.example",
                 }),
             ))
             .await
@@ -3371,19 +3582,120 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_upstream_starts_on_loopback_and_closes_with_its_endpoint() {
+    async fn public_settings_api_exposes_only_address_and_enabled_state() {
+        let context = test_context(EndpointKind::Local);
+        let port = reserve_tcp_port();
+        context.state.public.set_port(port);
+        let app = build_router(context.state.clone());
+        let response = app
+            .clone()
+            .oneshot(api_json_request_for(
+                EndpointKind::Local,
+                "/api/public/access",
+                axum::http::Method::PUT,
+                Some(&context.local_token),
+                json!({
+                    "enabled": true,
+                    "address": "remote.example",
+                    "trustedProxyPeers": ["127.0.0.1/32"],
+                    "trustedProxyHops": 99,
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["enabled"], true);
+        assert_eq!(value["address"], "remote.example");
+        assert!(value.get("pairingChallenge").is_some());
+        for removed in [
+            "origin",
+            "trustedProxyPeers",
+            "trustedProxyHops",
+            "upstream",
+        ] {
+            assert!(value.get(removed).is_none(), "{removed}");
+        }
+        let saved = load_settings(&context.state.config_dir);
+        assert_eq!(
+            saved.public_access,
+            PublicAccessConfig {
+                address: "remote.example".into(),
+                enabled: true,
+            }
+        );
+
+        let response = app
+            .oneshot(api_json_request_for(
+                EndpointKind::Local,
+                "/api/public/access",
+                axum::http::Method::PUT,
+                Some(&context.local_token),
+                json!({ "enabled": false, "address": "remote.example" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value,
+            json!({ "enabled": false, "address": "remote.example" })
+        );
+        let saved = load_settings(&context.state.config_dir);
+        assert!(!saved.public_access.enabled);
+    }
+
+    #[tokio::test]
+    async fn public_direct_tls_listener_serves_remote_and_ca_and_closes_on_disable() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
         let context = test_context(EndpointKind::Public);
-        context.state.public.set_upstream_port(0);
+        let port = reserve_tcp_port();
+        context.state.public.set_port(port);
         let config = PublicAccessConfig {
-            origin: "https://remote.example:3397".into(),
-            trusted_proxy_peers: vec!["127.0.0.1/32".into()],
-            trusted_proxy_hops: 1,
+            address: "remote.example".into(),
+            enabled: true,
         };
         configure_public_access(&context.state.runtime, config.clone(), true, false)
             .await
             .unwrap();
-        let upstream = SocketAddr::from(([127, 0, 0, 1], context.state.public.upstream_port()));
-        assert!(tokio::net::TcpStream::connect(upstream).await.is_ok());
+        assert!(context.state.public.is_enabled());
+        assert_eq!(
+            context.state.public.saved_config().address,
+            "remote.example"
+        );
+        assert_eq!(context.state.public.port(), port);
+
+        assert!(
+            tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .is_ok()
+        );
+        let mut tls = connect_public_tls(&context.state, port, "remote.example").await;
+        tls.write_all(public_tls_request("remote.example", port, "/remote").as_bytes())
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        tls.read_to_end(&mut response).await.unwrap();
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"));
+        assert!(response.contains("<div id=\"app\"></div>"));
+
+        let mut tls = connect_public_tls(&context.state, port, "remote.example").await;
+        tls.write_all(public_tls_request("remote.example", port, "/ca.crt").as_bytes())
+            .await
+            .unwrap();
+        let mut ca_response = Vec::new();
+        tls.read_to_end(&mut ca_response).await.unwrap();
+        let ca_response = String::from_utf8(ca_response).unwrap();
+        assert!(ca_response.starts_with("HTTP/1.1 200"));
+        assert!(ca_response.contains("-----BEGIN CERTIFICATE-----"));
 
         let challenge = context.state.pairing.public_challenge_status().unwrap();
         let public_token = context
@@ -3420,17 +3732,216 @@ mod tests {
                 .authorize_for(&lan_token, EndpointKind::Lan),
             Some(ClientRole::Remote)
         );
+        assert!(context.state.pairing.public_challenge_status().is_none());
+        assert!(
+            tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .is_err()
+        );
         public_watch.changed().await.unwrap();
         assert!(!*public_watch.borrow());
     }
 
     #[tokio::test]
-    async fn public_websocket_attaches_to_an_existing_pty_and_closes_on_disable() {
-        use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+    async fn public_listener_reports_port_conflicts_and_keeps_credentials_revoked() {
+        let context = test_context(EndpointKind::Public);
+        let port = reserve_tcp_port();
+        context.state.public.set_port(port);
+        let occupied = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).unwrap();
+        let token = context
+            .state
+            .pairing
+            .issue_token_for(ClientRole::Remote, EndpointKind::Public)
+            .unwrap();
+        context.state.public.set_enabled(true);
+        let config = PublicAccessConfig {
+            address: "remote.example".into(),
+            enabled: true,
+        };
+        let error = configure_public_access(&context.state.runtime, config, true, false)
+            .await
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains(&port.to_string()), "{message}");
+        assert!(message.contains("占用"), "{message}");
+        assert!(!context.state.public.is_enabled());
+        assert!(
+            context
+                .state
+                .pairing
+                .authorize_for(&token, EndpointKind::Public)
+                .is_none()
+        );
+        assert!(context.state.pairing.public_challenge_status().is_none());
+        let slot = context.state.public.slot().await;
+        assert!(slot.handle.is_none());
+        assert!(slot.task.is_none());
+        drop(occupied);
+    }
+
+    #[tokio::test]
+    async fn public_address_change_restarts_tls_and_revokes_old_credentials() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let context = test_context(EndpointKind::Public);
-        context.state.public.set_upstream_port(0);
+        let port = reserve_tcp_port();
+        context.state.public.set_port(port);
+        let first = PublicAccessConfig {
+            address: "remote.example".into(),
+            enabled: true,
+        };
+        configure_public_access(&context.state.runtime, first, true, false)
+            .await
+            .unwrap();
+        let old_challenge = context
+            .state
+            .pairing
+            .public_challenge_status()
+            .unwrap()
+            .code;
+        let old_token = context
+            .state
+            .pairing
+            .verify_public_challenge(&old_challenge, "198.51.100.20".parse().unwrap())
+            .unwrap();
+
+        let second = PublicAccessConfig {
+            address: "203.0.113.8".into(),
+            enabled: true,
+        };
+        configure_public_access(&context.state.runtime, second, true, false)
+            .await
+            .unwrap();
+        assert!(context.state.public.is_enabled());
+        assert_eq!(
+            context.state.public.validated_config().unwrap().address(),
+            "203.0.113.8"
+        );
+        assert!(
+            context
+                .state
+                .pairing
+                .authorize_for(&old_token, EndpointKind::Public)
+                .is_none()
+        );
+        assert!(context.state.pairing.public_challenge_status().is_some());
+
+        let mut tls = connect_public_tls(&context.state, port, "203.0.113.8").await;
+        tls.write_all(public_tls_request("203.0.113.8", port, "/remote").as_bytes())
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        tls.read_to_end(&mut response).await.unwrap();
+        assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"));
+
+        stop_public_server_for_shutdown(&context.state.runtime).await;
+    }
+
+    #[tokio::test]
+    async fn public_listener_exit_disables_endpoint_revokes_credentials_and_allows_restart() {
+        let context = test_context(EndpointKind::Public);
+        let port = reserve_tcp_port();
+        context.state.public.set_port(port);
+        let config = PublicAccessConfig {
+            address: "remote.example".into(),
+            enabled: true,
+        };
+        configure_public_access(&context.state.runtime, config.clone(), true, false)
+            .await
+            .unwrap();
+        let token = context
+            .state
+            .pairing
+            .issue_token_for(ClientRole::Remote, EndpointKind::Public)
+            .unwrap();
+        let handle = context
+            .state
+            .public
+            .slot()
+            .await
+            .handle
+            .as_ref()
+            .unwrap()
+            .clone();
+        handle.shutdown();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !context.state.public.is_enabled() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            context
+                .state
+                .pairing
+                .authorize_for(&token, EndpointKind::Public)
+                .is_none()
+        );
+        assert!(context.state.pairing.public_challenge_status().is_none());
+        let slot = context.state.public.slot().await;
+        assert!(slot.handle.is_none());
+        assert!(slot.task.is_none());
+        drop(slot);
+
+        configure_public_access(&context.state.runtime, config, true, false)
+            .await
+            .unwrap();
+        assert!(context.state.public.is_enabled());
+        stop_public_server_for_shutdown(&context.state.runtime).await;
+    }
+
+    #[tokio::test]
+    async fn public_pairing_limits_direct_tcp_peer_and_ignores_forwarded_headers() {
+        let context = public_context();
+        let code = context
+            .state
+            .pairing
+            .create_public_challenge()
+            .unwrap()
+            .code;
+        let app = build_router(context.state.clone());
+        for index in 0..5 {
+            let response = app
+                .clone()
+                .oneshot(public_pair_request(
+                    "203.0.113.9",
+                    &format!("198.51.100.{}", index + 1),
+                    "000000000000",
+                ))
+                .await
+                .unwrap();
+            let expected = if index == 4 {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            assert_eq!(response.status(), expected);
+        }
+        let locked = app
+            .clone()
+            .oneshot(public_pair_request("203.0.113.9", "8.8.8.8", &code))
+            .await
+            .unwrap();
+        assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+        let other_peer = app
+            .oneshot(public_pair_request("198.51.100.4", "203.0.113.9", &code))
+            .await
+            .unwrap();
+        assert_eq!(other_peer.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn public_websocket_attaches_to_an_existing_pty_and_closes_on_disable() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let context = test_context(EndpointKind::Public);
+        let port = reserve_tcp_port();
+        context.state.public.set_port(port);
         let session = context
             .state
             .sessions
@@ -3438,9 +3949,8 @@ mod tests {
             .unwrap();
         let session_id = session.id();
         let config = PublicAccessConfig {
-            origin: "https://remote.example:3397".into(),
-            trusted_proxy_peers: vec!["127.0.0.1/32".into()],
-            trusted_proxy_hops: 1,
+            address: "remote.example".into(),
+            enabled: true,
         };
         configure_public_access(&context.state.runtime, config.clone(), true, false)
             .await
@@ -3451,21 +3961,11 @@ mod tests {
             .issue_token_for(ClientRole::Remote, EndpointKind::Public)
             .unwrap();
 
-        let address = format!("ws://127.0.0.1:{}/ws", context.state.public.upstream_port());
-        let mut request = address.into_client_request().unwrap();
-        request
-            .headers_mut()
-            .insert("host", "remote.example:3397".parse().unwrap());
-        request
-            .headers_mut()
-            .insert("origin", "https://remote.example:3397".parse().unwrap());
-        request
-            .headers_mut()
-            .insert("x-forwarded-for", "198.51.100.20".parse().unwrap());
-        request
-            .headers_mut()
-            .insert("x-forwarded-proto", "https".parse().unwrap());
-        let (mut socket, handshake) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let tls = connect_public_tls(&context.state, port, "remote.example").await;
+        let (mut socket, handshake) =
+            tokio_tungstenite::client_async(public_websocket_request(port, "/ws"), tls)
+                .await
+                .unwrap();
         assert_eq!(handshake.status(), StatusCode::SWITCHING_PROTOCOLS);
         socket
             .send(Message::Text(
@@ -3487,26 +3987,14 @@ mod tests {
         assert_eq!(ready["sessionId"], session_id);
         assert_eq!(context.state.sessions.alive_sessions().len(), 1);
 
-        let events_address = format!(
-            "ws://127.0.0.1:{}/ws/events",
-            context.state.public.upstream_port()
-        );
-        let mut events_request = events_address.into_client_request().unwrap();
-        events_request
-            .headers_mut()
-            .insert("host", "remote.example:3397".parse().unwrap());
-        events_request
-            .headers_mut()
-            .insert("origin", "https://remote.example:3397".parse().unwrap());
-        events_request
-            .headers_mut()
-            .insert("x-forwarded-for", "198.51.100.20".parse().unwrap());
-        events_request
-            .headers_mut()
-            .insert("x-forwarded-proto", "https".parse().unwrap());
-        let (mut events_socket, _) = tokio_tungstenite::connect_async(events_request)
-            .await
-            .unwrap();
+        let events_tls = connect_public_tls(&context.state, port, "remote.example").await;
+        let (mut events_socket, events_handshake) = tokio_tungstenite::client_async(
+            public_websocket_request(port, "/ws/events"),
+            events_tls,
+        )
+        .await
+        .unwrap();
+        assert_eq!(events_handshake.status(), StatusCode::SWITCHING_PROTOCOLS);
         events_socket
             .send(Message::Text(
                 json!({ "type": "auth", "token": &token })
@@ -3533,7 +4021,7 @@ mod tests {
             .send(Message::Text(
                 json!({
                     "type": "input",
-                    "data": format!("printf '{marker}\\n'\n"),
+                    "data": format!("printf '{marker}\n'\n"),
                 })
                 .to_string()
                 .into(),

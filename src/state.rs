@@ -19,6 +19,7 @@ use crate::public_access::{PublicAccessConfig, ValidatedPublicAccess};
 use crate::{pairing::PairingManager, session::SessionManager, tls::TlsMaterial};
 
 pub const LAN_PORT: u16 = 3443;
+pub const PUBLIC_PORT: u16 = 3397;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndpointKind {
@@ -183,6 +184,14 @@ impl LanRuntime {
     }
 }
 
+pub fn configured_public_port() -> u16 {
+    std::env::var("MYSERVER_PUBLIC_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .unwrap_or(PUBLIC_PORT)
+}
+
 impl Runtime {
     pub fn new(config: RuntimeConfig) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
@@ -208,13 +217,7 @@ impl Runtime {
             local_transport,
             lan_transport,
             lan: Arc::new(LanRuntime::new(false)),
-            public: Arc::new(PublicRuntime::new(
-                std::env::var("MYSERVER_PUBLIC_UPSTREAM_PORT")
-                    .ok()
-                    .and_then(|value| value.parse::<u16>().ok())
-                    .filter(|port| *port != 0)
-                    .unwrap_or(3444),
-            )),
+            public: Arc::new(PublicRuntime::new(configured_public_port())),
             local_port,
             dev_port,
             // 测试或并行实例可通过环境变量避开固定 3443 端口；正常启动仍使用 LAN_PORT。
@@ -232,7 +235,8 @@ impl Runtime {
     pub fn transport_for(&self, endpoint: EndpointKind) -> Transport {
         match endpoint {
             EndpointKind::Local => self.local_transport,
-            EndpointKind::Lan | EndpointKind::Public => self.lan_transport,
+            EndpointKind::Lan => self.lan_transport,
+            EndpointKind::Public => Transport::Https,
         }
     }
 
@@ -368,7 +372,7 @@ pub struct PublicRuntime {
     slot: Mutex<PublicServerSlot>,
     config: RwLock<PublicAccessConfig>,
     validated: RwLock<Option<ValidatedPublicAccess>>,
-    upstream_port: AtomicU16,
+    port: AtomicU16,
 }
 
 #[derive(Default)]
@@ -378,7 +382,7 @@ pub struct PublicServerSlot {
 }
 
 impl PublicRuntime {
-    fn new(upstream_port: u16) -> Self {
+    fn new(port: u16) -> Self {
         let (enabled_tx, _) = watch::channel(false);
         Self {
             enabled: AtomicBool::new(false),
@@ -386,7 +390,7 @@ impl PublicRuntime {
             slot: Mutex::new(PublicServerSlot::default()),
             config: RwLock::new(PublicAccessConfig::default()),
             validated: RwLock::new(None),
-            upstream_port: AtomicU16::new(upstream_port),
+            port: AtomicU16::new(port),
         }
     }
 
@@ -394,16 +398,21 @@ impl PublicRuntime {
         self.enabled.load(Ordering::Acquire)
     }
 
-    pub fn upstream_port(&self) -> u16 {
-        self.upstream_port.load(Ordering::Acquire)
+    pub fn port(&self) -> u16 {
+        self.port.load(Ordering::Acquire)
     }
 
-    pub fn set_upstream_port(&self, port: u16) {
-        self.upstream_port.store(port, Ordering::Release);
+    #[cfg(test)]
+    pub fn set_port(&self, port: u16) {
+        self.port.store(port, Ordering::Release);
     }
 
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Release);
+        self.config
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .enabled = enabled;
         self.enabled_tx.send_replace(enabled);
     }
 
@@ -422,8 +431,11 @@ impl PublicRuntime {
             .clone()
     }
 
-    pub fn load_config(&self, config: PublicAccessConfig) {
-        let validated = config.validate().ok();
+    pub fn load_config(&self, mut config: PublicAccessConfig) {
+        let validated = config.validate(self.port()).ok();
+        if let Some(validated) = &validated {
+            config.address = validated.address().to_string();
+        }
         *self
             .config
             .write()
@@ -434,8 +446,9 @@ impl PublicRuntime {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = validated;
     }
 
-    pub fn update_config(&self, config: PublicAccessConfig) -> Result<(), String> {
-        let validated = config.validate()?;
+    pub fn update_config(&self, mut config: PublicAccessConfig) -> Result<(), String> {
+        let validated = config.validate(self.port())?;
+        config.address = validated.address().to_string();
         *self
             .config
             .write()

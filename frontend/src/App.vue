@@ -53,6 +53,7 @@ import {
   type PersistedTermTitle,
 } from './terminalTitle'
 import { insertionIndexAtY, moveItemToInsertion } from './termOrder'
+import { insertionIndexAtX } from './projectTabOrder'
 import {
   DEFAULT_TERM_LIST_RATIO,
   MIN_TERM_LIST_RATIO,
@@ -198,18 +199,17 @@ type LocalShellInfo = {
 }
 type PublicAccessInfo = {
   enabled: boolean
-  origin: string
-  trustedProxyPeers: string[]
-  trustedProxyHops: number
-  upstream: string
+  address: string
   pairingChallenge?: string
   challengeExpiresInSeconds?: number
 }
 type TermMenu = { x: number; y: number; path: string; key: string }
 type RenameTarget = { path: string; key: string }
 type TermDrag = { path: string; key: string; from: number; insertion: number }
+type ProjectDrag = { path: string; from: number; insertion: number }
 
 const TOKEN_KEY = 'myserver.session-token'
+const PUBLIC_REMOTE_PORT = 3397
 const TERMINAL_CONNECTION_FAILURE = '终端连接失败'
 const PROJECTS_KEY = 'myserver.projects'
 const ACTIVE_PATH_KEY = 'myserver.active-path'
@@ -339,9 +339,7 @@ const shellError = ref('')
 const publicAccessInfo = ref<PublicAccessInfo | null>(null)
 const lanSwitching = ref(false)
 const lanError = ref('')
-const publicOriginDraft = ref('')
-const publicProxyPeersDraft = ref('')
-const publicProxyHopsDraft = ref('1')
+const publicAddressDraft = ref('')
 const publicConfigDirty = ref(false)
 const publicSwitching = ref(false)
 const publicAccessError = ref('')
@@ -359,6 +357,7 @@ const defaultFolder = ref(readDefaultFolder())
 const manualPathDraft = ref('')
 const manualPathBusy = ref(false)
 const projects = ref<Project[]>(savedProjects.map(project => createProject(project.path, project.name)))
+const projectTabsElement = ref<HTMLDivElement | null>(null)
 const historyFilters = ref<Record<string, HistoryFilter>>(readHistoryFilters(savedProjects.map(project => project.path)))
 const emptyRefs: GitRefs = { local: [], remote: [], tags: [] }
 const savedActivePath = localStorage.getItem(ACTIVE_PATH_KEY) ?? ''
@@ -391,6 +390,8 @@ const splitTermKeys = ref<Record<string, string>>({})
 const termMenu = ref<TermMenu | null>(null)
 const renamingTerm = ref<RenameTarget | null>(null)
 const renameValue = ref('')
+const projectDrag = ref<ProjectDrag | null>(null)
+const projectOrderAnnouncement = ref('')
 const termDrag = ref<TermDrag | null>(null)
 const termOrderAnnouncement = ref('')
 const renameInput = ref<HTMLInputElement | null>(null)
@@ -437,6 +438,8 @@ let headProbeInFlight = false
 let wallpaperRevision = 0
 let diffRequest = 0
 let requestCounter = 0
+let projectDragScrollFrame: number | undefined
+let projectDragPointerX = 0
 let termDragScrollFrame: number | undefined
 let termDragPointerY = 0
 let projectSyncTimer: number | undefined
@@ -522,6 +525,10 @@ const activeRemoteAddress = computed(() => (
 ))
 const connectedLanDevices = computed(() => normalizeConnectedDevices(remoteServiceInfo.value?.connectedDevices))
 const visibleLanDevices = computed(() => visibleConnectedDevices(connectedLanDevices.value, 3))
+const publicRemoteOrigin = computed(() => {
+  const address = publicAccessInfo.value?.address?.trim()
+  return address ? `https://${address}:${PUBLIC_REMOTE_PORT}` : ''
+})
 
 function authHeaders(token = authToken.value, json = false) {
   const headers: Record<string, string> = { Authorization: `Bearer ${token}` }
@@ -1505,6 +1512,140 @@ function closeProject(path: string) {
   save()
 }
 
+function revealProjectTab(path: string) {
+  const list = projectTabsElement.value
+  if (!list || list.clientWidth === 0) return
+  const tab = Array.from(list.querySelectorAll<HTMLElement>('.project-tab'))
+    .find(element => element.dataset.projectPath === path)
+  if (!tab) return
+  const listRect = list.getBoundingClientRect()
+  const tabRect = tab.getBoundingClientRect()
+  let next = list.scrollLeft
+  if (tabRect.left < listRect.left) {
+    next += tabRect.left - listRect.left
+  } else if (tabRect.right > listRect.right) {
+    next += tabRect.right - listRect.right
+  }
+  if (next !== list.scrollLeft) list.scrollLeft = Math.max(0, next)
+}
+
+function projectDropClass(index: number) {
+  const drag = projectDrag.value
+  if (!drag) return ''
+  if (drag.insertion === drag.from || drag.insertion === drag.from + 1) return ''
+  if (drag.insertion === index) return 'drop-before'
+  if (drag.insertion === projects.value.length && index === projects.value.length - 1) return 'drop-after'
+  return ''
+}
+
+function updateProjectDropInsertion(list: HTMLElement, clientX: number) {
+  const drag = projectDrag.value
+  if (!drag) return
+  const rects = Array.from(list.querySelectorAll<HTMLElement>('.project-tab'), tab => {
+    const rect = tab.getBoundingClientRect()
+    return { left: rect.left, width: rect.width }
+  })
+  drag.insertion = insertionIndexAtX(rects, clientX)
+}
+
+function stopProjectDragAutoScroll() {
+  if (projectDragScrollFrame === undefined) return
+  window.cancelAnimationFrame(projectDragScrollFrame)
+  projectDragScrollFrame = undefined
+}
+
+function runProjectDragAutoScroll() {
+  projectDragScrollFrame = undefined
+  const drag = projectDrag.value
+  const list = projectTabsElement.value
+  if (!drag || !list) return
+  const rect = list.getBoundingClientRect()
+  const velocity = dragEdgeScrollVelocity(projectDragPointerX, rect.left, rect.right)
+  if (!velocity) return
+  const maxScroll = Math.max(0, list.scrollWidth - list.clientWidth)
+  const previous = list.scrollLeft
+  const next = clamp(previous + velocity, 0, maxScroll)
+  if (next === previous) return
+  list.scrollLeft = next
+  updateProjectDropInsertion(list, projectDragPointerX)
+  projectDragScrollFrame = window.requestAnimationFrame(runProjectDragAutoScroll)
+}
+
+function scheduleProjectDragAutoScroll() {
+  if (projectDragScrollFrame !== undefined) return
+  projectDragScrollFrame = window.requestAnimationFrame(runProjectDragAutoScroll)
+}
+
+function startProjectDrag(event: DragEvent, project: Project) {
+  const target = event.target instanceof Element ? event.target : null
+  if (target?.closest('.tab-close')) {
+    event.preventDefault()
+    return
+  }
+  const from = projects.value.findIndex(item => item.path === project.path)
+  if (from < 0) {
+    event.preventDefault()
+    return
+  }
+  stopProjectDragAutoScroll()
+  projectDragPointerX = event.clientX
+  projectDrag.value = { path: project.path, from, insertion: from }
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('application/x-myserver-project', project.path)
+  }
+}
+
+function onProjectListDragOver(event: DragEvent) {
+  const drag = projectDrag.value
+  if (!drag) return
+  event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+  const list = event.currentTarget as HTMLElement
+  updateProjectDropInsertion(list, event.clientX)
+  projectDragPointerX = event.clientX
+  const rect = list.getBoundingClientRect()
+  if (dragEdgeScrollVelocity(event.clientX, rect.left, rect.right) !== 0) scheduleProjectDragAutoScroll()
+  else stopProjectDragAutoScroll()
+}
+
+function onProjectListDragLeave(event: DragEvent) {
+  const list = event.currentTarget as HTMLElement
+  const related = event.relatedTarget
+  if (related instanceof Node && list.contains(related)) return
+  stopProjectDragAutoScroll()
+  if (projectDrag.value) projectDrag.value.insertion = projectDrag.value.from
+}
+
+function reorderProject(path: string, insertion: number) {
+  const from = projects.value.findIndex(project => project.path === path)
+  if (from < 0) return false
+  const next = moveItemToInsertion(projects.value, from, insertion)
+  if (next.every((project, index) => project === projects.value[index])) return false
+  projects.value = next
+  const moved = next.find(project => project.path === path)
+  const position = next.findIndex(project => project.path === path) + 1
+  projectOrderAnnouncement.value = `${moved?.name ?? '文件夹'} 已移动到第 ${position} 位`
+  save()
+  return true
+}
+
+async function onProjectListDrop(event: DragEvent) {
+  const drag = projectDrag.value
+  if (!drag) return
+  event.preventDefault()
+  stopProjectDragAutoScroll()
+  projectDrag.value = null
+  reorderProject(drag.path, drag.insertion)
+  await nextTick()
+  revealProjectTab(drag.path)
+}
+
+function endProjectDrag() {
+  stopProjectDragAutoScroll()
+  projectDrag.value = null
+}
+
 let folderErrorTimer: number | undefined
 
 function showFolderError(message: string) {
@@ -1679,9 +1820,7 @@ async function loadPublicAccessInfo() {
     const info = await response.json() as PublicAccessInfo
     publicAccessInfo.value = info
     if (!publicConfigDirty.value) {
-      publicOriginDraft.value = info.origin
-      publicProxyPeersDraft.value = info.trustedProxyPeers.join('\n')
-      publicProxyHopsDraft.value = String(info.trustedProxyHops || 1)
+      publicAddressDraft.value = info.address
     }
   } catch {
     // 保留上次读取到的设置状态。
@@ -1815,53 +1954,17 @@ async function toggleLanAccess() {
   }
 }
 
-async function verifyPublicHttpsOrigin(value: string) {
-  let origin: URL
-  try {
-    origin = new URL(value)
-  } catch {
-    throw new Error('请输入有效的 HTTPS 公网地址。')
-  }
-  if (origin.protocol !== 'https:' || origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash) {
-    throw new Error('公网地址只能包含 HTTPS、主机名和端口。')
-  }
-
-  const controller = new AbortController()
-  const timeout = window.setTimeout(() => controller.abort(), 5_000)
-  try {
-    await fetch(`${origin.origin}/remote`, {
-      mode: 'no-cors',
-      credentials: 'omit',
-      cache: 'no-store',
-      signal: controller.signal,
-    })
-  } catch {
-    throw new Error('无法验证公网 HTTPS 地址，请检查网络和证书后重试。')
-  } finally {
-    window.clearTimeout(timeout)
-  }
-}
-
 async function updatePublicAccess(enabled = publicAccessInfo.value?.enabled ?? false) {
   if (!publicAccessInfo.value || publicSwitching.value) return
   publicSwitching.value = true
   publicAccessError.value = ''
-  const trustedProxyPeers = publicProxyPeersDraft.value
-    .split(/[\s,;]+/)
-    .map(value => value.trim())
-    .filter(Boolean)
   try {
-    const origin = publicOriginDraft.value.trim()
-    if (enabled) await verifyPublicHttpsOrigin(origin)
+    const address = publicAddressDraft.value.trim()
+    if (enabled && !address) throw new Error('请填写公网域名或 IPv4 地址。')
     const response = await fetch('/api/public/access', {
       method: 'PUT',
       headers: authHeaders(authToken.value, true),
-      body: JSON.stringify({
-        enabled,
-        origin,
-        trustedProxyPeers,
-        trustedProxyHops: Number(publicProxyHopsDraft.value),
-      }),
+      body: JSON.stringify({ enabled, address }),
       cache: 'no-store',
     })
     const body = await response.json().catch(() => null) as (PublicAccessInfo & { error?: string }) | null
@@ -1869,9 +1972,7 @@ async function updatePublicAccess(enabled = publicAccessInfo.value?.enabled ?? f
       throw new Error(body?.error || `无法更新公网访问设置（HTTP ${response.status}）`)
     }
     publicAccessInfo.value = body
-    publicOriginDraft.value = body.origin
-    publicProxyPeersDraft.value = body.trustedProxyPeers.join('\n')
-    publicProxyHopsDraft.value = String(body.trustedProxyHops || 1)
+    publicAddressDraft.value = body.address
     publicConfigDirty.value = false
   } catch (error) {
     publicAccessError.value = error instanceof Error && error.message
@@ -2996,6 +3097,7 @@ function cleanup() {
     if (state.timer !== undefined) window.clearTimeout(state.timer)
   }
   sessionNameSyncStates.clear()
+  stopProjectDragAutoScroll()
   stopTermDragAutoScroll()
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('focus', refreshWhenVisible)
@@ -3054,7 +3156,41 @@ refreshTimer = window.setInterval(() => {
     <img :src="wallpaperUrl" alt="" draggable="false" />
   </div>
   <main class="app-shell" :class="{ 'wallpaper-mode': hasWallpaper }" :style="[glassStyle, terminalFontStyle]">
-    <header class="topbar"><div class="brand"><span class="brand-mark" aria-hidden="true"><svg :viewBox="BRAND_MARK_VIEWBOX" focusable="false"><g fill="none" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" :r="BRAND_MARK.outerRadius" :stroke="BRAND_MARK_COLORS.amber" stroke-width="1.25" /><polygon :points="BRAND_MARK.starUp" :stroke="BRAND_MARK_COLORS.crimson" stroke-width="1.35" /><polygon :points="BRAND_MARK.starDown" :stroke="BRAND_MARK_COLORS.crimson" stroke-width="1.35" /><circle cx="12" cy="12" :r="BRAND_MARK.coreRadius" :stroke="BRAND_MARK_COLORS.amber" stroke-width="1" /></g></svg></span><span>本机工作台</span></div><div class="project-tabs"><button v-for="p in projects" :key="p.path" class="project-tab" :class="{active:activePath===p.path}" @click="activePath=p.path"><span class="folder-icon">▰</span>{{p.name}}<span class="tab-close" @click.stop="closeProject(p.path)">×</span></button><button class="open-button" type="button" :disabled="folderBusy" :title="folderBusy ? '选择中…' : '打开文件夹'" :aria-label="folderBusy ? '选择中…' : '打开文件夹'" :aria-busy="folderBusy" @click="openPicker"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z" /><path d="M12 11v5M9.5 13.5h5" /></svg></button></div><div class="local-state"><i></i>{{ remoteServiceInfo?.lanEnabled ? '局域网监听' : '仅本机' }}<span v-if="remoteServiceInfo?.pin" class="local-pin" title="远程终端配对 PIN">PIN <code>{{ remoteServiceInfo.pin }}</code></span></div><button ref="settingsButton" class="settings-button" title="设置" aria-label="打开设置" @click="openSettings">⚙</button></header>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"><svg :viewBox="BRAND_MARK_VIEWBOX" focusable="false"><g fill="none" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" :r="BRAND_MARK.outerRadius" :stroke="BRAND_MARK_COLORS.amber" stroke-width="1.25" /><polygon :points="BRAND_MARK.starUp" :stroke="BRAND_MARK_COLORS.crimson" stroke-width="1.35" /><polygon :points="BRAND_MARK.starDown" :stroke="BRAND_MARK_COLORS.crimson" stroke-width="1.35" /><circle cx="12" cy="12" :r="BRAND_MARK.coreRadius" :stroke="BRAND_MARK_COLORS.amber" stroke-width="1" /></g></svg></span>
+        <span>本机工作台</span>
+      </div>
+      <div
+        ref="projectTabsElement"
+        class="project-tabs"
+        @dragenter="onProjectListDragOver"
+        @dragover="onProjectListDragOver"
+        @dragleave="onProjectListDragLeave"
+        @drop="onProjectListDrop"
+      >
+        <button
+          v-for="(p, index) in projects"
+          :key="p.path"
+          type="button"
+          class="project-tab"
+          :class="[{ active: activePath === p.path, dragging: projectDrag?.path === p.path }, projectDropClass(index)]"
+          draggable="true"
+          :data-project-path="p.path"
+          @click="activePath = p.path"
+          @dragstart="startProjectDrag($event, p)"
+          @dragend="endProjectDrag"
+        >
+          <span class="folder-icon" aria-hidden="true">▰</span>
+          {{ p.name }}
+          <span class="tab-close" draggable="false" @click.stop="closeProject(p.path)">×</span>
+        </button>
+        <button class="open-button" type="button" :disabled="folderBusy" :title="folderBusy ? '选择中…' : '打开文件夹'" :aria-label="folderBusy ? '选择中…' : '打开文件夹'" :aria-busy="folderBusy" @click="openPicker"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z" /><path d="M12 11v5M9.5 13.5h5" /></svg></button>
+      </div>
+      <p class="visually-hidden" aria-live="polite" aria-atomic="true">{{ projectOrderAnnouncement }}</p>
+      <div class="local-state"><i></i>{{ remoteServiceInfo?.lanEnabled ? '局域网监听' : '仅本机' }}<span v-if="remoteServiceInfo?.pin" class="local-pin" title="远程终端配对 PIN">PIN <code>{{ remoteServiceInfo.pin }}</code></span></div>
+      <button ref="settingsButton" class="settings-button" title="设置" aria-label="打开设置" @click="openSettings">⚙</button>
+    </header>
     <section v-if="activeProject" class="workspace" :class="{hasDiff:mainView==='diff'}" :style="workspaceStyle"><aside class="git-pane">
       <div class="pane-heading">
         <span>源代码管理</span>
@@ -3283,6 +3419,16 @@ refreshTimer = window.setInterval(() => {
         </div>
 
         <div v-else class="settings-content">
+          <div class="setting-row default-folder-row">
+            <div class="default-folder-copy">
+              <span class="setting-label">默认文件夹</span>
+              <code class="default-folder-path" :class="{ 'is-overflowing': defaultFolderLabel.length > 7 }" :title="defaultFolderLabel">{{ defaultFolderLabel }}</code>
+            </div>
+            <div class="default-folder-actions">
+              <button type="button" class="default-folder-pick" :disabled="folderBusy" @click="pickDefaultFolder">{{ folderBusy ? '等待选择…' : '选择文件夹…' }}</button>
+            </div>
+          </div>
+
           <div class="setting-row lan-access-row" :class="{ open: remoteServiceInfo?.lanEnabled }">
             <div class="setting-copy">
               <span id="lan-access-label" class="setting-label">局域网访问</span>
@@ -3349,47 +3495,21 @@ refreshTimer = window.setInterval(() => {
             </div>
 
             <div class="public-access-panel">
-              <p class="public-access-copy">通过现有 HTTPS 反向代理访问。公网入口关闭时，代理 upstream 不接受连接。</p>
-              <label class="public-access-field" for="public-origin-input">
-                <span>公网 HTTPS origin</span>
+              <p class="public-access-copy">服务直接监听 IPv4 0.0.0.0:3397，提供远程页面、API、终端和事件转发，无需外部反向代理。证书由本机 CA 签发。</p>
+              <label class="public-access-field" for="public-address-input">
+                <span>公网地址</span>
                 <input
-                  id="public-origin-input"
-                  :value="publicOriginDraft"
-                  type="url"
+                  id="public-address-input"
+                  :value="publicAddressDraft"
+                  type="text"
                   inputmode="url"
                   autocomplete="off"
                   spellcheck="false"
-                  placeholder="https://服务器地址:3397"
-                  @input="publicOriginDraft = ($event.target as HTMLInputElement).value; publicConfigDirty = true"
+                  placeholder="服务器域名或 IPv4"
+                  @input="publicAddressDraft = ($event.target as HTMLInputElement).value; publicConfigDirty = true"
                 />
               </label>
-              <label class="public-access-field" for="public-proxy-peers">
-                <span>可信反向代理来源 CIDR</span>
-                <textarea
-                  id="public-proxy-peers"
-                  :value="publicProxyPeersDraft"
-                  rows="2"
-                  autocomplete="off"
-                  spellcheck="false"
-                  placeholder="127.0.0.1/32"
-                  @input="publicProxyPeersDraft = ($event.target as HTMLTextAreaElement).value; publicConfigDirty = true"
-                ></textarea>
-              </label>
-              <label class="public-access-field public-proxy-hops" for="public-proxy-hops">
-                <span>可信代理 hop 数</span>
-                <input
-                  id="public-proxy-hops"
-                  :value="publicProxyHopsDraft"
-                  type="number"
-                  min="1"
-                  max="8"
-                  step="1"
-                  inputmode="numeric"
-                  @input="publicProxyHopsDraft = ($event.target as HTMLInputElement).value; publicConfigDirty = true"
-                />
-              </label>
-              <p class="public-access-upstream">反代 upstream <code>{{ publicAccessInfo?.upstream || '127.0.0.1:3444' }}</code>，只绑定 loopback。代理需转发 /remote、静态资源、/api、/ws 和 /ws/events，保留外部 Host 并透传 WebSocket Upgrade。</p>
-              <p class="public-access-upstream">代理需覆盖 X-Forwarded-For，并将 X-Forwarded-Proto 设为 https。</p>
+              <p class="public-access-upstream">端口固定为 <code>3397</code>。远程设备首次连接时可下载 <a href="/ca.crt" download>本地 CA 证书</a>，信任后即可通过 HTTPS / WSS 验证当前公网地址。</p>
               <div v-if="publicAccessInfo?.enabled" class="public-access-challenge">
                 <div>
                   <span>一次性配对码</span>
@@ -3400,7 +3520,7 @@ refreshTimer = window.setInterval(() => {
               </div>
               <div v-if="publicAccessInfo?.enabled" class="public-access-link">
                 <span>远程页面</span>
-                <a :href="`${publicAccessInfo.origin}/remote`" target="_blank" rel="noopener noreferrer">{{ publicAccessInfo.origin }}/remote</a>
+                <a :href="`${publicRemoteOrigin}/remote`" target="_blank" rel="noopener noreferrer">{{ publicRemoteOrigin }}/remote</a>
               </div>
               <p v-if="publicAccessError" class="lan-access-error" role="alert">{{ publicAccessError }}</p>
               <button
@@ -3470,15 +3590,6 @@ refreshTimer = window.setInterval(() => {
             <p v-if="shellError" class="shell-setting-error" role="alert">{{ shellError }}</p>
           </div>
 
-          <div class="setting-row default-folder-row">
-            <div class="default-folder-copy">
-              <span class="setting-label">默认文件夹</span>
-              <code class="default-folder-path" :class="{ 'is-overflowing': defaultFolderLabel.length > 7 }" :title="defaultFolderLabel">{{ defaultFolderLabel }}</code>
-            </div>
-            <div class="default-folder-actions">
-              <button type="button" class="default-folder-pick" :disabled="folderBusy" @click="pickDefaultFolder">{{ folderBusy ? '等待选择…' : '选择文件夹…' }}</button>
-            </div>
-          </div>
         </div>
       </section>
     </div>

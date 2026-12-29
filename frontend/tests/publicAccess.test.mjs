@@ -2,32 +2,40 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
-test('local settings configure an independent loopback-only public endpoint', () => {
+test('public settings contain only the address and enabled state', () => {
   const source = readFileSync(new URL('../src/App.vue', import.meta.url), 'utf8')
   for (const token of [
     '/api/public/access',
     '/api/public/access/challenge',
-    'public-origin-input',
-    'public-proxy-peers',
-    'public-proxy-hops',
+    'public-address-input',
+    'PUBLIC_REMOTE_PORT = 3397',
+    '0.0.0.0:3397',
     'pairingChallenge',
-    'trustedProxyPeers',
-    'trustedProxyHops',
-    '127.0.0.1:3444',
+    'JSON.stringify({ enabled, address })',
     '应用公网设置',
-    'verifyPublicHttpsOrigin',
-    "mode: 'no-cors'",
-    "credentials: 'omit'",
+    '/ca.crt',
   ]) {
     assert.ok(source.includes(token), `expected public access UI to include ${token}`)
   }
+  for (const removed of [
+    'trustedProxyPeers',
+    'trustedProxyHops',
+    'publicProxyPeersDraft',
+    'publicProxyHopsDraft',
+    '127.0.0.1:3444',
+    'verifyPublicHttpsOrigin',
+    'X-Forwarded',
+  ]) {
+    assert.ok(!source.includes(removed), `expected public access UI to remove ${removed}`)
+  }
 })
 
-test('public pairing uses a short code and renders the same-origin remote page', () => {
+test('public pairing uses a short code, same-origin transport, and downloadable local CA', () => {
   const component = readFileSync(new URL('../src/components/RemoteTerminal.vue', import.meta.url), 'utf8')
   assert.match(component, /fetch\('\/api\/pair\/info'/)
   assert.match(component, /12 位一次性配对码/)
   assert.match(component, /配对码 5 分钟后失效/)
   assert.match(component, /new WebSocket\(`\$\{location\.protocol/)
+  assert.match(component, /href="\/ca\.crt" download/)
   assert.doesNotMatch(component, /\?token=/)
 })

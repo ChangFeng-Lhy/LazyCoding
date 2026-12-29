@@ -1,7 +1,7 @@
 use std::{
     fs::{self, OpenOptions},
     io::{Cursor, Write},
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
 };
 
@@ -32,7 +32,11 @@ pub struct TlsMaterial {
 }
 
 impl TlsMaterial {
-    pub fn load_or_create(config_dir: &Path, lan_ips: &[IpAddr]) -> Result<Self> {
+    pub fn load_or_create(
+        config_dir: &Path,
+        lan_ips: &[IpAddr],
+        public_host: Option<&str>,
+    ) -> Result<Self> {
         let identity_dir = config_dir.join("identity");
         create_private_dir(&identity_dir)?;
 
@@ -64,11 +68,15 @@ impl TlsMaterial {
             ca_fingerprint: certificate_fingerprint(&ca_pem)?,
             ca_pem,
         };
-        material.regenerate_server_certificate(lan_ips)?;
+        material.regenerate_server_certificate(lan_ips, public_host)?;
         Ok(material)
     }
 
-    pub fn regenerate_server_certificate(&self, lan_ips: &[IpAddr]) -> Result<()> {
+    pub fn regenerate_server_certificate(
+        &self,
+        lan_ips: &[IpAddr],
+        public_host: Option<&str>,
+    ) -> Result<()> {
         let ca_cert_pem = fs::read_to_string(&self.ca_cert_path)
             .with_context(|| format!("无法读取本地 CA 证书 {}", self.ca_cert_path.display()))?;
         let ca_key_pem = fs::read_to_string(self.identity_dir.join(CA_KEY_FILE))
@@ -93,7 +101,7 @@ impl TlsMaterial {
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.use_authority_key_identifier_extension = true;
-        params.subject_alt_names = subject_alt_names(lan_ips)?;
+        params.subject_alt_names = subject_alt_names(lan_ips, public_host)?;
 
         let server_key = KeyPair::generate().context("无法生成服务器证书私钥")?;
         let server_cert = params
@@ -175,7 +183,7 @@ fn create_ca(cert_path: &Path, key_path: &Path) -> Result<(String, String)> {
     Ok((cert_pem, key_pem))
 }
 
-fn subject_alt_names(lan_ips: &[IpAddr]) -> Result<Vec<SanType>> {
+fn subject_alt_names(lan_ips: &[IpAddr], public_host: Option<&str>) -> Result<Vec<SanType>> {
     let mut names = vec![
         SanType::DnsName(
             "localhost"
@@ -185,17 +193,38 @@ fn subject_alt_names(lan_ips: &[IpAddr]) -> Result<Vec<SanType>> {
         SanType::IpAddress(IpAddr::from([127, 0, 0, 1])),
     ];
     for ip in lan_ips {
-        if !matches!(ip, IpAddr::V4(_)) {
-            continue;
-        }
-        if !names
-            .iter()
-            .any(|name| matches!(name, SanType::IpAddress(existing) if existing == ip))
-        {
-            names.push(SanType::IpAddress(*ip));
+        push_ipv4_san(&mut names, *ip);
+    }
+    if let Some(host) = public_host {
+        let host = host.trim().to_ascii_lowercase();
+        if let Ok(address) = host.parse::<Ipv4Addr>() {
+            push_ipv4_san(&mut names, IpAddr::V4(address));
+        } else if !host.is_empty() {
+            let dns_name = host
+                .clone()
+                .try_into()
+                .map_err(|_| anyhow!("无法构造公网地址 SAN：{host}"))?;
+            if !names
+                .iter()
+                .any(|name| matches!(name, SanType::DnsName(existing) if existing == &dns_name))
+            {
+                names.push(SanType::DnsName(dns_name));
+            }
         }
     }
     Ok(names)
+}
+
+fn push_ipv4_san(names: &mut Vec<SanType>, ip: IpAddr) {
+    if !matches!(ip, IpAddr::V4(_)) {
+        return;
+    }
+    if !names
+        .iter()
+        .any(|name| matches!(name, SanType::IpAddress(existing) if existing == &ip))
+    {
+        names.push(SanType::IpAddress(ip));
+    }
 }
 
 fn certificate_fingerprint(cert_pem: &str) -> Result<String> {
@@ -373,14 +402,18 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
 
         let material =
-            TlsMaterial::load_or_create(&root, &["192.168.1.25".parse().unwrap()]).unwrap();
+            TlsMaterial::load_or_create(&root, &["192.168.1.25".parse().unwrap()], None).unwrap();
         let first_ca = fs::read_to_string(&material.ca_cert_path).unwrap();
         assert!(material.ca_fingerprint.split(':').count() == 32);
         assert!(material.cert_path.is_file());
         assert!(material.key_path.is_file());
 
-        let second =
-            TlsMaterial::load_or_create(&root, &["192.168.1.26".parse().unwrap()]).unwrap();
+        let second = TlsMaterial::load_or_create(
+            &root,
+            &["192.168.1.26".parse().unwrap()],
+            Some("remote.example"),
+        )
+        .unwrap();
         assert_eq!(fs::read_to_string(&second.ca_cert_path).unwrap(), first_ca);
         assert!(second.ca_fingerprint == material.ca_fingerprint);
 
@@ -389,15 +422,25 @@ mod tests {
 
     #[test]
     fn server_san_filter_never_adds_ipv6_addresses() {
-        let sans = subject_alt_names(&["fd00::12".parse().unwrap()]).unwrap();
+        let sans =
+            subject_alt_names(&["fd00::12".parse().unwrap()], Some("remote.example")).unwrap();
         assert!(sans.iter().any(|name| matches!(
             name,
             SanType::IpAddress(IpAddr::V4(address)) if address.is_loopback()
+        )));
+        assert!(sans.iter().any(|name| matches!(
+            name,
+            SanType::DnsName(host) if host.as_ref() == "remote.example"
         )));
         assert!(
             !sans
                 .iter()
                 .any(|name| matches!(name, SanType::IpAddress(IpAddr::V6(_))))
         );
+        let ip_sans = subject_alt_names(&[], Some("203.0.113.8")).unwrap();
+        assert!(ip_sans.iter().any(|name| matches!(
+            name,
+            SanType::IpAddress(IpAddr::V4(address)) if *address == Ipv4Addr::new(203, 0, 113, 8)
+        )));
     }
 }
