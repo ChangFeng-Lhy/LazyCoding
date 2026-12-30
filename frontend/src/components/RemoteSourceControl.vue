@@ -3,6 +3,8 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import DiffPanel, { type DiffPayload } from './DiffPanel.vue'
 import GitBranchFilter from './GitBranchFilter.vue'
 import GitChanges from './GitChanges.vue'
+import { resolveWorktreeSelection, selectionKey, worktreeFiles, type GitFileMutation } from '../gitChangesState'
+import { useGitFileActions } from '../useGitFileActions'
 import GitHistory from './GitHistory.vue'
 import type {
   CommitDetail,
@@ -70,6 +72,14 @@ const view = ref<'source' | 'diff'>('source')
 const diffData = ref<DiffPayload | null>(null)
 const diffLoading = ref(false)
 const diffError = ref('')
+const { busy: gitActionBusy, busyPath: gitActionPath, feedback: gitActionFeedback, run: runGitAction } = useGitFileActions({
+  path: () => props.project.path,
+  token: () => props.token,
+  async refresh(path, mutation) {
+    if (props.project.path === path) await refreshGit(false, { mutation })
+  },
+  onUnauthorized: () => emit('unauthorized'),
+})
 
 let requestCounter = 0
 let diffRequest = 0
@@ -171,8 +181,8 @@ function sameFilter(left: HistoryFilter, right: HistoryFilter) {
     && left.refs.every((ref, index) => ref === right.refs[index])
 }
 
-async function refreshGit(showLoading = false) {
-  if (!props.project.path) return
+async function refreshGit(showLoading = false, actionRefresh?: { mutation?: GitFileMutation }) {
+  if (!props.project.path || (!actionRefresh && gitActionPath.value === props.project.path)) return
   gitRequest?.controller.abort()
   const controller = new AbortController()
   const seq = ++requestCounter
@@ -212,8 +222,9 @@ async function refreshGit(showLoading = false) {
 
     if (previousBranch && previousBranch !== branch.value) clearHistory()
     const headChanged = previousHead !== headHash.value
-    await refreshTimeline(false, timelineLoaded.value && !headChanged)
-    await reconcileSelection()
+    const timelineRefresh = refreshTimeline(false, timelineLoaded.value && !headChanged)
+    await reconcileSelection(actionRefresh?.mutation)
+    await timelineRefresh
   } catch (error) {
     if (isAbortError(error) || seq !== gitRequest?.seq) return
     gitError.value = (error as Error).message || '无法读取 Git 状态'
@@ -368,31 +379,25 @@ function toggleCommit(commit: TimelineCommit) {
   if (!commitDetails.value[commit.hash]?.data) loadCommitDetail(commit)
 }
 
-function selectionKey(file: GitFile) {
-  return `${file.staged ? 'staged' : 'change'}:${file.path}`
-}
-
-function allWorktreeFiles() {
-  return [
-    ...staged.value.map(file => ({ ...file, staged: true })),
-    ...files.value.map(file => ({ ...file, staged: false })),
-  ]
-}
-
-async function reconcileSelection() {
+async function reconcileSelection(mutation?: GitFileMutation) {
   const current = selection.value
-  if (!current || current.commitHash || view.value !== 'diff') return
-  const all = allWorktreeFiles()
-  const exists = all.find(file => selectionKey(file) === current.key)
-    ?? all.find(file => file.path === current.file.path)
+  const diffOpen = view.value === 'diff'
+  if (!current || current.commitHash || (!diffOpen && !mutation)) return
+  const target = mutation && current.key === selectionKey(mutation.file) ? mutation : undefined
+  const exists = resolveWorktreeSelection(worktreeFiles(staged.value, files.value), current.file, target)
   if (!exists) {
-    diffData.value = null
-    diffLoading.value = false
-    diffError.value = '该文件已不在当前变更列表中（可能已提交、还原或移出仓库）'
+    if (target) selection.value = null
+    if (diffOpen) {
+      diffRequest += 1
+      diffData.value = null
+      diffLoading.value = false
+      diffError.value = '该文件已不在当前变更列表中（可能已提交、还原或移出仓库）'
+      if (target) closeDiff()
+    }
     return
   }
   selection.value = { ...current, key: selectionKey(exists), file: exists }
-  await loadWorktreeDiff(exists)
+  if (diffOpen) await loadWorktreeDiff(exists)
 }
 
 async function loadWorktreeDiff(file: GitFile) {
@@ -426,7 +431,7 @@ async function selectWorktreeFile(file: GitFile) {
 }
 
 function navigateChange(direction: 'prev' | 'next') {
-  const all = allWorktreeFiles()
+  const all = worktreeFiles(staged.value, files.value)
   if (!all.length) return
   const current = all.findIndex(file => selectionKey(file) === selection.value?.key)
   if (current < 0) {
@@ -563,6 +568,9 @@ onBeforeUnmount(abortRequests)
             :error="gitError"
             :no-repo="gitNoRepo"
             :project-path="project.path"
+            :action-busy="gitActionBusy"
+            :action-feedback="gitActionFeedback"
+            :run-action="runGitAction"
             @select="selectWorktreeFile"
             @navigate="navigateChange"
             @refresh="refreshGit(true)"

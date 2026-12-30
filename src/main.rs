@@ -436,6 +436,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/pick-folder", post(pick_folder))
         .route("/api/git", get(git::git_status))
         .route("/api/git/diff", get(git::git_diff))
+        .route(git::ACTION_ROUTE, post(git::git_action))
         .route("/api/commit/file", get(git::git_commit_file))
         .route("/api/timeline", get(git_timeline))
         .route("/api/head", get(git::git_head))
@@ -1419,9 +1420,22 @@ async fn request_guard(
         if !ws::request_host_allowed_with_authority(request.headers(), authority, &state) {
             return api_error(StatusCode::FORBIDDEN, "请求主机不受允许").into_response();
         }
-        if let Some(origin) = request.headers().get(axum::http::header::ORIGIN)
-            && !origin.to_str().is_ok_and(|value| {
-                ws::origin_matches_host_with_authority(value, request.headers(), authority, &state)
+        let is_git_action = request.uri().path() == git::ACTION_ROUTE
+            && request.method() == axum::http::Method::POST;
+        let origin = request.headers().get(axum::http::header::ORIGIN);
+        let invalid_action_origin = is_git_action
+            && (origin.is_some() || state.endpoint == EndpointKind::Lan)
+            && single_header(request.headers(), &axum::http::header::ORIGIN).is_none();
+        if invalid_action_origin
+            || origin.is_some_and(|origin| {
+                !origin.to_str().is_ok_and(|value| {
+                    ws::origin_matches_host_with_authority(
+                        value,
+                        request.headers(),
+                        authority,
+                        &state,
+                    )
+                })
             })
         {
             return api_error(StatusCode::FORBIDDEN, "请求来源不受允许").into_response();
@@ -1453,12 +1467,12 @@ async fn request_guard(
             return api_error(StatusCode::UNAUTHORIZED, "令牌无效或已失效").into_response();
         };
         let local_only = path == "/api/remote/settings" || !path.starts_with("/api/remote/");
-        let remote_git_read = role == ClientRole::Remote
+        let remote_git_access = role == ClientRole::Remote
             && matches!(state.endpoint, EndpointKind::Lan | EndpointKind::Public)
-            && remote_git_read_allowed(&request, &state);
+            && remote_git_access_allowed(&request, &state);
         if local_only
             && (role != ClientRole::Local || state.endpoint != EndpointKind::Local)
-            && !remote_git_read
+            && !remote_git_access
         {
             return api_error(StatusCode::FORBIDDEN, "此操作只能由本机工作台执行").into_response();
         }
@@ -1490,7 +1504,7 @@ fn public_client_ip(headers: &HeaderMap, peer: IpAddr) -> IpAddr {
 }
 
 fn public_api_route_allowed(path: &str, method: &axum::http::Method) -> bool {
-    if path == "/api/pair" {
+    if matches!(path, "/api/pair" | git::ACTION_ROUTE) {
         return *method == axum::http::Method::POST;
     }
     if path == "/api/pair/info" || path == "/api/remote/sessions" {
@@ -1515,9 +1529,11 @@ fn public_static_route_allowed(path: &str, method: &axum::http::Method) -> bool 
             || path.starts_with("/fonts/"))
 }
 
-fn remote_git_read_allowed(request: &Request<Body>, state: &AppState) -> bool {
-    if request.method() != axum::http::Method::GET
-        || !matches!(
+fn remote_git_access_allowed(request: &Request<Body>, state: &AppState) -> bool {
+    let is_action =
+        request.method() == axum::http::Method::POST && request.uri().path() == git::ACTION_ROUTE;
+    let is_read = request.method() == axum::http::Method::GET
+        && matches!(
             request.uri().path(),
             "/api/git"
                 | "/api/git/diff"
@@ -1525,8 +1541,8 @@ fn remote_git_read_allowed(request: &Request<Body>, state: &AppState) -> bool {
                 | "/api/timeline"
                 | "/api/head"
                 | "/api/commit"
-        )
-    {
+        );
+    if !is_action && !is_read {
         return false;
     }
     let Some(query) = request.uri().query() else {
@@ -1537,6 +1553,7 @@ fn remote_git_read_allowed(request: &Request<Body>, state: &AppState) -> bool {
         .map(|(_, value)| value.into_owned())
         .collect();
     !paths.is_empty()
+        && (!is_action || paths.len() == 1)
         && paths.iter().all(|raw| {
             dunce::canonicalize(raw)
                 .ok()
@@ -4488,6 +4505,164 @@ mod tests {
 
         std::fs::remove_dir_all(open_path).unwrap();
         std::fs::remove_dir_all(private_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn git_action_route_enforces_endpoint_origin_and_project_scope() {
+        use axum::http::{Method, header::ORIGIN};
+
+        for endpoint in [EndpointKind::Local, EndpointKind::Lan, EndpointKind::Public] {
+            let context = if endpoint == EndpointKind::Public {
+                public_context()
+            } else {
+                test_context(endpoint)
+            };
+            let root = context.state.config_dir.join("action-repo");
+            let private = context.state.config_dir.join("private-action-repo");
+            for repo in [&root, &private] {
+                fs::create_dir(repo).unwrap();
+                assert!(
+                    git::run_git(repo, &["init", "-q"])
+                        .unwrap()
+                        .status
+                        .success()
+                );
+                fs::write(repo.join("pick me"), "contents").unwrap();
+            }
+            let subdir = private.join("open-subdir");
+            fs::create_dir(&subdir).unwrap();
+            context.state.replace_open_projects(
+                vec![&root, &subdir]
+                    .into_iter()
+                    .map(|path| OpenProject {
+                        path: dunce::canonicalize(path).unwrap(),
+                        name: "测试".into(),
+                        active: true,
+                    })
+                    .collect(),
+            );
+
+            let app = build_router(context.state.clone());
+            let token = if endpoint == EndpointKind::Local {
+                &context.local_token
+            } else {
+                &context.remote_token
+            };
+            let scheme = if endpoint == EndpointKind::Local {
+                "http"
+            } else {
+                "https"
+            };
+            let origin = format!("{scheme}://{}", host_for(endpoint));
+            let route_for = |path: &Path| {
+                let query = form_urlencoded::Serializer::new(String::new())
+                    .append_pair("path", &path.to_string_lossy())
+                    .finish();
+                format!("{}?{query}", git::ACTION_ROUTE)
+            };
+            let send =
+                |route: String, token: Option<&str>, origin: Option<&str>, method: Method| {
+                    let mut request = api_json_request_for(
+                        endpoint,
+                        &route,
+                        method,
+                        token,
+                        json!({ "action": "stage", "file": "pick me", "code": "??" }),
+                    );
+                    request.headers_mut().remove(ORIGIN);
+                    if let Some(origin) = origin {
+                        request
+                            .headers_mut()
+                            .insert(ORIGIN, origin.parse().unwrap());
+                    }
+                    app.clone().oneshot(request)
+                };
+            let route = route_for(&root);
+            let status_route = route.replacen(git::ACTION_ROUTE, "/api/git", 1);
+            let status = || async {
+                let response = app
+                    .clone()
+                    .oneshot(api_request_for(
+                        endpoint,
+                        &status_route,
+                        Method::GET,
+                        Some(token),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<Value>(&body).unwrap()
+            };
+            assert_eq!(
+                status().await["changes"][0]["actions"],
+                json!(["discard", "stage", "ignore"])
+            );
+            let denied = send(route.clone(), None, Some(&origin), Method::POST)
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+            let denied = send(
+                route.clone(),
+                Some(token),
+                Some("https://foreign.example"),
+                Method::POST,
+            )
+            .await
+            .unwrap();
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+            if endpoint != EndpointKind::Local {
+                for (route, request_origin) in [
+                    (route_for(&private), Some(origin.as_str())),
+                    (route_for(&subdir), Some(origin.as_str())),
+                    (format!("{route}&path=."), Some(origin.as_str())),
+                    (route.clone(), None),
+                ] {
+                    let denied = send(route, Some(token), request_origin, Method::POST)
+                        .await
+                        .unwrap();
+                    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+                }
+                assert!(
+                    git::run_git(&private, &["ls-files"])
+                        .unwrap()
+                        .stdout
+                        .is_empty()
+                );
+            }
+            let read = send(route.clone(), Some(token), Some(&origin), Method::GET)
+                .await
+                .unwrap();
+            assert_eq!(
+                read.status(),
+                if endpoint == EndpointKind::Local {
+                    StatusCode::METHOD_NOT_ALLOWED
+                } else {
+                    StatusCode::FORBIDDEN
+                }
+            );
+            let accepted = send(route.clone(), Some(token), Some(&origin), Method::POST)
+                .await
+                .unwrap();
+            assert_eq!(accepted.status(), StatusCode::OK, "{endpoint:?}");
+            assert_eq!(accepted.headers()[CACHE_CONTROL], "no-store");
+            assert_eq!(
+                git::run_git(&root, &["ls-files", "-z"]).unwrap().stdout,
+                b"pick me\0"
+            );
+
+            assert_eq!(status().await["staged"][0]["actions"], json!(["unstage"]));
+            let stale = send(route, Some(token), Some(&origin), Method::POST)
+                .await
+                .unwrap();
+            assert_eq!(stale.status(), StatusCode::CONFLICT);
+            let body = axum::body::to_bytes(stale.into_body(), 4096).await.unwrap();
+            assert!(serde_json::from_slice::<Value>(&body).unwrap()["error"].is_string());
+            fs::remove_dir_all(&context.state.config_dir).unwrap();
+        }
     }
 
     #[tokio::test]

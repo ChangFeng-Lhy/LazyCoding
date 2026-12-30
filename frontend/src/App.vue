@@ -4,6 +4,8 @@ import { FitAddon } from '@xterm/addon-fit'
 import { Terminal } from '@xterm/xterm'
 import * as QRCode from 'qrcode'
 import GitChanges from './components/GitChanges.vue'
+import { resolveWorktreeSelection, selectionKey, worktreeFiles, type GitFileMutation } from './gitChangesState'
+import { useGitFileActions } from './useGitFileActions'
 import GitHistory from './components/GitHistory.vue'
 import GitBranchFilter from './components/GitBranchFilter.vue'
 import DiffPanel, { type DiffPayload } from './components/DiffPanel.vue'
@@ -477,6 +479,15 @@ const terminalFontStyle = computed(() => ({
 }))
 const activeProject = computed(() => projects.value.find(project => project.path === activePath.value))
 const activeGitProject = computed(() => activeProject.value)
+const { busy: gitActionBusy, busyPath: gitActionPath, feedback: gitActionFeedback, run: runGitAction } = useGitFileActions({
+  path: () => activeGitProject.value?.path,
+  token: () => authToken.value,
+  async refresh(path, mutation) {
+    const project = projects.value.find(project => project.path === path)
+    if (project) await refreshGit(project, false, { mutation })
+  },
+  onUnauthorized: () => { void reacquireLocalSessionAccess() },
+})
 const currentTerms = computed(() => terms.value[activePath.value] ?? [])
 const selectedTerm = computed(() => currentTerms.value.find(term => term.key === activeTerm.value))
 const activeSplitTermKey = computed(() => splitTermKeys.value[activePath.value] ?? '')
@@ -1129,7 +1140,8 @@ const historyEmptyHint = computed(() => {
   return ''
 })
 
-async function refreshGit(project: Project, showLoading = false) {
+async function refreshGit(project: Project, showLoading = false, actionRefresh?: { mutation?: GitFileMutation }) {
+  if (!actionRefresh && gitActionPath.value === project.path) return
   gitRequests.get(project.path)?.controller.abort()
   const controller = new AbortController()
   const seq = ++requestCounter
@@ -1191,7 +1203,7 @@ async function refreshGit(project: Project, showLoading = false) {
     if (activePath.value === project.path) {
       const headChanged = previousHead !== project.headHash
       void refreshTimeline(project, false, project.timelineLoaded && !headChanged)
-      await reconcileSelection()
+      await reconcileSelection(actionRefresh?.mutation)
     }
   } catch (error) {
     if (isAbortError(error) || seq !== gitRequests.get(project.path)?.seq) return
@@ -1285,24 +1297,26 @@ async function refreshTimeline(project: Project, loadMore = false, silent = fals
   }
 }
 
-async function reconcileSelection() {
+async function reconcileSelection(mutation?: GitFileMutation) {
   const project = activeGitProject.value
   const current = selection.value
-  if (!project || !current || current.commitHash || mainView.value !== 'diff') return
-  const all = [
-    ...project.staged.map(file => ({ ...file, staged: true })),
-    ...project.files.map(file => ({ ...file, staged: false })),
-  ]
-  const exists = all.find(file => selectionKey(file) === current.key)
-    ?? all.find(file => file.path === current.file.path)
+  const diffOpen = mainView.value === 'diff'
+  if (!project || !current || current.commitHash || (!diffOpen && !mutation)) return
+  const target = mutation && current.key === selectionKey(mutation.file) ? mutation : undefined
+  const exists = resolveWorktreeSelection(worktreeFiles(project.staged, project.files), current.file, target)
   if (!exists) {
-    diffData.value = null
-    diffLoading.value = false
-    diffError.value = '该文件已不在当前变更列表中（可能已提交、还原或移出仓库）'
+    if (target) selection.value = null
+    if (diffOpen) {
+      diffRequest += 1
+      diffData.value = null
+      diffLoading.value = false
+      diffError.value = '该文件已不在当前变更列表中（可能已提交、还原或移出仓库）'
+      if (target) closeDiff()
+    }
     return
   }
   selection.value = { ...current, key: selectionKey(exists), file: exists }
-  await loadWorktreeDiff(exists)
+  if (diffOpen) await loadWorktreeDiff(exists)
 }
 
 function loadCommitDetail(project: Project, commit: TimelineCommit) {
@@ -1378,17 +1392,10 @@ function loadMoreHistory() {
   if (project) void refreshTimeline(project, true, false)
 }
 
-function selectionKey(file: GitFile) {
-  return `${file.staged ? 'staged' : 'change'}:${file.path}`
-}
-
 function findSelectionByDirection(direction: 'prev' | 'next') {
   const project = activeGitProject.value
   if (!project) return null
-  const all = [
-    ...project.staged.map(file => ({ ...file, staged: true })),
-    ...project.files.map(file => ({ ...file, staged: false })),
-  ]
+  const all = worktreeFiles(project.staged, project.files)
   if (!all.length) return null
   const current = all.findIndex(file => selectionKey(file) === selection.value?.key)
   if (current < 0) return all[direction === 'next' ? 0 : all.length - 1]!
@@ -3270,6 +3277,9 @@ refreshTimer = window.setInterval(() => {
             :error="activeGitProject?.gitError ?? ''"
             :no-repo="!!activeGitProject?.gitNoRepo"
             :project-path="activeProject.path"
+            :action-busy="gitActionBusy"
+            :action-feedback="gitActionFeedback"
+            :run-action="runGitAction"
             @select="selectWorktreeFile"
             @navigate="navigateChange"
             @refresh="refreshActive(true)"

@@ -16,6 +16,9 @@ use serde_json::{Value, json};
 
 use crate::state::AppState;
 
+mod actions;
+pub use actions::{ACTION_ROUTE, git_action};
+
 /// 单侧内容大小上限（512 KiB）：超过后不返回正文，避免把大文件整段送进浏览器。
 const MAX_SIDE_BYTES: u64 = 512 * 1024;
 /// 二进制探测读取的字节数。
@@ -221,7 +224,49 @@ fn git_program() -> std::io::Result<std::ffi::OsString> {
 }
 
 pub(crate) fn run_git(root: &Path, args: &[&str]) -> std::io::Result<Output> {
-    let mut child = Command::new(git_program()?)
+    run_git_command(root, args, false, None)
+}
+
+fn run_git_command(
+    root: &Path,
+    args: &[&str],
+    action: bool,
+    input: Option<&[u8]>,
+) -> std::io::Result<Output> {
+    let mut command = Command::new(git_program()?);
+    if action {
+        // A server started from another Git worktree must still target this repository.
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_NAMESPACE",
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+            "GIT_PREFIX",
+        ] {
+            command.env_remove(name);
+        }
+        // check-ignore accepts concrete paths and explicitly rejects literal pathspec magic.
+        if args.first() != Some(&"check-ignore") {
+            command.arg("--literal-pathspecs");
+        }
+        command.args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ]);
+    }
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command
         .arg("-C")
         .arg(root)
         // 后台查询不取得可选的锁（例如刷新索引），也不应等待终端输入或运行钩子/编辑器。
@@ -234,6 +279,12 @@ pub(crate) fn run_git(root: &Path, args: &[&str]) -> std::io::Result<Output> {
         .stderr(Stdio::piped())
         .spawn()?;
 
+    if let Some(input) = input {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().expect("Git stdin is piped");
+        // The input is one bounded file name. A command that exits early may close stdin first.
+        let _ = stdin.write_all(input);
+    }
     let mut stdout = child
         .stdout
         .take()
@@ -419,9 +470,16 @@ fn allowed_path(state: &AppState, raw_path: Option<&str>) -> Result<PathBuf, Ope
 }
 
 fn open_repo(state: &AppState, raw_path: Option<&str>) -> Result<Repo, OpenRepoError> {
+    open_repo_with(state, raw_path, run_git)
+}
+
+fn open_repo_with(
+    state: &AppState,
+    raw_path: Option<&str>,
+    git: fn(&Path, &[&str]) -> std::io::Result<Output>,
+) -> Result<Repo, OpenRepoError> {
     let canonical = allowed_path(state, raw_path)?;
-    let output =
-        run_git(&canonical, &["rev-parse", "--show-toplevel"]).map_err(classify_git_error)?;
+    let output = git(&canonical, &["rev-parse", "--show-toplevel"]).map_err(classify_git_error)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         if stderr.to_ascii_lowercase().contains("not a git repository") {
@@ -433,8 +491,8 @@ fn open_repo(state: &AppState, raw_path: Option<&str>) -> Result<Repo, OpenRepoE
             stderr
         }));
     }
-    let root_text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let root = dunce::canonicalize(root_text)
+    let root_text = String::from_utf8_lossy(&output.stdout);
+    let root = dunce::canonicalize(root_text.strip_suffix('\n').unwrap_or(&root_text))
         .map_err(|error| OpenRepoError::Internal(format!("无法解析仓库根目录：{error}")))?;
     let allowed_root = match state.endpoint {
         crate::state::EndpointKind::Local => state.runtime.is_local_project_path(&root),
@@ -445,7 +503,7 @@ fn open_repo(state: &AppState, raw_path: Option<&str>) -> Result<Repo, OpenRepoE
     if !allowed_root {
         return Err(OpenRepoError::Forbidden("仓库根目录不在允许范围内"));
     }
-    let head = run_git(&root, &["rev-parse", "--verify", "HEAD"])
+    let head = git(&root, &["rev-parse", "--verify", "HEAD"])
         .map_err(|error| OpenRepoError::Internal(format!("无法检查 HEAD：{error}")))?;
     let head_hash = if head.status.success() {
         let value = String::from_utf8_lossy(&head.stdout).trim().to_string();
@@ -832,127 +890,57 @@ pub async fn git_status(
         );
     }
 
+    let records = match parse_status(&output.stdout) {
+        Ok(records) => records,
+        Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    };
+    let availability = actions::ActionAvailability::new(&repo, &records);
     let mut changes = Vec::new();
     let mut staged = Vec::new();
     let mut legacy = Vec::new();
-    let mut records = output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|record| !record.is_empty());
-    while let Some(record) = records.next() {
-        let text = String::from_utf8_lossy(record);
-        if text.starts_with("# ") {
-            continue;
-        }
-        if let Some(rest) = text.strip_prefix("? ") {
-            // `--untracked-files=all` 列出具体文件；去掉可能的目录标记即可。
-            let file = rest.trim_end_matches('/').to_string();
-            changes.push(json!({
+    for record in &records {
+        let file = String::from_utf8_lossy(record.path);
+        let orig_path = record.orig_path.map(String::from_utf8_lossy);
+        let (old_status, new_status) = record.xy();
+        let staged_flag = record.staged();
+        let unstaged_flag = record.unstaged();
+        let show_row = |status, is_staged| {
+            json!({
                 "path": file,
-                "status": "untracked",
-                "label": human_label("untracked"),
-                "code": "??",
-                "staged": false,
-                "origPath": null,
-            }));
-            legacy.push(json!({
-                "path": file,
-                "status": "added",
-                "code": "??",
-                "staged": false,
-                "state": "untracked",
-            }));
-            continue;
-        }
-        if text.starts_with("u ") {
-            // u XY sub m1 m2 m3 mW h1 h2 h3 path
-            let fields: Vec<&str> = text.splitn(11, ' ').collect();
-            if fields.len() < 11 {
-                return api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Git 状态记录不完整（unmerged）",
-                );
-            }
-            let file = fields[10].to_string();
-            let xy = fields[1];
-            changes.push(json!({
-                "path": file,
-                "status": "conflicted",
-                "label": human_label("conflicted"),
-                "code": xy,
-                "staged": false,
-                "origPath": null,
-            }));
-            legacy.push(json!({
-                "path": file,
-                "status": "modified",
-                "code": xy,
-                "staged": false,
-            }));
-            continue;
-        }
-        let (kind, rest) = if let Some(rest) = text.strip_prefix("1 ") {
-            (1, rest)
-        } else if let Some(rest) = text.strip_prefix("2 ") {
-            (2, rest)
-        } else {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("无法识别 Git 状态记录：{text}"),
-            );
-        };
-        let field_count = if kind == 2 { 9 } else { 8 };
-        let parts: Vec<&str> = rest.splitn(field_count, ' ').collect();
-        if parts.len() < field_count {
-            return api_error(StatusCode::INTERNAL_SERVER_ERROR, "Git 状态记录字段不足");
-        }
-        let xy = parts[0];
-        let mut chars = xy.chars();
-        let old_status = chars.next().unwrap_or('.');
-        let new_status = chars.next().unwrap_or('.');
-        let file = parts[field_count - 1].to_string();
-        let orig_path = if kind == 2 {
-            let Some(orig) = records.next() else {
-                return api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Git 重命名记录缺少旧路径",
-                );
-            };
-            Some(String::from_utf8_lossy(orig).to_string())
-        } else {
-            None
-        };
-        let staged_flag = old_status != '.' && old_status != '?';
-        let unstaged_flag = new_status != '.' && new_status != '?';
-        if staged_flag {
-            let label = status_label(old_status, '.');
-            staged.push(json!({
-                "path": file,
-                "status": label,
-                "label": human_label(label),
-                "code": xy,
-                "staged": true,
+                "status": status,
+                "label": human_label(status),
+                "code": record.code,
+                "staged": is_staged,
                 "origPath": orig_path,
-            }));
+                "actions": availability.for_row(&repo, record, is_staged),
+            })
+        };
+        if staged_flag {
+            staged.push(show_row(status_label(old_status, '.'), true));
         }
         if unstaged_flag {
-            let label = status_label('.', new_status);
-            changes.push(json!({
-                "path": file,
-                "status": label,
-                "label": human_label(label),
-                "code": xy,
-                "staged": false,
-                "origPath": orig_path,
-            }));
+            let status = if record.untracked() {
+                "untracked"
+            } else if record.conflicted {
+                "conflicted"
+            } else {
+                status_label('.', new_status)
+            };
+            changes.push(show_row(status, false));
         }
-        let shown = status_label(old_status, new_status);
-        legacy.push(json!({
+        let mut entry = json!({
             "path": file,
-            "status": legacy_kind(shown),
-            "code": xy,
+            "status": legacy_kind(status_label(old_status, new_status)),
+            "code": record.code,
             "staged": staged_flag && !unstaged_flag,
-        }));
+        });
+        if record.untracked() {
+            entry["status"] = json!("added");
+            entry["state"] = json!("untracked");
+        } else if record.conflicted {
+            entry["status"] = json!("modified");
+        }
+        legacy.push(entry);
     }
 
     let branch = branch_name(&repo);
@@ -968,6 +956,83 @@ pub async fn git_status(
         "staged": staged,
         "files": legacy,
     }))
+}
+
+struct StatusRecord<'a> {
+    path: &'a [u8],
+    orig_path: Option<&'a [u8]>,
+    code: &'a str,
+    conflicted: bool,
+    submodule: bool,
+    special_mode: bool,
+}
+
+impl StatusRecord<'_> {
+    fn xy(&self) -> (char, char) {
+        (
+            char::from(self.code.as_bytes()[0]),
+            char::from(self.code.as_bytes()[1]),
+        )
+    }
+
+    fn untracked(&self) -> bool {
+        self.code == "??"
+    }
+
+    fn staged(&self) -> bool {
+        !self.conflicted && !self.untracked() && self.xy().0 != '.'
+    }
+
+    fn unstaged(&self) -> bool {
+        self.conflicted || self.untracked() || self.xy().1 != '.'
+    }
+}
+
+fn parse_status(stdout: &[u8]) -> Result<Vec<StatusRecord<'_>>, &'static str> {
+    let mut fields = stdout
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty());
+    let mut records = Vec::new();
+    while let Some(record) = fields.next() {
+        const INVALID: &str = "Git 状态记录不完整";
+        let mut entry = StatusRecord {
+            path: &[],
+            orig_path: None,
+            code: "??",
+            conflicted: false,
+            submodule: false,
+            special_mode: false,
+        };
+        match record {
+            [b'#', b' ', ..] => continue,
+            [b'?', b' ', path @ ..] => entry.path = path.strip_suffix(b"/").unwrap_or(path),
+            [kind @ (b'1' | b'2' | b'u'), b' ', rest @ ..] => {
+                let count = match kind {
+                    b'u' => 10,
+                    b'2' => 9,
+                    _ => 8,
+                };
+                let parts: Vec<_> = rest.splitn(count, |byte| *byte == b' ').collect();
+                if parts.len() != count || parts[0].len() != 2 {
+                    return Err(INVALID);
+                }
+                entry.code = std::str::from_utf8(parts[0]).map_err(|_| INVALID)?;
+                entry.path = parts[count - 1];
+                entry.conflicted = *kind == b'u';
+                entry.submodule = parts[1].starts_with(b"S");
+                let mode_end = if entry.conflicted { 6 } else { 5 };
+                entry.special_mode = parts[2..mode_end]
+                    .iter()
+                    .any(|mode| matches!(*mode, b"120000" | b"160000"));
+                if *kind == b'2' {
+                    entry.orig_path = Some(fields.next().ok_or(INVALID)?);
+                }
+            }
+            _ => return Err(INVALID),
+        }
+        records.push(entry);
+    }
+    Ok(records)
 }
 
 /// 组合差异响应的公共部分；旧内容与新内容都为空时仍会返回，由前端显示“没有差异”。

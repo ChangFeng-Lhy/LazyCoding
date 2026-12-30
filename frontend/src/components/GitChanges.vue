@@ -1,8 +1,16 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import FileIcon from './FileIcon.vue'
-import type { GitFile } from '../gitTypes'
-import { resolveStagedGroupDisplay } from '../gitChangesState'
+import type { GitFile, GitFileAction } from '../gitTypes'
+import {
+  clampMenuPosition,
+  gitActionLabels,
+  resolveStagedGroupDisplay,
+  resolveWorktreeSelection,
+  selectionKey as fileKey,
+  worktreeFiles,
+  type GitFileMutation,
+} from '../gitChangesState'
 
 const props = defineProps<{
   changes: GitFile[]
@@ -13,6 +21,9 @@ const props = defineProps<{
   noRepo: boolean
   flat: boolean
   projectPath?: string
+  actionBusy: boolean
+  actionFeedback: { path: string; message: string; error: boolean } | null
+  runAction: (mutation: GitFileMutation) => Promise<void>
 }>()
 
 const emit = defineEmits<{
@@ -49,10 +60,7 @@ type VisibleRow = {
   folder?: TreeFolder
 }
 
-const allFiles = computed<GitFile[]>(() => [
-  ...props.staged.map(file => ({ ...file, staged: true })),
-  ...props.changes.map(file => ({ ...file, staged: false })),
-])
+const allFiles = computed(() => worktreeFiles(props.staged, props.changes))
 const total = computed(() => allFiles.value.length)
 const selectedIndex = computed(() => allFiles.value.findIndex(file => fileKey(file) === props.selectedKey))
 const positionText = computed(() =>
@@ -88,7 +96,7 @@ function buildTree(files: GitFile[], group: 'staged' | 'change'): TreeEntry[] {
       const path = segments.slice(0, index + 1).join('/')
       const key = `${group}:${last ? 'f' : 'd'}:${path}`
       if (last) {
-        const leaf: TreeFile = { kind: 'file', key, name: segment, path: file.path, file }
+        const leaf: TreeFile = { kind: 'file', key, name: segment, path: file.path, file: { ...file, staged: group === 'staged' } }
         parent.childMap.set(segment, leaf)
         return
       }
@@ -190,9 +198,140 @@ function toggleStagedGroup() {
   stagedExpanded.value = !stagedExpanded.value
 }
 
-function fileKey(file: GitFile) {
-  return `${file.staged ? 'staged' : 'change'}:${file.path}`
+const menu = shallowRef<{ file: GitFile; trigger: HTMLElement } | null>(null)
+const menuEl = ref<HTMLElement | null>(null)
+const menuPosition = ref({ x: 0, y: 0 })
+const activeAction = ref(0)
+
+function focusAction(index: number) {
+  const items = menuEl.value?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')
+  if (!items?.length) return
+  activeAction.value = (index + items.length) % items.length
+  items[activeAction.value]?.focus()
 }
+
+async function openMenu(event: MouseEvent | KeyboardEvent, file?: GitFile) {
+  if (!file?.actions?.length) return
+  event.preventDefault()
+  if (props.actionBusy) return
+  const trigger = event.currentTarget as HTMLElement
+  const bounds = trigger.getBoundingClientRect()
+  const pointer = event instanceof MouseEvent && (event.clientX !== 0 || event.clientY !== 0)
+  const x = pointer ? event.clientX : bounds.left
+  const y = pointer ? event.clientY : bounds.bottom
+  const context = { file, trigger }
+  menu.value = context
+  menuPosition.value = { x, y }
+  await nextTick()
+  if (menu.value !== context || !menuEl.value) return
+  const { width, height } = menuEl.value.getBoundingClientRect()
+  menuPosition.value = clampMenuPosition(x, y, width, height, document.documentElement.clientWidth, document.documentElement.clientHeight)
+  await nextTick()
+  if (menu.value === context) focusAction(0)
+}
+
+function onRowKey(event: KeyboardEvent, file?: GitFile) {
+  if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+    void openMenu(event, file)
+  }
+}
+
+function closeMenu(restoreFocus = false) {
+  const trigger = menu.value?.trigger
+  menu.value = null
+  if (restoreFocus) trigger?.focus({ preventScroll: true })
+}
+
+function onMenuKey(event: KeyboardEvent) {
+  switch (event.key) {
+    case 'Escape':
+      closeMenu(true)
+      break
+    case 'Tab':
+      closeMenu(true)
+      return
+    case 'ArrowDown':
+      focusAction(activeAction.value + 1)
+      break
+    case 'ArrowUp':
+      focusAction(activeAction.value - 1)
+      break
+    case 'Home':
+      focusAction(0)
+      break
+    case 'End':
+      focusAction(-1)
+      break
+    default:
+      return
+  }
+  event.preventDefault()
+  event.stopPropagation()
+}
+
+function onMenuFocusOut(event: FocusEvent) {
+  if (!menuEl.value?.contains(event.relatedTarget as Node | null)) closeMenu()
+}
+
+function onOutsidePointer(event: PointerEvent) {
+  if (menu.value && !menuEl.value?.contains(event.target as Node)) closeMenu()
+}
+
+function onScroll(event: Event) {
+  if (menu.value && event.target !== menuEl.value) closeMenu(true)
+}
+
+function onWindowBlur() {
+  closeMenu()
+}
+
+function onResize() {
+  closeMenu(true)
+}
+
+async function invokeAction(action: GitFileAction) {
+  const context = menu.value
+  if (!context || props.actionBusy) return
+  const project = props.projectPath
+  closeMenu(true)
+  const mutation = { action, file: context.file }
+  await props.runAction(mutation)
+  await nextTick()
+  const root = rootEl.value
+  if (!root || props.projectPath !== project || context.trigger.isConnected) return
+  const active = document.activeElement
+  if (active && active !== document.body && active !== document.documentElement) return
+  const replacement = resolveWorktreeSelection(allFiles.value, context.file, mutation)
+  const row = replacement && [...root.querySelectorAll<HTMLElement>('[data-git-file-key]')]
+    .find(element => element.dataset.gitFileKey === fileKey(replacement))
+  const fallback = root.querySelector<HTMLElement>('[data-git-group="change"] .sc-group-head, .sc-error-actions button')
+    ?? root.querySelector<HTMLElement>('.sc-nav')
+  const target = row || fallback
+  target?.focus({ preventScroll: true })
+}
+
+watch([allFiles, () => props.projectPath, () => props.error, () => props.flat], ([files, path, error, flat], [, previousPath, , previousFlat]) => {
+  const context = menu.value
+  if (!context) return
+  const current = files.find(file => fileKey(file) === fileKey(context.file))
+  if (path !== previousPath || flat !== previousFlat || error || !current
+    || current.code !== context.file.code || current.origPath !== context.file.origPath
+    || current.actions?.join() !== context.file.actions?.join()) closeMenu(!error && path === previousPath)
+})
+
+onMounted(() => {
+  document.addEventListener('pointerdown', onOutsidePointer, true)
+  window.addEventListener('scroll', onScroll, true)
+  window.addEventListener('blur', onWindowBlur)
+  window.addEventListener('resize', onResize)
+})
+
+onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', onOutsidePointer, true)
+  window.removeEventListener('scroll', onScroll, true)
+  window.removeEventListener('blur', onWindowBlur)
+  window.removeEventListener('resize', onResize)
+})
 
 function toggleFolder(key: string) {
   const next = new Set(collapsedDirs.value)
@@ -251,6 +390,11 @@ async function copyDiagnostics() {
 
 <template>
   <div ref="rootEl" class="sc-body">
+    <div v-if="actionBusy" class="sc-action-feedback" role="status">正在更新 Git 更改…</div>
+    <div v-else-if="actionFeedback" class="sc-action-feedback" :class="{ failed: actionFeedback.error }"
+      :role="actionFeedback.error ? 'alert' : 'status'" :title="actionFeedback.path">
+      {{ actionFeedback.message }} · {{ actionFeedback.path }}
+    </div>
     <div v-if="error" class="sc-error-state" role="alert">
       <div class="sc-error-icon">!</div>
       <strong>无法读取 Git 状态</strong>
@@ -268,7 +412,7 @@ async function copyDiagnostics() {
     </div>
 
     <template v-else>
-      <div class="sc-nav">
+      <div class="sc-nav" tabindex="-1" aria-label="变更文件导航">
         <button class="sc-step" :disabled="!total" title="上一个变更 (Alt+↑)" @click="emit('navigate', 'prev')">↑</button>
         <button class="sc-step" :disabled="!total" title="下一个变更 (Alt+↓)" @click="emit('navigate', 'next')">↓</button>
         <span class="sc-position" :title="`当前第 ${positionText} 个变更文件`">{{ positionText }}</span>
@@ -299,7 +443,13 @@ async function copyDiagnostics() {
               :class="{ folder: row.kind === 'folder', flat, selected: row.file && selectedKey === fileKey(row.file) }"
               :style="{ paddingLeft: `${7 + row.depth * 12}px` }"
               :data-path="row.path"
+              :data-git-file-key="row.file ? fileKey(row.file) : undefined"
+              :aria-haspopup="row.file?.actions?.length ? 'menu' : undefined"
+              :aria-keyshortcuts="row.file?.actions?.length ? 'Shift+F10' : undefined"
+              :aria-expanded="row.file?.actions?.length ? menu?.trigger.dataset.gitFileKey === fileKey(row.file) : undefined"
               type="button"
+              @contextmenu="openMenu($event, row.file)"
+              @keydown="onRowKey($event, row.file)"
               :title="row.file ? fileTitle(row.file) : row.path"
               @click="row.kind === 'folder' ? toggleFolder(row.key) : row.file && emit('select', { ...row.file, staged: true })"
             >
@@ -337,7 +487,13 @@ async function copyDiagnostics() {
               :class="{ folder: row.kind === 'folder', flat, selected: row.file && selectedKey === fileKey(row.file) }"
               :style="{ paddingLeft: `${7 + row.depth * 12}px` }"
               :data-path="row.path"
+              :data-git-file-key="row.file ? fileKey(row.file) : undefined"
+              :aria-haspopup="row.file?.actions?.length ? 'menu' : undefined"
+              :aria-keyshortcuts="row.file?.actions?.length ? 'Shift+F10' : undefined"
+              :aria-expanded="row.file?.actions?.length ? menu?.trigger.dataset.gitFileKey === fileKey(row.file) : undefined"
               type="button"
+              @contextmenu="openMenu($event, row.file)"
+              @keydown="onRowKey($event, row.file)"
               :title="row.file ? fileTitle(row.file) : row.path"
               @click="row.kind === 'folder' ? toggleFolder(row.key) : row.file && emit('select', { ...row.file, staged: false })"
             >
@@ -363,5 +519,17 @@ async function copyDiagnostics() {
         </section>
       </div>
     </template>
+
+    <Teleport to="body">
+      <div v-if="menu" ref="menuEl" class="sc-file-menu" role="menu" :aria-label="fileTitle(menu.file)"
+        :style="{ left: `${menuPosition.x}px`, top: `${menuPosition.y}px` }"
+        @keydown="onMenuKey" @focusout="onMenuFocusOut" @contextmenu.prevent>
+        <button v-for="(action, index) in menu.file.actions" :key="action" type="button" role="menuitem"
+          :class="{ danger: action === 'discard' }" :tabindex="index === activeAction ? 0 : -1"
+          @focus="activeAction = index" @click="invokeAction(action)">
+          {{ gitActionLabels[action] }}
+        </button>
+      </div>
+    </Teleport>
   </div>
 </template>

@@ -1,3 +1,5 @@
+export type GitFileAction = 'discard' | 'stage' | 'ignore' | 'unstage'
+
 export type GitFile = {
   path: string
   status: string
@@ -5,6 +7,7 @@ export type GitFile = {
   code: string
   staged?: boolean
   origPath?: string | null
+  actions?: GitFileAction[]
 }
 
 export type TimelineRef = {
