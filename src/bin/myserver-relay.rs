@@ -3,7 +3,7 @@ mod tunnel;
 
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{
         Arc, Mutex, RwLock,
@@ -12,20 +12,21 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     body::Body,
     extract::{
-        State, WebSocketUpgrade,
-        ws::{CloseFrame, Message, WebSocket},
+        ConnectInfo, State, WebSocketUpgrade,
+        ws::{CloseFrame, Message, WebSocket, rejection::WebSocketUpgradeRejection},
     },
     http::{
-        HeaderMap, Method, Request, StatusCode, Uri,
-        header::{HOST, ORIGIN},
+        HeaderMap, HeaderValue, Method, Request, StatusCode, Uri,
+        header::{HOST, ORIGIN, WWW_AUTHENTICATE},
     },
-    response::{IntoResponse, Response},
-    routing::{any, get},
+    middleware::{self, Next},
+    response::{IntoResponse, Redirect, Response},
+    routing::{MethodFilter, any, get, get_service, on},
 };
 use axum_server::{Handle, tls_rustls::RustlsConfig};
 use bytes::Bytes;
@@ -36,10 +37,9 @@ use tokio::{
     sync::{mpsc, watch},
     time::timeout,
 };
-use tower_http::services::ServeDir;
-use url::Url;
+use tower_http::services::{ServeDir, ServeFile};
 
-use tunnel::{Frame, WireRequest, WireWsClose};
+use tunnel::{Frame, PublicOrigin, WireRequest, WireWsClose, X_REAL_IP};
 
 const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -61,6 +61,11 @@ struct Args {
         help = "浏览器访问的规范公网 origin，例如 https://159.75.109.124:3397"
     )]
     public_origin: String,
+    #[arg(
+        long,
+        help = "受信任的反向代理 TCP 对端 IP；代理必须覆盖 X-Real-IP，不可透传客户端值"
+    )]
+    trusted_proxy_ip: Option<IpAddr>,
     #[arg(long, default_value_t = DEFAULT_MAX_BODY_BYTES)]
     max_body_bytes: usize,
 }
@@ -68,7 +73,9 @@ struct Args {
 #[derive(Clone)]
 struct RelayApp {
     hub: Arc<TunnelHub>,
-    public_origin: Option<Arc<PublicOrigin>>,
+    public_origin: Arc<PublicOrigin>,
+    relay_auth: HeaderValue,
+    trusted_proxy_ip: Option<IpAddr>,
     max_body_bytes: usize,
 }
 
@@ -199,123 +206,55 @@ impl Drop for StreamGuard {
     }
 }
 
-#[derive(Debug)]
-struct PublicOrigin {
-    scheme: String,
-    host: String,
-    port: u16,
-}
-
-impl PublicOrigin {
-    fn parse(value: &str) -> Result<Self> {
-        let url = Url::parse(value).with_context(|| format!("无效的 --public-origin：{value}"))?;
-        if !matches!(url.scheme(), "http" | "https")
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.path() != "/"
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            anyhow::bail!("--public-origin 只能是 http(s)://主机[:端口]");
-        }
-        let host = url
-            .host_str()
-            .ok_or_else(|| anyhow!("--public-origin 缺少主机名"))?
-            .to_ascii_lowercase();
-        let port = url
-            .port_or_known_default()
-            .ok_or_else(|| anyhow!("--public-origin 缺少端口"))?;
-        Ok(Self {
-            scheme: url.scheme().to_string(),
-            host,
-            port,
-        })
-    }
-
-    fn authority_port(&self, authority: &str) -> Option<u16> {
-        let url = Url::parse(&format!("{}://{authority}", self.scheme)).ok()?;
-        if !url.username().is_empty()
-            || url.password().is_some()
-            || url.path() != "/"
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !url
-                .host_str()
-                .is_some_and(|host| host.eq_ignore_ascii_case(&self.host))
-        {
-            return None;
-        }
-        let port = url.port_or_known_default()?;
-        (port == self.port).then_some(port)
-    }
-
-    fn request_authority_port(&self, headers: &HeaderMap, uri: &Uri) -> Option<u16> {
-        let header_port = single_header(headers, &HOST).map(|value| self.authority_port(value));
-        if headers.contains_key(HOST) && header_port.is_none() {
-            return None;
-        }
-        let uri_port = uri
-            .authority()
-            .map(|value| self.authority_port(value.as_str()));
-        match (header_port, uri_port) {
-            (Some(Some(port)), Some(Some(other))) if port == other => Some(port),
-            (Some(Some(port)), None) | (None, Some(Some(port))) => Some(port),
-            _ => None,
-        }
-    }
-
-    fn origin_matches_port(&self, origin: &str, request_port: u16) -> bool {
-        let Ok(url) = Url::parse(origin) else {
-            return false;
-        };
-        url.scheme() == self.scheme
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.path() == "/"
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && url
-                .host_str()
-                .is_some_and(|host| host.eq_ignore_ascii_case(&self.host))
-            && url.port_or_known_default() == Some(request_port)
-    }
-}
-
-fn single_header<'a>(headers: &'a HeaderMap, name: &axum::http::HeaderName) -> Option<&'a str> {
-    let mut values = headers.get_all(name).iter();
-    let value = values.next()?.to_str().ok()?;
-    values.next().is_none().then_some(value)
-}
-
-fn validate_request(
-    state: &RelayApp,
-    headers: &HeaderMap,
-    uri: &Uri,
-    method: &Method,
-    require_origin: bool,
-) -> Result<(), Response> {
-    let Some(origin) = state.public_origin.as_ref() else {
-        return Ok(());
-    };
-    let Some(port) = origin.request_authority_port(headers, uri) else {
-        return Err(forbidden("请求主机不受允许"));
-    };
-    let request_origin = single_header(headers, &ORIGIN);
-    if headers.contains_key(ORIGIN) && request_origin.is_none() {
-        return Err(forbidden("请求来源不受允许"));
-    }
-    let origin_required =
-        require_origin || (methods_mutate(method) && uri.path().starts_with("/api/"));
-    if request_origin.is_some_and(|value| !origin.origin_matches_port(value, port))
-        || (origin_required && request_origin.is_none())
+async fn require_public_headers(
+    State(state): State<RelayApp>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    if let Err(error) =
+        state
+            .public_origin
+            .validate_headers(request.headers(), request.uri(), false)
     {
-        return Err(forbidden("请求来源不受允许"));
+        return forbidden(error);
     }
-    Ok(())
+    next.run(request).await
 }
 
-fn methods_mutate(method: &Method) -> bool {
-    !matches!(*method, Method::GET | Method::HEAD)
+fn verified_client_ip(peer: IpAddr, trusted_proxy: Option<IpAddr>, headers: &HeaderMap) -> IpAddr {
+    let peer = peer.to_canonical();
+    if trusted_proxy == Some(peer) {
+        return tunnel::asserted_client_ip(headers).unwrap_or(peer);
+    }
+    peer
+}
+
+fn forwarded_headers(
+    state: &RelayApp,
+    mut headers: HeaderMap,
+    uri: &Uri,
+    peer: SocketAddr,
+    require_origin: bool,
+) -> Result<Vec<(String, String)>, Response> {
+    let host = state
+        .public_origin
+        .validate_headers(&headers, uri, require_origin)
+        .map_err(forbidden)?;
+    // Hyper leaves HTTP/2 :authority on the URI. Materialize it as Host for the HTTP/1 hop.
+    let host = HeaderValue::from_str(host).map_err(|_| forbidden("请求主机不受允许"))?;
+    let origin = headers.get(ORIGIN).cloned();
+    let client_ip = verified_client_ip(peer.ip(), state.trusted_proxy_ip, &headers);
+    tunnel::remove_hop_by_hop(&mut headers);
+    tunnel::strip_forwarding_headers(&mut headers);
+    headers.insert(HOST, host);
+    if let Some(origin) = origin {
+        headers.insert(ORIGIN, origin);
+    }
+    headers.insert(
+        X_REAL_IP,
+        HeaderValue::from_str(&client_ip.to_string()).expect("valid IP header"),
+    );
+    Ok(tunnel::wire_headers(&headers, true))
 }
 
 fn forbidden(message: &str) -> Response {
@@ -331,10 +270,30 @@ fn unavailable() -> Response {
 }
 
 async fn relay_info() -> Json<serde_json::Value> {
-    Json(json!({ "mode": "public-workbench" }))
+    Json(json!({ "mode": "public-remote" }))
 }
 
-async fn tunnel_socket(State(state): State<RelayApp>, ws: WebSocketUpgrade) -> Response {
+async fn tunnel_socket(
+    State(state): State<RelayApp>,
+    headers: HeaderMap,
+    uri: Uri,
+    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    if !tunnel::relay_auth_matches(&headers, &state.relay_auth) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(WWW_AUTHENTICATE, "Bearer")],
+            Json(json!({ "error": "公网隧道凭据无效" })),
+        )
+            .into_response();
+    }
+    if let Err(error) = state.public_origin.validate_headers(&headers, &uri, false) {
+        return forbidden(error);
+    }
+    let ws = match upgrade {
+        Ok(ws) => ws,
+        Err(error) => return error.into_response(),
+    };
     ws.on_upgrade(move |socket| handle_tunnel(socket, state))
 }
 
@@ -395,21 +354,31 @@ async fn handle_tunnel(socket: WebSocket, state: RelayApp) {
 
 async fn proxy_http(State(state): State<RelayApp>, request: Request<Body>) -> Response {
     let (parts, body) = request.into_parts();
-    if let Err(response) =
-        validate_request(&state, &parts.headers, &parts.uri, &parts.method, false)
-    {
-        return response;
+    if !tunnel::public_api_route_allowed(parts.uri.path(), &parts.method) {
+        return forbidden("公网入口不允许此操作");
     }
-
+    let Some(ConnectInfo(peer)) = parts.extensions.get::<ConnectInfo<SocketAddr>>() else {
+        return forbidden("无法验证客户端连接");
+    };
+    let headers = match forwarded_headers(
+        &state,
+        parts.headers,
+        &parts.uri,
+        *peer,
+        parts.method == Method::POST,
+    ) {
+        Ok(headers) => headers,
+        Err(response) => return response,
+    };
     let uri = parts
         .uri
         .path_and_query()
-        .map(|value| value.as_str().to_string())
-        .unwrap_or_else(|| "/".to_string());
+        .expect("allowlisted path")
+        .to_string();
     let wire_request = WireRequest {
         method: parts.method.to_string(),
         uri,
-        headers: tunnel::wire_headers(&parts.headers, true),
+        headers,
     };
     let body = match axum::body::to_bytes(body, state.max_body_bytes).await {
         Ok(body) => body,
@@ -501,21 +470,23 @@ fn response_stream(
 
 async fn proxy_ws(
     State(state): State<RelayApp>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    method: Method,
     uri: Uri,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if let Err(response) = validate_request(&state, &headers, &uri, &Method::GET, true) {
-        return response;
+    if !tunnel::public_ws_route_allowed(uri.path(), &method) {
+        return StatusCode::NOT_FOUND.into_response();
     }
-    let path = uri
-        .path_and_query()
-        .map(|value| value.as_str().to_string())
-        .unwrap_or_else(|| "/ws".to_string());
+    let headers = match forwarded_headers(&state, headers, &uri, peer, true) {
+        Ok(headers) => headers,
+        Err(response) => return response,
+    };
     let request = WireRequest {
-        method: "GET".to_string(),
-        uri: path,
-        headers: tunnel::wire_headers(&headers, true),
+        method: method.to_string(),
+        uri: uri.path_and_query().expect("allowlisted path").to_string(),
+        headers,
     };
     let Some((stream_id, mut receiver, active)) = state.hub.open_stream() else {
         return unavailable();
@@ -634,15 +605,40 @@ fn gateway_timeout(message: &str) -> Response {
 }
 
 fn relay_router_with_root(state: RelayApp, web_root: PathBuf) -> Router {
-    Router::new()
-        .route(tunnel::TUNNEL_PATH, get(tunnel_socket))
+    let pages = Router::new()
+        .route("/", get(|| async { Redirect::temporary("/remote") }))
+        .route(
+            "/index.html",
+            get(|| async { Redirect::temporary("/remote") }),
+        )
+        .route(
+            "/remote",
+            get_service(ServeFile::new(web_root.join("index.html"))),
+        )
+        .route(
+            "/favicon.svg",
+            get_service(ServeFile::new(web_root.join("favicon.svg"))),
+        )
+        .nest_service(
+            "/assets",
+            ServeDir::new(web_root.join("assets")).append_index_html_on_directories(false),
+        )
+        .nest_service(
+            "/fonts",
+            ServeDir::new(web_root.join("fonts")).append_index_html_on_directories(false),
+        )
         .route(tunnel::RELAY_INFO_PATH, get(relay_info))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_public_headers,
+        ));
+    Router::new()
+        .merge(pages)
+        .route(tunnel::TUNNEL_PATH, on(MethodFilter::GET, tunnel_socket))
         .route("/api", any(proxy_http))
         .route("/api/{*path}", any(proxy_http))
-        .route("/ca.crt", get(proxy_http))
-        .route("/ws", get(proxy_ws))
-        .route("/ws/events", get(proxy_ws))
-        .fallback_service(ServeDir::new(web_root).append_index_html_on_directories(true))
+        .route("/ws", on(MethodFilter::GET, proxy_ws))
+        .route("/ws/events", on(MethodFilter::GET, proxy_ws))
         .with_state(state)
 }
 
@@ -652,11 +648,16 @@ async fn main() -> Result<()> {
     if !args.web_root.is_dir() {
         anyhow::bail!("前端目录不存在：{}", args.web_root.display());
     }
-    let public_origin = Some(Arc::new(PublicOrigin::parse(&args.public_origin)?));
+    let public_origin = Arc::new(PublicOrigin::parse(&args.public_origin)?);
+    let relay_token = std::env::var(tunnel::RELAY_TOKEN_ENV)
+        .with_context(|| format!("必须设置 {}", tunnel::RELAY_TOKEN_ENV))?;
+    let relay_auth = tunnel::relay_auth_header(&relay_token)?;
 
     let state = RelayApp {
         hub: Arc::new(TunnelHub::new()),
         public_origin,
+        relay_auth,
+        trusted_proxy_ip: args.trusted_proxy_ip.map(|ip| ip.to_canonical()),
         max_body_bytes: args.max_body_bytes.max(1),
     };
     let app = relay_router_with_root(state, args.web_root.clone());
@@ -680,7 +681,7 @@ async fn main() -> Result<()> {
                 args.web_root.display()
             );
             tokio::select! {
-                result = server.serve(app.into_make_service()) => result.context("公网 HTTPS 服务异常退出"),
+                result = server.serve(app.into_make_service_with_connect_info::<SocketAddr>()) => result.context("公网 HTTPS 服务异常退出"),
                 _ = tokio::signal::ctrl_c() => {
                     handle.graceful_shutdown(Some(Duration::from_secs(2)));
                     Ok(())
@@ -697,7 +698,7 @@ async fn main() -> Result<()> {
                 args.web_root.display()
             );
             tokio::select! {
-                result = server.serve(app.into_make_service()) => result.context("公网 HTTP 服务异常退出"),
+                result = server.serve(app.into_make_service_with_connect_info::<SocketAddr>()) => result.context("公网 HTTP 服务异常退出"),
                 _ = tokio::signal::ctrl_c() => {
                     handle.graceful_shutdown(Some(Duration::from_secs(2)));
                     Ok(())
@@ -712,15 +713,90 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
 
+    use axum::http::header::AUTHORIZATION;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    const TEST_TOKEN: &str = "abcdefghijklmnopqrstuvwxyz123456";
+    const TEST_HOST: &str = "remote.example:3397";
+
+    fn test_state(origin: &str) -> RelayApp {
+        RelayApp {
+            hub: Arc::new(TunnelHub::new()),
+            public_origin: Arc::new(PublicOrigin::parse(origin).unwrap()),
+            relay_auth: tunnel::relay_auth_header(TEST_TOKEN).unwrap(),
+            trusted_proxy_ip: None,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+        }
+    }
+
+    async fn start_relay() -> (SocketAddr, RelayApp, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = test_state(&format!("http://{addr}"));
+        let app = relay_router_with_root(state.clone(), PathBuf::from("frontend/dist"));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        (addr, state, server)
+    }
+
+    fn tunnel_request(addr: SocketAddr, path: &str, token: Option<&str>) -> Request<()> {
+        let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
+        if let Some(token) = token {
+            request
+                .headers_mut()
+                .insert(AUTHORIZATION, tunnel::relay_auth_header(token).unwrap());
+        }
+        request
+    }
+
     #[test]
-    fn public_origin_accepts_exact_ip_port_and_https_origin() {
-        let origin = PublicOrigin::parse("https://159.75.109.124:3397").unwrap();
+    fn public_origin_validates_http2_authority_and_origin() {
+        let state = test_state("https://remote.example:3397");
         let mut headers = HeaderMap::new();
-        headers.insert(HOST, "159.75.109.124:3397".parse().unwrap());
-        let uri: Uri = "/".parse().unwrap();
-        assert_eq!(origin.request_authority_port(&headers, &uri), Some(3397));
-        assert!(origin.origin_matches_port("https://159.75.109.124:3397", 3397));
-        assert!(!origin.origin_matches_port("https://work.jiyiyi.cn", 3397));
+        headers.insert(ORIGIN, "https://remote.example:3397".parse().unwrap());
+        let uri: Uri = "http://remote.example:3397/api/pair".parse().unwrap();
+        let peer = "192.0.2.4:5555".parse().unwrap();
+        let validated = forwarded_headers(&state, headers.clone(), &uri, peer, true).unwrap();
+        assert!(validated.contains(&("host".into(), TEST_HOST.into())));
+
+        headers.insert(HOST, "remote.example:443".parse().unwrap());
+        assert!(forwarded_headers(&state, headers.clone(), &uri, peer, true).is_err());
+        headers.remove(HOST);
+        headers.insert(ORIGIN, "https://other.example:3397".parse().unwrap());
+        assert!(forwarded_headers(&state, headers.clone(), &uri, peer, true).is_err());
+        headers.remove(ORIGIN);
+        assert!(forwarded_headers(&state, headers, &uri, peer, true).is_err());
+    }
+
+    #[test]
+    fn only_an_explicitly_trusted_tcp_peer_can_assert_a_single_client_ip() {
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        let trusted: IpAddr = "192.0.2.4".parse().unwrap();
+        let asserted: IpAddr = "198.51.100.6".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(X_REAL_IP, "198.51.100.6".parse().unwrap());
+        assert_eq!(verified_client_ip(peer, None, &headers), peer);
+        assert_eq!(verified_client_ip(peer, Some(trusted), &headers), peer);
+        assert_eq!(
+            verified_client_ip(trusted, Some(trusted), &headers),
+            asserted
+        );
+        headers.append(X_REAL_IP, "198.51.100.7".parse().unwrap());
+        assert_eq!(
+            verified_client_ip(trusted, Some(trusted), &headers),
+            trusted
+        );
+        headers.insert(X_REAL_IP, "198.51.100.6, 198.51.100.7".parse().unwrap());
+        assert_eq!(
+            verified_client_ip(trusted, Some(trusted), &headers),
+            trusted
+        );
     }
 
     #[test]
@@ -747,34 +823,162 @@ mod tests {
         let (_, _, active) = hub.open_stream().unwrap();
         assert_eq!(active.id, 2);
     }
-    #[test]
-    fn relay_rejects_wrong_host_and_origin_before_forwarding() {
-        let state = RelayApp {
-            hub: Arc::new(TunnelHub::new()),
-            public_origin: Some(Arc::new(
-                PublicOrigin::parse("https://159.75.109.124:3397").unwrap(),
-            )),
-            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+
+    #[tokio::test]
+    async fn tunnel_authentication_precedes_installing_or_replacing_a_connection() {
+        use tokio_tungstenite::tungstenite::Error;
+
+        let (addr, state, server) = start_relay().await;
+        for token in [None, Some("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")] {
+            let request = tunnel_request(addr, tunnel::TUNNEL_PATH, token);
+            assert!(matches!(
+                tokio_tungstenite::connect_async(request).await,
+                Err(Error::Http(response)) if response.status() == StatusCode::UNAUTHORIZED
+            ));
+            assert!(state.hub.active.read().unwrap().is_none());
+        }
+        let request = tunnel_request(addr, tunnel::TUNNEL_PATH, Some(TEST_TOKEN));
+        let (_authenticated, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let active_id = timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(active) = state.hub.active.read().unwrap().as_ref() {
+                    break active.id;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut bad = tunnel_request(addr, tunnel::TUNNEL_PATH, Some(TEST_TOKEN));
+        bad.headers_mut()
+            .append(AUTHORIZATION, "Bearer duplicate".parse().unwrap());
+        assert!(matches!(
+            tokio_tungstenite::connect_async(bad).await,
+            Err(Error::Http(response)) if response.status() == StatusCode::UNAUTHORIZED
+        ));
+        let legacy = tunnel_request(addr, "/__myserver/tunnel", Some(TEST_TOKEN));
+        assert!(matches!(
+            tokio_tungstenite::connect_async(legacy).await,
+            Err(Error::Http(response)) if response.status() == StatusCode::NOT_FOUND
+        ));
+        let active = state.hub.active.read().unwrap().clone().unwrap();
+        assert_eq!(active.id, active_id);
+        assert!(!*active.shutdown.borrow());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn offline_relay_serves_remote_page_and_only_its_allowlisted_static_files() {
+        use axum::http::header::LOCATION;
+        use tower::ServiceExt;
+
+        struct TempRoot(PathBuf);
+        impl Drop for TempRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nonce = getrandom::u64().unwrap();
+        let root = TempRoot(std::env::temp_dir().join(format!("myserver-relay-static-{nonce}")));
+        std::fs::create_dir(&root.0).unwrap();
+        std::fs::create_dir(root.0.join("assets")).unwrap();
+        for (path, bytes) in [
+            ("index.html", "remote entry"),
+            ("assets/test.js", "asset"),
+            ("not-public.txt", "private"),
+        ] {
+            std::fs::write(root.0.join(path), bytes).unwrap();
+        }
+        let app = relay_router_with_root(test_state("https://remote.example:3397"), root.0.clone());
+        let request = |path: &str| {
+            Request::builder()
+                .uri(path)
+                .header(HOST, TEST_HOST)
+                .extension(ConnectInfo("127.0.0.1:1000".parse::<SocketAddr>().unwrap()))
+                .body(Body::empty())
+                .unwrap()
         };
-        let uri: Uri = "/api/test".parse().unwrap();
+        for path in ["/", "/index.html"] {
+            let response = app.clone().oneshot(request(path)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+            assert_eq!(response.headers()[LOCATION], "/remote");
+        }
+        for (path, contents) in [
+            ("/remote", "remote entry"),
+            ("/assets/test.js", "asset"),
+            (tunnel::RELAY_INFO_PATH, r#"{"mode":"public-remote"}"#),
+        ] {
+            let response = app.clone().oneshot(request(path)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(&body[..], contents.as_bytes());
+        }
+        let api = app
+            .clone()
+            .oneshot(request("/api/pair/info"))
+            .await
+            .unwrap();
+        assert_eq!(api.status(), StatusCode::SERVICE_UNAVAILABLE);
+        for path in [
+            "/not-public.txt",
+            "/assets/../not-public.txt",
+            "/ca.crt",
+            "/local",
+            "/ws/other",
+        ] {
+            let response = app.clone().oneshot(request(path)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
 
-        let mut wrong_host = HeaderMap::new();
-        wrong_host.insert(HOST, "work.jiyiyi.cn".parse().unwrap());
-        let response =
-            validate_request(&state, &wrong_host, &uri, &Method::GET, false).unwrap_err();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    #[tokio::test]
+    async fn disallowed_requests_never_forward_even_with_an_active_tunnel() {
+        use tower::ServiceExt;
 
-        let mut wrong_origin = HeaderMap::new();
-        wrong_origin.insert(HOST, "159.75.109.124:3397".parse().unwrap());
-        wrong_origin.insert(ORIGIN, "https://work.jiyiyi.cn".parse().unwrap());
-        let response =
-            validate_request(&state, &wrong_origin, &uri, &Method::POST, false).unwrap_err();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-
-        let mut ok = HeaderMap::new();
-        ok.insert(HOST, "159.75.109.124:3397".parse().unwrap());
-        ok.insert(ORIGIN, "https://159.75.109.124:3397".parse().unwrap());
-        assert!(validate_request(&state, &ok, &uri, &Method::POST, false).is_ok());
+        let state = test_state("https://remote.example:3397");
+        let (outbound, mut receiver) = mpsc::unbounded_channel();
+        let (shutdown, _) = watch::channel(false);
+        state.hub.install(Arc::new(ActiveTunnel {
+            id: 1,
+            outbound,
+            streams: Mutex::new(HashMap::new()),
+            shutdown,
+        }));
+        let app = relay_router_with_root(state, PathBuf::from("frontend/dist"));
+        for (method, path) in [
+            ("POST", "/api/local/session"),
+            ("GET", "/api/local/projects"),
+            ("POST", "/api/remote/settings"),
+            ("GET", "/api/remote/settings"),
+            ("GET", "/api/remote/sessions/1"),
+            ("POST", "/api/git"),
+            ("HEAD", "/api/remote/sessions"),
+            ("GET", "/api/pair"),
+            ("POST", "/api/pair/info"),
+            ("GET", "/api/git/diff/"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header(HOST, TEST_HOST)
+                        .header(ORIGIN, "https://remote.example:3397")
+                        .extension(ConnectInfo("127.0.0.1:1000".parse::<SocketAddr>().unwrap()))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        }
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]
@@ -785,22 +989,14 @@ mod tests {
         use tokio_tungstenite::tungstenite::Message;
         use tunnel::WireResponse;
 
-        let state = RelayApp {
-            hub: Arc::new(TunnelHub::new()),
-            public_origin: None,
-            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
-        };
-        let app = relay_router_with_root(state, PathBuf::from("frontend/dist"));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-
-        let (mut tunnel, _) =
-            tokio_tungstenite::connect_async(format!("ws://{addr}{}", tunnel::TUNNEL_PATH))
-                .await
-                .unwrap();
+        let (addr, _, server) = start_relay().await;
+        let (mut tunnel, _) = tokio_tungstenite::connect_async(tunnel_request(
+            addr,
+            tunnel::TUNNEL_PATH,
+            Some(TEST_TOKEN),
+        ))
+        .await
+        .unwrap();
 
         let tunnel_task = tokio::spawn(async move {
             let Some(Ok(Message::Binary(bytes))) = tunnel.next().await else {
@@ -810,7 +1006,12 @@ mod tests {
                 panic!("expected request head");
             };
             assert_eq!(request.method, "GET");
-            assert_eq!(request.uri, "/api/test");
+            assert_eq!(request.uri, "/api/pair/info");
+            let headers = tunnel::headers_from_wire(&request.headers);
+            assert_eq!(headers[HOST], addr.to_string());
+            assert_eq!(headers[X_REAL_IP], "127.0.0.1");
+            assert!(!headers.contains_key("x-forwarded-for"));
+            assert!(!headers.contains_key("forwarded"));
             let Some(Ok(Message::Binary(bytes))) = tunnel.next().await else {
                 panic!("expected request end frame");
             };
@@ -855,7 +1056,10 @@ mod tests {
         let response = client
             .request(
                 Request::builder()
-                    .uri(format!("http://{addr}/api/test"))
+                    .uri(format!("http://{addr}/api/pair/info"))
+                    .header(X_REAL_IP, "198.51.100.44")
+                    .header("x-forwarded-for", "198.51.100.45")
+                    .header("forwarded", "for=198.51.100.46")
                     .body(Full::new(Bytes::new()))
                     .unwrap(),
             )
@@ -874,6 +1078,10 @@ mod tests {
                 panic!("expected websocket open");
             };
             assert_eq!(request.uri, "/ws");
+            let headers = tunnel::headers_from_wire(&request.headers);
+            assert_eq!(headers[HOST], addr.to_string());
+            assert_eq!(headers[ORIGIN], format!("http://{addr}"));
+            assert_eq!(headers[X_REAL_IP], "127.0.0.1");
             tunnel
                 .send(Message::Binary(
                     Frame::WsOpened { stream_id }.encode().into(),
@@ -919,7 +1127,14 @@ mod tests {
                 .unwrap();
         });
 
-        let (mut browser, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        let mut browser_request = format!("ws://{addr}/ws").into_client_request().unwrap();
+        browser_request
+            .headers_mut()
+            .insert(ORIGIN, format!("http://{addr}").parse().unwrap());
+        browser_request
+            .headers_mut()
+            .insert(X_REAL_IP, "198.51.100.47".parse().unwrap());
+        let (mut browser, _) = tokio_tungstenite::connect_async(browser_request)
             .await
             .unwrap();
         browser.send(Message::Text("ping".into())).await.unwrap();

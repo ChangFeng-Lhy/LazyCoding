@@ -58,6 +58,7 @@ pub struct Runtime {
     pub lan_transport: Transport,
     pub lan: Arc<LanRuntime>,
     pub public: Arc<PublicRuntime>,
+    pub relay_token: Option<String>,
     pub local_port: u16,
     pub dev_port: u16,
     pub lan_port: u16,
@@ -68,6 +69,7 @@ pub struct Runtime {
 }
 
 pub struct RuntimeConfig {
+    pub relay_token: Option<String>,
     pub pairing: PairingManager,
     pub sessions: Arc<SessionManager>,
     pub home: PathBuf,
@@ -196,6 +198,7 @@ impl Runtime {
     pub fn new(config: RuntimeConfig) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
         let RuntimeConfig {
+            relay_token,
             pairing,
             sessions,
             home,
@@ -218,6 +221,7 @@ impl Runtime {
             lan_transport,
             lan: Arc::new(LanRuntime::new(false)),
             public: Arc::new(PublicRuntime::new(configured_public_port())),
+            relay_token,
             local_port,
             dev_port,
             // 测试或并行实例可通过环境变量避开固定 3443 端口；正常启动仍使用 LAN_PORT。

@@ -9,8 +9,8 @@ use std::{
 };
 
 use axum::http::{
-    HeaderMap, HeaderName, HeaderValue, Method, Request, Uri,
-    header::{HOST, ORIGIN},
+    HeaderMap, HeaderValue, Method, Request, Uri,
+    header::{AUTHORIZATION, HOST, ORIGIN},
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -32,11 +32,12 @@ use tokio_tungstenite::{
         protocol::frame::coding::CloseCode,
     },
 };
-use url::Url;
 
 use crate::tunnel::{
-    DATA_FRAME_CHUNK_BYTES, Frame, WireRequest, WireResponse, WireWsClose, WireWsRejected,
-    headers_from_wire, remove_hop_by_hop, response_headers,
+    DATA_FRAME_CHUNK_BYTES, Frame, PublicOrigin, WireRequest, WireResponse, WireWsClose,
+    WireWsRejected, X_REAL_IP, asserted_client_ip, headers_from_wire, public_api_route_allowed,
+    public_ws_route_allowed, relay_auth_header, remove_hop_by_hop, response_headers,
+    strip_forwarding_headers, validate_relay_url,
 };
 
 const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -84,6 +85,8 @@ fn load_custom_tls_connector(path: &Path) -> anyhow::Result<Connector> {
 async fn connect_relay_tunnel(
     relay_url: &str,
     connector: Option<Connector>,
+    auth: &HeaderValue,
+    public_origin: &PublicOrigin,
 ) -> Result<
     (
         tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
@@ -91,18 +94,22 @@ async fn connect_relay_tunnel(
     ),
     tokio_tungstenite::tungstenite::Error,
 > {
+    let mut request = relay_url.into_client_request()?;
+    request.headers_mut().insert(AUTHORIZATION, auth.clone());
+    request
+        .headers_mut()
+        .insert(HOST, public_origin.authority().clone());
     if let Some(connector) = connector {
-        connect_async_tls_with_config(relay_url, None, false, Some(connector)).await
+        connect_async_tls_with_config(request, None, false, Some(connector)).await
     } else {
-        connect_async(relay_url).await
+        connect_async(request).await
     }
 }
 
 #[derive(Clone)]
 struct Upstream {
     addr: SocketAddr,
-    origin: String,
-    authority: String,
+    public_origin: Arc<PublicOrigin>,
     client: Client<HttpConnector, Full<Bytes>>,
 }
 
@@ -334,33 +341,20 @@ async fn run_http_stream(
             return;
         }
     };
-    let method = match Method::from_bytes(request.method.as_bytes()) {
-        Ok(method) => method,
-        Err(_) => {
-            let _ = outbound.send(Frame::Error {
-                stream_id,
-                message: "本机收到无效 HTTP 方法".to_string(),
-            });
+    let (method, path_and_query, headers) = match upstream_request_parts(&upstream, &request, false)
+    {
+        Ok(parts) => parts,
+        Err(message) => {
+            let _ = outbound.send(Frame::Error { stream_id, message });
             return;
         }
     };
-    let path_and_query = normalized_path_and_query(&request.uri);
-    let uri = match Uri::from_maybe_shared(format!("http://{}{}", upstream.addr, path_and_query)) {
+    let uri = match Uri::from_maybe_shared(format!("http://{}{path_and_query}", upstream.addr)) {
         Ok(uri) => uri,
         Err(_) => {
             let _ = outbound.send(Frame::Error {
                 stream_id,
                 message: "本机收到无效请求路径".to_string(),
-            });
-            return;
-        }
-    };
-    let headers = match local_headers(&upstream, &request.headers, false) {
-        Ok(headers) => headers,
-        Err(_) => {
-            let _ = outbound.send(Frame::Error {
-                stream_id,
-                message: "本机无法构造转发请求头".to_string(),
             });
             return;
         }
@@ -450,8 +444,8 @@ async fn run_ws_stream(
     outbound: mpsc::UnboundedSender<Frame>,
     streams: Arc<Mutex<HashMap<u64, StreamEntry>>>,
 ) {
-    let headers = match local_headers(&upstream, &request.headers, true) {
-        Ok(headers) => headers,
+    let (_, path, headers) = match upstream_request_parts(&upstream, &request, true) {
+        Ok(parts) => parts,
         Err(error) => {
             let _ = outbound.send(Frame::Error {
                 stream_id,
@@ -460,8 +454,7 @@ async fn run_ws_stream(
             return;
         }
     };
-    let path = normalized_path_and_query(&request.uri);
-    let ws_uri: Uri = match format!("ws://{}{}", upstream.addr, path).parse() {
+    let ws_uri: Uri = match format!("ws://{}{path}", upstream.addr).parse() {
         Ok(uri) => uri,
         Err(_) => {
             let _ = outbound.send(Frame::Error {
@@ -472,19 +465,13 @@ async fn run_ws_stream(
         }
     };
     let ws_request = match ws_uri.into_client_request() {
-        Ok(generated) => {
-            let mut merged = generated.headers().clone();
-            merged.remove(HOST);
-            for name in merged.keys().cloned().collect::<Vec<_>>() {
-                if headers.contains_key(&name) {
-                    merged.remove(&name);
-                }
+        Ok(mut request) => {
+            for name in headers.keys() {
+                request.headers_mut().remove(name);
             }
             for (name, value) in headers.iter() {
-                merged.insert(name.clone(), value.clone());
+                request.headers_mut().append(name.clone(), value.clone());
             }
-            let mut request = generated;
-            *request.headers_mut() = merged;
             request
         }
         Err(_) => {
@@ -615,23 +602,41 @@ async fn run_ws_stream(
         .remove(&stream_id);
 }
 
-fn normalized_path_and_query(value: &str) -> String {
-    if let Ok(uri) = value.parse::<Uri>()
-        && let Some(path) = uri.path_and_query()
-    {
-        return path.as_str().to_string();
-    }
-    "/".to_string()
-}
-
-fn local_headers(
+fn upstream_request_parts<'a>(
     upstream: &Upstream,
-    wire_values: &[(String, String)],
-    require_origin: bool,
-) -> Result<HeaderMap, String> {
-    let mut headers = headers_from_wire(wire_values);
+    request: &'a WireRequest,
+    websocket: bool,
+) -> Result<(Method, &'a str, HeaderMap), String> {
+    let method = Method::from_bytes(request.method.as_bytes())
+        .map_err(|_| "本机收到无效 HTTP 方法".to_string())?;
+    let uri = request
+        .uri
+        .parse::<Uri>()
+        .map_err(|_| "本机收到无效请求路径".to_string())?;
+    let allowed = if websocket {
+        public_ws_route_allowed(uri.path(), &method)
+    } else {
+        public_api_route_allowed(uri.path(), &method)
+    };
+    if !allowed
+        || uri
+            .path_and_query()
+            .is_none_or(|path| path.as_str() != request.uri)
+    {
+        return Err("公网转发不允许此操作".to_string());
+    }
+
+    let mut headers = headers_from_wire(&request.headers);
+    upstream
+        .public_origin
+        .validate_headers(&headers, &uri, websocket || method == Method::POST)?;
+    let host = headers[HOST].clone();
+    let origin = headers.get(ORIGIN).cloned();
+    // This one IP was asserted by the authenticated relay, not by the browser.
+    let ip = asserted_client_ip(&headers).ok_or_else(|| "公网转发缺少客户端 IP".to_string())?;
+    strip_forwarding_headers(&mut headers);
     remove_hop_by_hop(&mut headers);
-    let websocket_names: Vec<HeaderName> = headers
+    let websocket_names: Vec<_> = headers
         .keys()
         .filter(|name| name.as_str().starts_with("sec-websocket-"))
         .cloned()
@@ -639,37 +644,26 @@ fn local_headers(
     for name in websocket_names {
         headers.remove(name);
     }
-    headers.insert(
-        HOST,
-        HeaderValue::from_str(&upstream.authority).map_err(|_| "本机 Host 头无效".to_string())?,
-    );
-    if require_origin || headers.contains_key(ORIGIN) {
-        headers.insert(
-            ORIGIN,
-            HeaderValue::from_str(&upstream.origin)
-                .map_err(|_| "本机 Origin 头无效".to_string())?,
-        );
+    headers.insert(HOST, host);
+    if let Some(origin) = origin {
+        headers.insert(ORIGIN, origin);
     }
-    Ok(headers)
+    headers.insert(
+        X_REAL_IP,
+        HeaderValue::from_str(&ip.to_string()).expect("valid IP header"),
+    );
+    Ok((method, &request.uri, headers))
 }
 
-fn build_upstream(addr: SocketAddr, local_origin: &str) -> anyhow::Result<Upstream> {
-    let origin =
-        Url::parse(local_origin).map_err(|error| anyhow::anyhow!("无效本机 origin：{error}"))?;
-    let authority = format!(
-        "{}:{}",
-        origin
-            .host_str()
-            .ok_or_else(|| anyhow::anyhow!("本机 origin 缺少主机名"))?,
-        origin
-            .port_or_known_default()
-            .ok_or_else(|| anyhow::anyhow!("本机 origin 缺少端口"))?
+fn build_upstream(addr: SocketAddr, public_origin: &str) -> anyhow::Result<Upstream> {
+    anyhow::ensure!(
+        addr.ip().to_canonical().is_loopback(),
+        "公网转发目标必须是内部回环地址"
     );
     let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
     Ok(Upstream {
         addr,
-        origin: local_origin.trim_end_matches('/').to_string(),
-        authority,
+        public_origin: Arc::new(PublicOrigin::parse(public_origin)?),
         client,
     })
 }
@@ -677,12 +671,19 @@ fn build_upstream(addr: SocketAddr, local_origin: &str) -> anyhow::Result<Upstre
 pub async fn run(
     relay_url: String,
     upstream_addr: SocketAddr,
-    local_origin: String,
+    public_origin: String,
     control: Control,
+    relay_token: String,
 ) {
     let notify = Arc::clone(&control.on_connected);
-    let upstream = match build_upstream(upstream_addr, &local_origin) {
-        Ok(upstream) => upstream,
+    let config = validate_relay_url(&relay_url).and_then(|()| {
+        Ok((
+            build_upstream(upstream_addr, &public_origin)?,
+            relay_auth_header(&relay_token)?,
+        ))
+    });
+    let (upstream, auth) = match config {
+        Ok(config) => config,
         Err(error) => {
             eprintln!("公网转发客户端配置无效：{error:#}");
             notify(false);
@@ -708,7 +709,7 @@ pub async fn run(
         }
 
         let connected = tokio::select! {
-            result = timeout(CONNECT_TIMEOUT, connect_relay_tunnel(&relay_url, tls_connector.clone())) => {
+            result = timeout(CONNECT_TIMEOUT, connect_relay_tunnel(&relay_url, tls_connector.clone(), &auth, &upstream.public_origin)) => {
                 match result {
                     Ok(Ok((websocket, _))) => Some(websocket),
                     Ok(Err(error)) => {
@@ -779,47 +780,100 @@ pub async fn run(
 mod tests {
     use super::*;
 
-    #[test]
-    fn local_headers_rewrite_public_host_and_origin_to_the_local_workbench() {
-        let upstream =
-            build_upstream("127.0.0.1:4000".parse().unwrap(), "https://127.0.0.1:3000").unwrap();
-        let headers = local_headers(
-            &upstream,
-            &[
-                ("host".to_string(), "159.75.109.124:3397".to_string()),
-                (
-                    "origin".to_string(),
-                    "https://159.75.109.124:3397".to_string(),
-                ),
-                ("authorization".to_string(), "Bearer token".to_string()),
-            ],
-            false,
+    use axum::http::header::ORIGIN;
+
+    fn test_upstream() -> Upstream {
+        build_upstream(
+            "127.0.0.1:4000".parse().unwrap(),
+            "https://remote.example:3397",
         )
-        .unwrap();
-        assert_eq!(headers.get(HOST).unwrap(), "127.0.0.1:3000");
-        assert_eq!(headers.get(ORIGIN).unwrap(), "https://127.0.0.1:3000");
+        .unwrap()
+    }
+
+    fn test_request(method: &str, path: &str) -> WireRequest {
+        WireRequest {
+            method: method.into(),
+            uri: path.into(),
+            headers: vec![
+                ("host".into(), "Remote.Example:3397".into()),
+                ("origin".into(), "https://remote.example:3397".into()),
+                ("authorization".into(), "Bearer token".into()),
+                ("x-real-ip".into(), "192.0.2.1".into()),
+                ("forwarded".into(), "for=192.0.2.2".into()),
+                ("x-forwarded-for".into(), "192.0.2.3".into()),
+                ("true-client-ip".into(), "192.0.2.4".into()),
+            ],
+        }
+    }
+
+    #[tokio::test]
+    async fn preserve_validated_public_headers_and_path_without_forwarding_spoofed_identity() {
+        let upstream = test_upstream();
+        let request = test_request("GET", "/api/git/diff?path=%2Ftmp%2Fproject&sha=abc");
+        let (_, path, headers) = upstream_request_parts(&upstream, &request, false).unwrap();
+        assert_eq!(path, request.uri);
+        assert_eq!(headers.get(HOST).unwrap(), "Remote.Example:3397");
+        assert_eq!(headers.get(ORIGIN).unwrap(), "https://remote.example:3397");
         assert_eq!(headers.get("authorization").unwrap(), "Bearer token");
+        assert_eq!(headers.get("x-real-ip").unwrap(), "192.0.2.1");
+        assert!(!headers.contains_key("forwarded"));
+        assert!(!headers.contains_key("x-forwarded-for"));
+        assert!(!headers.contains_key("true-client-ip"));
     }
 
-    #[test]
-    fn websocket_local_headers_always_receive_an_origin() {
-        let upstream =
-            build_upstream("127.0.0.1:4000".parse().unwrap(), "http://127.0.0.1:3000").unwrap();
-        let headers = local_headers(&upstream, &[], true).unwrap();
-        assert_eq!(headers.get(HOST).unwrap(), "127.0.0.1:3000");
-        assert_eq!(headers.get(ORIGIN).unwrap(), "http://127.0.0.1:3000");
+    #[tokio::test]
+    async fn frame_guard_requires_public_host_and_the_supplied_origin() {
+        let upstream = test_upstream();
+        let mut request = test_request("GET", "/ws");
+        assert!(upstream_request_parts(&upstream, &request, true).is_ok());
+        request.headers.retain(|(name, _)| name != "origin");
+        assert!(upstream_request_parts(&upstream, &request, true).is_err());
+        request.uri = "/api/pair/info".into();
+        assert!(upstream_request_parts(&upstream, &request, false).is_ok());
+        request.headers[0].1 = "127.0.0.1:4000".into();
+        assert!(upstream_request_parts(&upstream, &request, false).is_err());
     }
 
-    #[test]
-    fn request_path_and_query_are_preserved_for_the_local_hop() {
-        assert_eq!(
-            normalized_path_and_query("/api/git/diff?path=%2Ftmp%2Fproject&sha=abc"),
-            "/api/git/diff?path=%2Ftmp%2Fproject&sha=abc"
+    #[tokio::test]
+    async fn new_client_does_not_fall_back_to_the_legacy_relay_path() {
+        use crate::tunnel::TUNNEL_PATH;
+        use axum::{Router, http::StatusCode, routing::get};
+        use tokio_tungstenite::tungstenite::Error;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let legacy = Router::new().route(
+            "/__myserver/tunnel",
+            get(|| async { StatusCode::IM_A_TEAPOT }),
         );
-        assert_eq!(
-            normalized_path_and_query("https://example.test/ws?x=1"),
-            "/ws?x=1"
-        );
-        assert_eq!(normalized_path_and_query(""), "/");
+        let server = tokio::spawn(async move { axum::serve(listener, legacy).await.unwrap() });
+        let auth = relay_auth_header("abcdefghijklmnopqrstuvwxyz123456").unwrap();
+        let public_origin = PublicOrigin::parse(&format!("http://{addr}")).unwrap();
+        let url = format!("ws://{addr}{TUNNEL_PATH}");
+        assert!(validate_relay_url(&url).is_ok());
+        assert!(matches!(
+            connect_relay_tunnel(&url, None, &auth, &public_origin).await,
+            Err(Error::Http(response)) if response.status() == StatusCode::NOT_FOUND
+        ));
+        assert!(validate_relay_url(&format!("ws://{addr}/__myserver/tunnel")).is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn frame_guard_rejects_local_privileges_and_absolute_uris() {
+        let upstream = test_upstream();
+        for (method, path, websocket) in [
+            ("GET", "/api/local/session", false),
+            ("POST", "/api/git", false),
+            ("GET", "/api/remote/settings", false),
+            ("GET", "/ws/other", true),
+            ("GET", "https://remote.example:3397/ws", true),
+        ] {
+            let request = test_request(method, path);
+            assert!(
+                upstream_request_parts(&upstream, &request, websocket).is_err(),
+                "{method} {path}"
+            );
+        }
     }
 }

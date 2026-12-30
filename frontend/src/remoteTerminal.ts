@@ -6,6 +6,38 @@ export const QUICKBALL_POSITION_KEY = 'myserver.remote-quickball-position'
 export const PIN_LENGTH = 5
 export const PUBLIC_CHALLENGE_LENGTH = 12
 
+export type RemotePairingInfo = { endpoint: 'lan' | 'public'; offline: boolean }
+
+export async function probeRemotePairing(
+  knownPublic = false,
+  request: typeof fetch = (...args) => fetch(...args),
+): Promise<RemotePairingInfo> {
+  try {
+    const response = await request('/api/pair/info', { cache: 'no-store' })
+    if (response.ok) {
+      const info = await response.json() as { endpoint?: unknown; codeLength?: unknown } | null
+      if (info?.endpoint === 'public' || info?.codeLength === PUBLIC_CHALLENGE_LENGTH) {
+        return { endpoint: 'public', offline: info.codeLength !== PUBLIC_CHALLENGE_LENGTH }
+      }
+      if (!knownPublic && info?.codeLength === PIN_LENGTH) return { endpoint: 'lan', offline: false }
+    }
+  } catch {
+    // 配对 API 断线时，公网服务器仍可独立提供入口标识。
+  }
+  if (!knownPublic) {
+    try {
+      const response = await request('/__myserver/relay-info', { cache: 'no-store' })
+      if (response.ok) {
+        const info = await response.json() as { mode?: unknown } | null
+        knownPublic = info?.mode === 'public-remote'
+      }
+    } catch {
+      // 局域网旧版服务没有入口标识，保留五位 PIN 流程。
+    }
+  }
+  return knownPublic ? { endpoint: 'public', offline: true } : { endpoint: 'lan', offline: false }
+}
+
 export type QuickKey = 'up' | 'down' | 'left' | 'right' | 'escape' | 'ctrl-c' | 'ctrl-d' | 'tab' | 'enter'
 export type RemoteDrawerView = 'terminal' | 'git'
 

@@ -1,17 +1,233 @@
+use std::net::IpAddr;
+
 use axum::http::{
-    HeaderMap, HeaderName, HeaderValue,
+    HeaderMap, HeaderName, HeaderValue, Method, Uri,
     header::{
-        CONNECTION, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER, TRANSFER_ENCODING,
-        UPGRADE,
+        CONNECTION, HOST, ORIGIN, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER,
+        TRANSFER_ENCODING, UPGRADE,
     },
+    uri::Authority,
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use url::Url;
 
-#[allow(dead_code)]
-pub const TUNNEL_PATH: &str = "/__myserver/tunnel";
-#[allow(dead_code)]
+pub const TUNNEL_PATH: &str = "/__myserver/remote-tunnel";
+#[allow(dead_code)] // Served by the relay, not the app's private upstream.
 pub const RELAY_INFO_PATH: &str = "/__myserver/relay-info";
+pub const RELAY_TOKEN_ENV: &str = "MYSERVER_RELAY_TOKEN";
+pub const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
+
+pub fn relay_auth_header(token: &str) -> anyhow::Result<HeaderValue> {
+    let unpadded = token.trim_end_matches('=');
+    anyhow::ensure!(
+        token.len() >= 32
+            && !unpadded.is_empty()
+            && unpadded.bytes().all(|byte| byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')),
+        "{RELAY_TOKEN_ENV} 必须是至少 32 个字符的 Bearer 令牌"
+    );
+    let mut value = HeaderValue::from_str(&format!("Bearer {token}"))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+#[allow(dead_code)] // The relay verifies the header; the client only constructs it.
+pub fn relay_auth_matches(headers: &HeaderMap, expected: &HeaderValue) -> bool {
+    use subtle::ConstantTimeEq;
+
+    let Some(provided) = single_header(headers, &axum::http::header::AUTHORIZATION) else {
+        return false;
+    };
+    let Some((scheme, token)) = provided.split_once(' ') else {
+        return false;
+    };
+    expected
+        .as_bytes()
+        .strip_prefix(b"Bearer ")
+        .is_some_and(|expected_token| {
+            scheme.eq_ignore_ascii_case("Bearer")
+                && bool::from(token.as_bytes().ct_eq(expected_token))
+        })
+}
+
+#[allow(dead_code)] // The application validates its relay URL; the relay only serves the route.
+pub fn validate_relay_url(value: &str) -> anyhow::Result<()> {
+    let uri = value
+        .parse::<Uri>()
+        .map_err(|_| anyhow::anyhow!("公网 relay URL 无效"))?;
+    let loopback = uri.host().is_some_and(|host| {
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+    });
+    anyhow::ensure!(
+        matches!(uri.scheme_str(), Some("wss")) || (uri.scheme_str() == Some("ws") && loopback),
+        "公网 relay 必须使用 wss://；只有回环 IP 可使用 ws://"
+    );
+    anyhow::ensure!(
+        uri.authority()
+            .is_some_and(|authority| !authority.as_str().contains('@'))
+            && uri.path() == TUNNEL_PATH
+            && uri.query().is_none()
+            && !value.contains('#'),
+        "公网 relay URL 必须使用专用路径 {TUNNEL_PATH}，且不含凭据、查询或片段"
+    );
+    Ok(())
+}
+
+pub fn public_api_route_allowed(path: &str, method: &Method) -> bool {
+    matches!(
+        (method, path),
+        (&Method::POST, "/api/pair")
+            | (
+                &Method::GET,
+                "/api/pair/info"
+                    | "/api/remote/sessions"
+                    | "/api/git"
+                    | "/api/git/diff"
+                    | "/api/commit/file"
+                    | "/api/timeline"
+                    | "/api/head"
+                    | "/api/commit",
+            )
+    )
+}
+
+pub fn public_ws_route_allowed(path: &str, method: &Method) -> bool {
+    *method == Method::GET && matches!(path, "/ws" | "/ws/events")
+}
+
+#[derive(Debug)]
+pub struct PublicOrigin {
+    scheme: String,
+    authority: HeaderValue,
+    host: String,
+    port: u16,
+}
+
+impl PublicOrigin {
+    pub fn parse(value: &str) -> anyhow::Result<Self> {
+        let url = Url::parse(value).map_err(|_| anyhow::anyhow!("无效的公网 origin"))?;
+        let Some((_, raw_authority)) = value.split_once("://") else {
+            anyhow::bail!("公网 origin 只能是 http(s)://主机[:端口]");
+        };
+        let raw_authority = raw_authority.strip_suffix('/').unwrap_or(raw_authority);
+        anyhow::ensure!(
+            raw_authority.parse::<Authority>().is_ok()
+                && !raw_authority.contains('@')
+                && matches!(url.scheme(), "http" | "https"),
+            "公网 origin 只能是 http(s)://主机[:端口]"
+        );
+        let host = url
+            .host_str()
+            .ok_or_else(|| anyhow::anyhow!("公网 origin 缺少主机名"))?;
+        let authority = match url.port() {
+            Some(port) => HeaderValue::from_str(&format!("{host}:{port}"))?,
+            None => HeaderValue::from_str(host)?,
+        };
+        Ok(Self {
+            scheme: url.scheme().to_string(),
+            authority,
+            host: host.to_string(),
+            port: url
+                .port_or_known_default()
+                .expect("http(s) always has a default port"),
+        })
+    }
+
+    #[allow(dead_code)] // Used by the client when dialing a relay override.
+    pub fn authority(&self) -> &HeaderValue {
+        &self.authority
+    }
+
+    fn authority_matches(&self, value: &str) -> bool {
+        let Ok(authority) = value.parse::<Authority>() else {
+            return false;
+        };
+        if value.contains('@') || !authority.host().eq_ignore_ascii_case(&self.host) {
+            return false;
+        }
+        if value.eq_ignore_ascii_case(authority.host()) {
+            self.port == if self.scheme == "https" { 443 } else { 80 }
+        } else {
+            authority.port_u16() == Some(self.port)
+        }
+    }
+
+    pub fn validate_headers<'a>(
+        &self,
+        headers: &'a HeaderMap,
+        uri: &'a Uri,
+        require_origin: bool,
+    ) -> Result<&'a str, &'static str> {
+        let host = single_header(headers, &HOST);
+        let authority = uri.authority().map(Authority::as_str);
+        if (headers.contains_key(HOST) && host.is_none())
+            || host.is_some_and(|value| !self.authority_matches(value))
+            || authority.is_some_and(|value| !self.authority_matches(value))
+        {
+            return Err("请求主机不受允许");
+        }
+        let host = host.or(authority).ok_or("请求主机不受允许")?;
+        let origin = single_header(headers, &ORIGIN);
+        if (origin.is_none() && (require_origin || headers.contains_key(ORIGIN)))
+            || origin.is_some_and(|value| {
+                !value.split_once("://").is_some_and(|(scheme, authority)| {
+                    scheme.eq_ignore_ascii_case(&self.scheme)
+                        && self.authority_matches(authority.strip_suffix('/').unwrap_or(authority))
+                })
+            })
+        {
+            return Err("请求来源不受允许");
+        }
+        Ok(host)
+    }
+}
+
+pub fn single_header<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+pub fn asserted_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
+    single_header(headers, &X_REAL_IP)
+        .and_then(|value| value.trim().parse::<IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+}
+
+pub fn strip_forwarding_headers(headers: &mut HeaderMap) {
+    let names: Vec<_> = headers
+        .keys()
+        .filter(|name| {
+            let name = name.as_str();
+            name.starts_with("x-forwarded-")
+                || name.starts_with("x-original-forwarded-")
+                || matches!(
+                    name,
+                    "forwarded"
+                        | "x-real-ip"
+                        | "x-client-ip"
+                        | "client-ip"
+                        | "true-client-ip"
+                        | "x-originating-ip"
+                        | "x-remote-ip"
+                        | "x-cluster-client-ip"
+                        | "cf-connecting-ip"
+                        | "cf-connecting-ipv6"
+                        | "fastly-client-ip"
+                        | "x-azure-clientip"
+                        | "x-appengine-user-ip"
+                )
+        })
+        .cloned()
+        .collect();
+    for name in names {
+        headers.remove(name);
+    }
+}
 
 const KIND_REQUEST_HEAD: u8 = 1;
 const KIND_REQUEST_DATA: u8 = 2;
@@ -264,8 +480,12 @@ fn parse_json<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, String> {
 
 pub fn wire_headers(headers: &HeaderMap, strip_websocket: bool) -> Vec<(String, String)> {
     let mut result = Vec::new();
+    let connection_headers = connection_headers(headers);
     for name in headers.keys() {
-        if is_hop_by_hop(name) || (strip_websocket && name.as_str().starts_with("sec-websocket-")) {
+        if is_hop_by_hop(name)
+            || connection_headers.contains(name)
+            || (strip_websocket && name.as_str().starts_with("sec-websocket-"))
+        {
             continue;
         }
         for value in headers.get_all(name) {
@@ -296,8 +516,20 @@ pub fn headers_from_wire(values: &[(String, String)]) -> HeaderMap {
     headers
 }
 
-#[allow(dead_code)]
+fn connection_headers(headers: &HeaderMap) -> Vec<HeaderName> {
+    headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| name.trim().parse::<HeaderName>().ok())
+        .collect()
+}
+
 pub fn remove_hop_by_hop(headers: &mut HeaderMap) {
+    for name in connection_headers(headers) {
+        headers.remove(name);
+    }
     headers.remove(CONNECTION);
     headers.remove(HeaderName::from_static("keep-alive"));
     headers.remove(PROXY_AUTHENTICATE);
@@ -364,10 +596,35 @@ mod tests {
     }
 
     #[test]
+    fn deploy_credential_requires_at_least_32_valid_bearer_characters() {
+        assert!(relay_auth_header(&"a".repeat(31)).is_err());
+        assert!(relay_auth_header(&"a".repeat(32)).unwrap().is_sensitive());
+        assert!(relay_auth_header(&format!("{} x", "a".repeat(32))).is_err());
+        assert!(relay_auth_header(&"界".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn remote_relay_url_requires_new_path_and_encrypted_non_loopback_connection() {
+        assert!(validate_relay_url(&format!("wss://remote.example{TUNNEL_PATH}")).is_ok());
+        assert!(validate_relay_url(&format!("ws://127.0.0.1:4001{TUNNEL_PATH}")).is_ok());
+        assert!(validate_relay_url(&format!("ws://[::1]:4001{TUNNEL_PATH}")).is_ok());
+        assert!(validate_relay_url(&format!("ws://remote.example{TUNNEL_PATH}")).is_err());
+        assert!(validate_relay_url("wss://remote.example/__myserver/tunnel").is_err());
+        assert!(
+            validate_relay_url(&format!("wss://remote.example{TUNNEL_PATH}?secret=value")).is_err()
+        );
+        assert!(
+            validate_relay_url(&format!("wss://remote.example{TUNNEL_PATH}#fragment")).is_err()
+        );
+        assert!(validate_relay_url(&format!("wss://user@remote.example{TUNNEL_PATH}")).is_err());
+    }
+
+    #[test]
     fn wire_headers_strip_hop_by_hop_and_websocket_handshake_fields() {
         let mut headers = HeaderMap::new();
         headers.insert("host", HeaderValue::from_static("example.test"));
-        headers.insert("connection", HeaderValue::from_static("upgrade"));
+        headers.insert("connection", HeaderValue::from_static("upgrade, x-private"));
+        headers.insert("x-private", HeaderValue::from_static("hop-only"));
         headers.insert("upgrade", HeaderValue::from_static("websocket"));
         headers.insert("sec-websocket-key", HeaderValue::from_static("abc"));
         headers.append("set-cookie", HeaderValue::from_static("a=1"));

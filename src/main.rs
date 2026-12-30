@@ -219,6 +219,7 @@ async fn main() -> Result<()> {
         .and_then(|value| value.parse::<u16>().ok())
         .unwrap_or(8888);
     let runtime = Arc::new(Runtime::new(RuntimeConfig {
+        relay_token: std::env::var(tunnel::RELAY_TOKEN_ENV).ok(),
         pairing,
         sessions,
         home,
@@ -266,7 +267,7 @@ async fn main() -> Result<()> {
     if saved_settings.public_access.enabled {
         let mut restored = saved_settings.public_access.clone();
         restored.enabled = true;
-        if let Err(error) = configure_public_access(&runtime, restored.clone(), true, false).await {
+        if let Err(error) = configure_public_access(&runtime, restored.clone(), true).await {
             eprintln!("无法恢复公网监听：{error:#}");
             restored.enabled = false;
             let _ = save_settings(
@@ -1023,7 +1024,7 @@ async fn update_public_access_settings(
     let mut settings = load_settings(&state.config_dir);
     settings.public_access = public_config.clone();
     if !request.enabled {
-        configure_public_access(&state.runtime, public_config, false, false)
+        configure_public_access(&state.runtime, public_config, false)
             .await
             .map_err(|error| {
                 api_error(StatusCode::CONFLICT, format!("无法关闭公网访问：{error:#}"))
@@ -1033,9 +1034,7 @@ async fn update_public_access_settings(
         return Ok(Json(public_access_payload(&state)));
     }
 
-    if let Err(error) =
-        configure_public_access(&state.runtime, public_config.clone(), true, false).await
-    {
+    if let Err(error) = configure_public_access(&state.runtime, public_config.clone(), true).await {
         let failed = PublicAccessConfig {
             address: public_config.address,
             enabled: false,
@@ -1055,7 +1054,6 @@ async fn update_public_access_settings(
                 address: public_config.address,
                 enabled: false,
             },
-            false,
             false,
         )
         .await;
@@ -1750,7 +1748,6 @@ async fn configure_public_access(
     runtime: &Arc<Runtime>,
     config: PublicAccessConfig,
     enabled: bool,
-    rotate_challenge: bool,
 ) -> Result<()> {
     let mut slot = runtime.public.slot().await;
     if !enabled {
@@ -1772,31 +1769,38 @@ async fn configure_public_access(
         && slot.handle.is_some()
         && runtime.public.saved_config() == normalized
     {
-        let _ = rotate_challenge;
         return Ok(());
     }
 
     stop_public_server(runtime, &mut slot).await;
+    let relay_url = relay_tunnel_url(&validated)?;
+    let relay_token = runtime
+        .relay_token
+        .as_ref()
+        .context("未配置 MYSERVER_RELAY_TOKEN，无法连接公网转发服务器")?;
+    tunnel::relay_auth_header(relay_token)?;
+    let relay_token = relay_token.clone();
+    let public_origin = validated.origin().to_string();
     runtime
         .public
         .update_config(normalized)
         .map_err(anyhow::Error::msg)?;
 
-    // 公网服务器只提供前端和转发；本地工作台由一个仅回环可达的 HTTP 入口
-    // 暴露给本机主动连接，由它保持原有完整本地工作台语义。
+    // 回环入口仍以公网远程权限处理请求；绝不接入本机工作台入口。
     let listener = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .context("无法创建公网工作台内部回环入口")?;
+        .context("无法创建公网远程内部回环入口")?;
     listener.set_nonblocking(true)?;
     let upstream_addr = listener.local_addr()?;
     let app = build_router(AppState {
         runtime: Arc::clone(runtime),
-        endpoint: EndpointKind::Local,
+        endpoint: EndpointKind::Public,
     });
     let handle = Handle::new();
     let server = axum_server::from_tcp(listener)
-        .context("无法创建公网工作台内部回环服务")?
+        .context("无法创建公网远程内部回环服务")?
         .handle(handle.clone());
 
+    runtime.pairing.create_public_challenge()?;
     runtime.public.set_enabled(true);
     let server_runtime = Arc::clone(runtime);
     let task = tokio::spawn(async move {
@@ -1805,6 +1809,7 @@ async fn configure_public_access(
             .await;
         if server_runtime.public.is_enabled() {
             server_runtime.public.set_enabled(false);
+            server_runtime.pairing.revoke_public_access();
             let mut slot = server_runtime.public.slot().await;
             slot.handle.take();
             slot.task.take();
@@ -1812,18 +1817,12 @@ async fn configure_public_access(
                 task.abort();
             }
             match result {
-                Ok(()) => eprintln!("公网工作台内部入口意外结束，已关闭公网访问"),
-                Err(error) => eprintln!("公网工作台内部入口异常退出：{error}"),
+                Ok(()) => eprintln!("公网远程内部入口意外结束，已关闭公网访问"),
+                Err(error) => eprintln!("公网远程内部入口异常退出：{error}"),
             }
         }
     });
 
-    let relay_url = relay_tunnel_url(&validated)?;
-    let local_origin = format!(
-        "{}://127.0.0.1:{}",
-        runtime.local_transport.scheme(),
-        runtime.local_port
-    );
     let custom_ca = std::env::var_os("MYSERVER_PUBLIC_RELAY_CA")
         .map(PathBuf::from)
         .or_else(|| {
@@ -1842,8 +1841,9 @@ async fn configure_public_access(
     let connector_task = tokio::spawn(relay_client::run(
         relay_url,
         upstream_addr,
-        local_origin,
+        public_origin,
         control,
+        relay_token,
     ));
     slot.handle = Some(handle);
     slot.task = Some(task);
@@ -1860,26 +1860,19 @@ fn relay_tunnel_url_with_override(
     config: &ValidatedPublicAccess,
     override_url: Option<&str>,
 ) -> Result<String> {
-    if let Some(override_url) = override_url
-        && !override_url.trim().is_empty()
-    {
-        let value = override_url.trim().to_string();
-        if !value.starts_with("ws://") && !value.starts_with("wss://") {
-            anyhow::bail!("MYSERVER_PUBLIC_RELAY_URL 必须使用 ws:// 或 wss://");
-        }
-        return Ok(value);
-    }
-    let origin = config.origin();
-    let base = origin
-        .strip_prefix("https://")
-        .map(|rest| format!("wss://{rest}"))
-        .or_else(|| {
-            origin
-                .strip_prefix("http://")
-                .map(|rest| format!("ws://{rest}"))
-        })
-        .ok_or_else(|| anyhow::anyhow!("公网地址必须使用 HTTP 或 HTTPS"))?;
-    Ok(format!("{base}{}", tunnel::TUNNEL_PATH))
+    let relay_url = match override_url.map(str::trim).filter(|url| !url.is_empty()) {
+        Some(url) => url.to_string(),
+        None => format!(
+            "wss://{}{}",
+            config
+                .origin()
+                .strip_prefix("https://")
+                .context("公网地址必须使用 HTTPS")?,
+            tunnel::TUNNEL_PATH,
+        ),
+    };
+    tunnel::validate_relay_url(&relay_url)?;
+    Ok(relay_url)
 }
 
 #[cfg(test)]
@@ -3089,6 +3082,7 @@ mod tests {
             .issue_token_for(ClientRole::Remote, endpoint)
             .unwrap();
         let runtime = Arc::new(Runtime::new(RuntimeConfig {
+            relay_token: Some("test-only-relay-token-not-for-deployment".into()),
             pairing,
             sessions: Arc::new(SessionManager::new(ShellSpec {
                 program: shell.program.to_string_lossy().into_owned(),
@@ -3398,14 +3392,28 @@ mod tests {
         .unwrap();
         assert_eq!(
             relay_tunnel_url_with_override(&ip, None).unwrap(),
-            "wss://159.75.109.124:3397/__myserver/tunnel"
+            "wss://159.75.109.124:3397/__myserver/remote-tunnel"
         );
         assert_eq!(
-            relay_tunnel_url_with_override(&ip, Some("ws://127.0.0.1:3397/__myserver/tunnel"))
-                .unwrap(),
-            "ws://127.0.0.1:3397/__myserver/tunnel"
+            relay_tunnel_url_with_override(
+                &ip,
+                Some("ws://127.0.0.1:3397/__myserver/remote-tunnel")
+            )
+            .unwrap(),
+            "ws://127.0.0.1:3397/__myserver/remote-tunnel"
         );
         assert!(relay_tunnel_url_with_override(&ip, Some("http://127.0.0.1:3397")).is_err());
+        assert!(
+            relay_tunnel_url_with_override(&ip, Some("wss://127.0.0.1:3397/__myserver/tunnel"))
+                .is_err()
+        );
+        assert!(
+            relay_tunnel_url_with_override(
+                &ip,
+                Some("ws://159.75.109.124:3397/__myserver/remote-tunnel")
+            )
+            .is_err()
+        );
 
         let domain = PublicAccessConfig {
             address: "remote.example".into(),
@@ -3415,7 +3423,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             relay_tunnel_url_with_override(&domain, None).unwrap(),
-            "wss://remote.example/__myserver/tunnel"
+            "wss://remote.example/__myserver/remote-tunnel"
         );
     }
 
@@ -3795,7 +3803,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_settings_api_exposes_only_address_and_enabled_state() {
+    async fn local_public_settings_expose_the_temporary_pairing_code() {
         let context = test_context(EndpointKind::Local);
         let port = reserve_tcp_port();
         context.state.public.set_port(port);
@@ -3824,7 +3832,8 @@ mod tests {
         assert_eq!(value["enabled"], true);
         assert_eq!(value["address"], "remote.example");
         assert_eq!(value["connected"], false);
-        assert!(value.get("pairingChallenge").is_none());
+        assert_eq!(value["pairingChallenge"].as_str().unwrap().len(), 12);
+        assert_eq!(value["challengeExpiresInSeconds"], 300);
         for removed in [
             "origin",
             "trustedProxyPeers",

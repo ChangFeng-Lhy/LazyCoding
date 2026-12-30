@@ -86,7 +86,7 @@ test('public pairing input accepts twelve digits without changing the LAN PIN li
   assert.equal(sanitizePinInput('123456789012'), '12345')
 
   const component = readFileSync(new URL('../src/components/RemoteTerminal.vue', import.meta.url), 'utf8')
-  assert.match(component, /fetch\('\/api\/pair\/info'/)
+  assert.match(component, /probeRemotePairing\(isPublicPairing\.value\)/)
   assert.match(component, /JSON\.stringify\(isPublicPairing\.value \? \{ code: submittedPin \} : \{ pin: submittedPin \}\)/)
   assert.match(component, /:maxlength="pairingCodeLength"/)
   assert.match(component, /writeSessionToken\(sessionStorage, body\.token\)/)

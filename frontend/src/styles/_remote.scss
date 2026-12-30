@@ -275,6 +275,7 @@
 }
 
 .remote-pair-form button,
+.remote-pair-retry,
 .remote-connect-button,
 .remote-keyboard-button {
   min-height: 44px;
@@ -288,6 +289,7 @@
 }
 
 .remote-pair-form button:disabled,
+.remote-pair-retry:disabled,
 .remote-connect-button:disabled,
 .remote-keyboard-button:disabled,
 .remote-refresh-button:disabled {

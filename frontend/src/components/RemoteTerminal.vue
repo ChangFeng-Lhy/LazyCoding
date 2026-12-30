@@ -19,6 +19,7 @@ import {
   remoteProjectsFromSessions,
   remoteSessionProjectPath,
   parseTerminalSize,
+  probeRemotePairing,
   PUBLIC_CHALLENGE_LENGTH,
   PIN_LENGTH,
   sanitizePairingCodeInput,
@@ -30,6 +31,7 @@ import {
   type QuickKey,
   type QuickballPosition,
   type RemoteDrawerView,
+  type RemotePairingInfo,
   type RemoteProject,
   type RemoteSession,
   type TerminalSize,
@@ -72,11 +74,14 @@ const deviceLabel = deviceKindLabel(deviceKind)
 const isTouchDevice = window.matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0
 const sessionToken = ref(readSessionToken(sessionStorage))
 const pinInput = ref('')
-const pairingCodeLength = ref(PIN_LENGTH)
-const pairingInfoLoading = ref(true)
-const isPublicPairing = computed(() => pairingCodeLength.value === PUBLIC_CHALLENGE_LENGTH)
+const pairingInfo = ref<RemotePairingInfo | null>(null)
+const pairingInfoLoading = ref(false)
+const publicOffline = computed(() => pairingInfo.value?.offline === true)
+const isPublicPairing = computed(() => pairingInfo.value?.endpoint === 'public')
+const pairingCodeLength = computed(() => isPublicPairing.value ? PUBLIC_CHALLENGE_LENGTH : PIN_LENGTH)
 const secureTransport = location.protocol === 'https:'
-const showLocalCaNote = computed(() => secureTransport && location.port !== '' && location.port !== '443')
+const isLanPairing = computed(() => pairingInfo.value?.endpoint === 'lan')
+const showLocalCaNote = computed(() => isLanPairing.value && secureTransport && location.port !== '' && location.port !== '443')
 const isPortrait = ref(window.matchMedia('(orientation: portrait)').matches)
 const usesLeftDrawer = computed(() => shouldUseRemoteDrawer(isPortrait.value, deviceKind))
 const keyboardOpen = ref(false)
@@ -94,6 +99,7 @@ const attachedSessionId = ref<number | null>(null)
 const creatingSession = ref(false)
 const connectionState = ref<'idle' | 'connecting' | 'connected' | 'disconnected' | 'ended'>('idle')
 const pairingState = ref<'unpaired' | 'checking' | 'paired' | 'error'>('unpaired')
+const PUBLIC_OFFLINE_MESSAGE = '请确保本机电脑已开机、myserver 正在运行，并且已开启公网远程访问，然后重试连接。'
 const message = ref('输入电脑本机工作台顶部显示的五位数字 PIN。')
 const remoteNotice = ref('')
 const refreshing = ref(false)
@@ -147,6 +153,7 @@ const sessionSelectionValue = computed(() => {
   return selectedSessionId.value === null ? '' : String(selectedSessionId.value)
 })
 const connectionLabel = computed(() => {
+  if (publicOffline.value) return '本机电脑未连接'
   if (connectionState.value === 'connecting') return '正在连接'
   if (connectionState.value === 'connected') return '已连接 · 可输入'
   if (connectionState.value === 'disconnected') return '连接中断'
@@ -165,6 +172,7 @@ watch(pairingState, state => {
 })
 
 function connectionFailureMessage() {
+  if (isPublicPairing.value) return '无法连接电脑服务，请检查本机电脑和公网远程访问状态。'
   return secureTransport
     ? '无法连接电脑服务，请检查 HTTPS 证书、局域网和电脑状态。'
     : '无法连接电脑服务，请检查局域网和电脑状态。'
@@ -454,22 +462,34 @@ function onPinInput(event: Event) {
   )
 }
 
+function markPublicOffline() {
+  pairingInfo.value = { endpoint: 'public', offline: true }
+  pairingState.value = 'unpaired'
+  message.value = PUBLIC_OFFLINE_MESSAGE
+  clearRemoteNotice()
+}
+
 async function loadPairingInfo() {
+  if (pairingInfoLoading.value) return
+  pairingInfoLoading.value = true
   try {
-    const response = await fetch('/api/pair/info', { cache: 'no-store' })
-    if (!response.ok) return
-    const body = await response.json() as { codeLength?: unknown }
-    if (body.codeLength === PIN_LENGTH || body.codeLength === PUBLIC_CHALLENGE_LENGTH) {
-      pairingCodeLength.value = body.codeLength
-      pinInput.value = sanitizePairingCodeInput(pinInput.value, body.codeLength)
-      if (body.codeLength === PUBLIC_CHALLENGE_LENGTH) {
-        message.value = '输入电脑本机工作台显示的 12 位一次性配对码。'
-      } else {
-        message.value = '输入电脑本机工作台顶部显示的五位数字 PIN。'
-      }
+    const info = await probeRemotePairing(isPublicPairing.value)
+    if (terminalDisposed) return
+    if (info.offline) {
+      markPublicOffline()
+      return
     }
-  } catch {
-    // 页面仍可使用局域网的默认五位 PIN 流程。
+    pairingInfo.value = info
+    pinInput.value = sanitizePairingCodeInput(pinInput.value, pairingCodeLength.value)
+    if (sessionToken.value) {
+      pairingState.value = 'checking'
+      message.value = '正在验证会话令牌…'
+      await loadSessions()
+    } else {
+      message.value = isPublicPairing.value
+        ? '输入电脑本机工作台显示的 12 位一次性配对码。'
+        : '输入电脑本机工作台顶部显示的五位数字 PIN。'
+    }
   } finally {
     pairingInfoLoading.value = false
   }
@@ -485,6 +505,10 @@ async function loadSessions(token = sessionToken.value, options: { silent?: bool
   refreshing.value = true
   try {
     const response = await fetch('/api/remote/sessions', { headers: apiHeaders(token), cache: 'no-store' })
+    if (response.status === 503 && isPublicPairing.value && pairingState.value !== 'paired') {
+      markPublicOffline()
+      return false
+    }
     if (response.status === 401) {
       handleRemoteUnauthorized()
       return false
@@ -557,6 +581,7 @@ async function loadSessions(token = sessionToken.value, options: { silent?: bool
 }
 
 async function pair() {
+  if (pairingInfoLoading.value || publicOffline.value || pairingState.value === 'checking') return
   const submittedPin = sanitizePairingCodeInput(pinInput.value, pairingCodeLength.value)
   if (submittedPin.length !== pairingCodeLength.value) {
     pairingState.value = 'error'
@@ -573,6 +598,10 @@ async function pair() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(isPublicPairing.value ? { code: submittedPin } : { pin: submittedPin }),
     })
+    if (response.status === 503 && isPublicPairing.value) {
+      markPublicOffline()
+      return
+    }
     const body = await response.json().catch(() => null) as { token?: string; error?: string; retryAfterSeconds?: number } | null
     if (response.status === 401) {
       pairingState.value = 'error'
@@ -1046,12 +1075,7 @@ function updateOrientation(event: MediaQueryListEvent | MediaQueryList) {
 }
 
 onMounted(() => {
-  void loadPairingInfo().then(() => {
-    if (terminalDisposed || !sessionToken.value) return
-    pairingState.value = 'checking'
-    message.value = '正在验证会话令牌…'
-    void loadSessions()
-  })
+  void loadPairingInfo()
   orientationMedia = window.matchMedia('(orientation: portrait)')
   isPortrait.value = orientationMedia.matches
   orientationMedia.addEventListener('change', updateOrientation)
@@ -1162,7 +1186,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="remote-header-actions">
           <span v-if="!isPortrait" class="remote-device-badge" :title="`当前设备类型：${deviceLabel}`">{{ deviceLabel }}</span>
-          <span class="remote-pair-state" :class="pairingState"><i aria-hidden="true"></i>{{ pairingState === 'paired' ? (isPortrait ? '已验证' : '已配对') : pairingState === 'checking' ? '验证中' : pairingState === 'error' ? '需重试' : '需 PIN' }}</span>
+          <span class="remote-pair-state" :class="publicOffline ? 'error' : pairingState"><i aria-hidden="true"></i>{{ publicOffline ? '未连接' : pairingState === 'paired' ? (isPortrait ? '已验证' : '已配对') : pairingState === 'checking' ? '验证中' : pairingState === 'error' ? '需重试' : isPublicPairing ? '待配对' : '需 PIN' }}</span>
           <button
             v-if="usesLeftDrawer && pairingState === 'paired'"
             class="remote-keyboard-button remote-header-keyboard"
@@ -1325,12 +1349,16 @@ onBeforeUnmount(() => {
 
     <section v-if="pairingState !== 'paired'" class="remote-pairing">
       <div class="remote-pairing-copy">
-        <h1>{{ isPortrait ? '连上电脑里的终端' : '连接电脑上的终端' }}</h1>
-        <p v-if="isPublicPairing">输入本机工作台显示的 12 位一次性配对码。配对码 5 分钟后失效。</p>
+        <h1>{{ publicOffline ? '本机电脑未连接' : isPortrait ? '连上电脑里的终端' : '连接电脑上的终端' }}</h1>
+        <p v-if="publicOffline">{{ PUBLIC_OFFLINE_MESSAGE }}</p>
+        <p v-else-if="isPublicPairing">输入本机工作台显示的 12 位一次性配对码。配对码 5 分钟后失效。</p>
         <p v-else-if="isPortrait">输入电脑本机工作台顶部显示的五位数字 PIN。PIN 只用于换取本次服务有效的会话令牌。</p>
         <p v-else>五位数字 PIN 显示在电脑本机工作台顶部或设置页中。</p>
       </div>
-      <p v-if="pairingInfoLoading" class="remote-pair-loading" role="status">正在读取配对方式…</p>
+      <button v-if="publicOffline" class="remote-pair-retry" type="button" :disabled="pairingInfoLoading" @click="loadPairingInfo">
+        {{ pairingInfoLoading ? '正在连接…' : '重试连接' }}
+      </button>
+      <p v-else-if="!pairingInfo || pairingInfoLoading" class="remote-pair-loading" role="status">{{ pairingState === 'checking' ? '正在验证会话令牌…' : '正在读取配对方式…' }}</p>
       <form v-else class="remote-pair-form" @submit.prevent="pair">
         <label for="remote-pin-input">{{ isPublicPairing ? '12 位一次性配对码' : '五位数字 PIN' }}</label>
         <input
@@ -1352,7 +1380,7 @@ onBeforeUnmount(() => {
         <span>当前使用 HTTPS 和 WSS，证书由 myserver 本地 CA 签发。浏览器提示不受信任时，可先继续一次并下载 CA 证书；安装信任后即可无警告连接。</span>
         <a href="/ca.crt" download>下载 CA 证书</a>
       </div>
-      <div v-else-if="!secureTransport" class="remote-trust-note remote-plaintext-note">
+      <div v-else-if="isLanPairing && !secureTransport" class="remote-trust-note remote-plaintext-note">
         <span>当前使用明文 HTTP / WS。PIN、会话令牌和终端内容不会加密，仅应在可信局域网使用。</span>
       </div>
     </section>

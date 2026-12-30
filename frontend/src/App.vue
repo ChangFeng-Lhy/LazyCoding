@@ -203,6 +203,8 @@ type PublicAccessInfo = {
   enabled: boolean
   connected?: boolean
   address: string
+  pairingChallenge?: string
+  challengeExpiresInSeconds?: number
 }
 type TermMenu = { x: number; y: number; path: string; key: string }
 type RenameTarget = { path: string; key: string }
@@ -338,7 +340,7 @@ const localShellInfo = ref<LocalShellInfo | null>(null)
 const shellChanging = ref(false)
 const shellError = ref('')
 const publicAccessInfo = ref<PublicAccessInfo | null>(null)
-const relayWorkbench = ref(false)
+let publicAccessReadId = 0
 const lanSwitching = ref(false)
 const lanError = ref('')
 const publicAddressDraft = ref('')
@@ -908,30 +910,6 @@ function applyLocalSessionLifecycleMessage(message: ReturnType<typeof parseSessi
   if (result.needsResync) requestLocalSessionResync()
 }
 
-function mergeRelayProjects(value: unknown) {
-  if (!relayWorkbench.value || !Array.isArray(value)) return
-  let activeServerPath = ''
-  for (const raw of value) {
-    if (!raw || typeof raw !== 'object') continue
-    const item = raw as { path?: unknown; name?: unknown; active?: unknown }
-    if (typeof item.path !== 'string' || !item.path) continue
-    if (item.active === true) activeServerPath = item.path
-    if (projects.value.some(project => project.path === item.path)) continue
-    const name = typeof item.name === 'string' && item.name
-      ? item.name
-      : item.path.split(/[\\/]/).filter(Boolean).slice(-1)[0] || '项目'
-    const project = createProject(item.path, name)
-    projects.value.push(project)
-    terms.value[item.path] ??= []
-    ensureHistoryFilter(item.path)
-    lastTerms.value[item.path] = lastTerms.value[item.path] ?? ''
-    void refreshGit(project, false)
-  }
-  if (!activePath.value || !projects.value.some(project => project.path === activePath.value)) {
-    activePath.value = activeServerPath || projects.value[0]?.path || ''
-  }
-}
-
 async function refreshLocalSessionSnapshot() {
   if (!sessionReady.value || !authToken.value) return false
   try {
@@ -954,10 +932,8 @@ async function refreshLocalSessionSnapshot() {
     const body = await response.json() as {
       epoch?: unknown
       revision?: unknown
-      projects?: unknown
       sessions?: unknown
     }
-    mergeRelayProjects(body.projects)
     const message = parseSessionLifecycleMessage({
       type: 'session_snapshot',
       epoch: body.epoch,
@@ -1699,33 +1675,6 @@ function showFolderError(message: string) {
 
 async function chooseFolder(start: string) {
   if (folderBusy.value) return null
-  if (relayWorkbench.value) {
-    const entered = window.prompt('输入电脑上的文件夹完整路径', start || '')
-    if (entered === null) return null
-    const path = entered.trim()
-    if (!path) {
-      showFolderError('请输入文件夹完整路径')
-      return null
-    }
-    folderBusy.value = true
-    folderError.value = ''
-    try {
-      const response = await fetch('/api/local/project-path/resolve', {
-        method: 'POST',
-        headers: authHeaders(authToken.value, true),
-        body: JSON.stringify({ path }),
-      })
-      if (!response.ok) throw new Error(await apiErrorText(response))
-      const data = await response.json() as { path?: string; authorized?: boolean }
-      if (!data.path) throw new Error('服务没有返回有效的项目路径')
-      return { path: data.path, authorized: data.authorized === true }
-    } catch (error) {
-      showFolderError((error as Error).message || '无法解析该项目路径')
-      return null
-    } finally {
-      folderBusy.value = false
-    }
-  }
   folderBusy.value = true
   folderError.value = ''
   try {
@@ -1850,17 +1799,6 @@ async function updateLocalShell(event: Event) {
   }
 }
 
-async function loadRelayMode() {
-  try {
-    const response = await fetch('/__myserver/relay-info', { cache: 'no-store' })
-    if (!response.ok) return
-    const body = await response.json() as { mode?: unknown } | null
-    relayWorkbench.value = body?.mode === 'public-workbench'
-  } catch {
-    relayWorkbench.value = false
-  }
-}
-
 async function loadRemoteServiceInfo() {
   try {
     const response = await api('/api/remote/info')
@@ -1890,6 +1828,8 @@ async function trustLocalCa() {
 }
 
 async function loadPublicAccessInfo() {
+  if (publicSwitching.value) return
+  const readId = ++publicAccessReadId
   try {
     const response = await fetch('/api/public/access', {
       headers: authHeaders(),
@@ -1897,6 +1837,7 @@ async function loadPublicAccessInfo() {
     })
     if (!response.ok) return
     const info = await response.json() as PublicAccessInfo
+    if (readId !== publicAccessReadId) return
     publicAccessInfo.value = info
     if (!publicConfigDirty.value) {
       publicAddressDraft.value = info.address
@@ -2035,6 +1976,7 @@ async function toggleLanAccess() {
 
 async function updatePublicAccess(enabled = publicAccessInfo.value?.enabled ?? false) {
   if (!publicAccessInfo.value || publicSwitching.value) return
+  publicAccessReadId += 1
   publicSwitching.value = true
   publicAccessError.value = ''
   try {
@@ -2057,6 +1999,28 @@ async function updatePublicAccess(enabled = publicAccessInfo.value?.enabled ?? f
     publicAccessError.value = error instanceof Error && error.message
       ? error.message
       : '无法更新公网访问设置'
+  } finally {
+    publicSwitching.value = false
+  }
+}
+
+async function rotatePublicChallenge() {
+  if (!publicAccessInfo.value?.enabled || publicSwitching.value) return
+  publicAccessReadId += 1
+  publicSwitching.value = true
+  publicAccessError.value = ''
+  try {
+    const response = await fetch('/api/public/access/challenge', {
+      method: 'POST',
+      headers: authHeaders(),
+      cache: 'no-store',
+    })
+    if (!response.ok) throw new Error(await apiErrorText(response))
+    publicAccessInfo.value = await response.json() as PublicAccessInfo
+  } catch (error) {
+    publicAccessError.value = error instanceof Error && error.message
+      ? error.message
+      : '无法生成公网配对码'
   } finally {
     publicSwitching.value = false
   }
@@ -3196,7 +3160,6 @@ onMounted(async () => {
     }
   }, 10_000)
   void restoreWallpaper()
-  await loadRelayMode()
   await initializeSession()
 })
 
@@ -3554,7 +3517,7 @@ refreshTimer = window.setInterval(() => {
             </div>
 
             <div class="public-access-panel">
-              <p class="public-access-copy">公网服务器只提供正常本地工作台页面和转发。开启后本机主动连接公网服务器，页面、API、终端和 Git 请求全部回到本地 Rust 处理。</p>
+              <p class="public-access-copy">开启后，本机主动连接公网服务器。其他设备可通过下方链接连接本机终端，须输入公网一次性配对码。</p>
               <label class="public-access-field" for="public-address-input">
                 <span>公网地址</span>
                 <input
@@ -3568,11 +3531,20 @@ refreshTimer = window.setInterval(() => {
                   @input="publicAddressDraft = ($event.target as HTMLInputElement).value; publicConfigDirty = true"
                 />
               </label>
-              <p class="public-access-upstream">端口固定为 <code>3397</code>。公网服务器提供覆盖该公网地址的 HTTPS 证书；开启后访问下方地址就是正常本地工作台。</p>
-              <div v-if="publicAccessInfo?.enabled" class="public-access-link">
-                <span>公网工作台</span>
-                <a :href="`${publicRemoteOrigin}/`" target="_blank" rel="noopener noreferrer">{{ publicRemoteOrigin }}/</a>
+              <p class="public-access-upstream">使用 IPv4 时通过 <code>3397</code> 端口访问；域名链接使用标准 HTTPS。公网服务器需提供覆盖该地址的 HTTPS 证书。</p>
+              <div v-if="publicAccessInfo?.enabled && publicRemoteOrigin" class="public-access-link">
+                <span>公网远程终端</span>
+                <a :href="`${publicRemoteOrigin}/remote`" target="_blank" rel="noopener noreferrer">{{ publicRemoteOrigin }}/remote</a>
                 <small>{{ publicAccessInfo.connected ? '本机已连接' : '等待本机连接' }}</small>
+              </div>
+              <div v-if="publicAccessInfo?.enabled" class="public-access-challenge">
+                <div>
+                  <span>公网一次性配对码</span>
+                  <code v-if="publicAccessInfo.pairingChallenge">{{ publicAccessInfo.pairingChallenge }}</code>
+                  <small v-else>暂无有效配对码</small>
+                  <small v-if="publicAccessInfo.pairingChallenge && publicAccessInfo.challengeExpiresInSeconds != null">剩余 {{ publicAccessInfo.challengeExpiresInSeconds }} 秒，成功配对后失效</small>
+                </div>
+                <button type="button" :disabled="publicSwitching" @click="rotatePublicChallenge">重新生成</button>
               </div>
               <p v-if="publicAccessError" class="lan-access-error" role="alert">{{ publicAccessError }}</p>
               <button

@@ -199,7 +199,8 @@
   letter-spacing: 0;
 }
 
-.remote-shell.remote-portrait .remote-pair-form button {
+.remote-shell.remote-portrait .remote-pair-form button,
+.remote-shell.remote-portrait .remote-pair-retry {
   min-height: 52px;
   border-color: var(--portrait-amber);
   background: var(--portrait-amber);

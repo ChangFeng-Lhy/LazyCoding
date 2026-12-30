@@ -822,6 +822,7 @@ mod tests {
             NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
         ));
         let runtime = Arc::new(Runtime::new(RuntimeConfig {
+            relay_token: None,
             pairing: PairingManager::new("12345".into()),
             sessions: Arc::new(SessionManager::new(ShellSpec {
                 program: crate::platform::shell::resolve_shells(None)
