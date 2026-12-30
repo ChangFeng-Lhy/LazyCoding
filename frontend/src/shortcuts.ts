@@ -6,6 +6,8 @@ export type ShortcutSlotIndex = 0 | 1
 export type ShortcutActionId =
   | 'terminal.previous'
   | 'terminal.next'
+  | 'project.previous'
+  | 'project.next'
   | 'terminal.new'
   | 'terminal.close'
   | 'focus.toggle'
@@ -32,7 +34,7 @@ export type ShortcutConfig = {
 
 export type ShortcutActionDefinition = {
   id: ShortcutActionId
-  group: 'terminal' | 'workspace'
+  group: 'terminal' | 'project' | 'workspace'
   label: string
   description: string
   repeatable: boolean
@@ -76,6 +78,20 @@ export const SHORTCUT_ACTIONS: readonly ShortcutActionDefinition[] = [
     group: 'terminal',
     label: '下一个终端',
     description: '在当前项目的终端列表内向下循环选择',
+    repeatable: true,
+  },
+  {
+    id: 'project.previous',
+    group: 'project',
+    label: '上一个项目',
+    description: '在当前打开的项目标签之间向左循环切换',
+    repeatable: true,
+  },
+  {
+    id: 'project.next',
+    group: 'project',
+    label: '下一个项目',
+    description: '在当前打开的项目标签之间向右循环切换',
     repeatable: true,
   },
   {
@@ -225,17 +241,36 @@ function chord(
   }
 }
 
+const LEGACY_TERMINAL_SWITCH_DEFAULTS: Partial<Record<ShortcutActionId, ShortcutSlots>> = {
+  'terminal.previous': [
+    chord('ArrowUp', '↑', { alt: true }),
+    chord('ArrowLeft', '←', { ctrl: true }),
+  ],
+  'terminal.next': [
+    chord('ArrowDown', '↓', { alt: true }),
+    chord('ArrowRight', '→', { ctrl: true }),
+  ],
+}
+
 export function createDefaultShortcutConfig(): ShortcutConfig {
   return {
     version: SHORTCUT_CONFIG_VERSION,
     actions: {
       'terminal.previous': [
-        chord('ArrowUp', '↑', { alt: true }),
-        chord('ArrowLeft', '←', { ctrl: true }),
+        chord('ArrowUp', '↑', { ctrl: true }),
+        null,
       ],
       'terminal.next': [
-        chord('ArrowDown', '↓', { alt: true }),
+        chord('ArrowDown', '↓', { ctrl: true }),
+        null,
+      ],
+      'project.previous': [
+        chord('ArrowLeft', '←', { ctrl: true }),
+        null,
+      ],
+      'project.next': [
         chord('ArrowRight', '→', { ctrl: true }),
+        null,
       ],
       'terminal.new': [
         chord('KeyN', 'N', { alt: true }),
@@ -491,9 +526,14 @@ export function normalizeStoredShortcutConfig(value: unknown): ShortcutConfig {
   const actions = {} as ShortcutBindings
   for (const action of SHORTCUT_ACTIONS) {
     const stored = value.actions[action.id]
-    actions[action.id] = Array.isArray(stored) && stored.length === 2
-      ? [normalizeStoredChord(stored[0]), normalizeStoredChord(stored[1])]
+    let slots = Array.isArray(stored) && stored.length === 2
+      ? [normalizeStoredChord(stored[0]), normalizeStoredChord(stored[1])] as ShortcutSlots
       : defaults.actions[action.id].map(slot => slot ? { ...slot } : null) as ShortcutSlots
+    const legacy = LEGACY_TERMINAL_SWITCH_DEFAULTS[action.id]
+    if (legacy && chordsEqual(slots[0], legacy[0]) && chordsEqual(slots[1], legacy[1])) {
+      slots = defaults.actions[action.id].map(slot => slot ? { ...slot } : null) as ShortcutSlots
+    }
+    actions[action.id] = slots
   }
 
   const seen = new Set<string>()

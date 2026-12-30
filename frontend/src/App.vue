@@ -526,6 +526,7 @@ const commitRequests = new Map<string, RequestRecord>()
 
 const shortcutGroups = [
   { id: 'terminal', label: '终端', actions: SHORTCUT_ACTIONS.filter(action => action.group === 'terminal') },
+  { id: 'project', label: '项目', actions: SHORTCUT_ACTIONS.filter(action => action.group === 'project') },
   { id: 'workspace', label: '工作区', actions: SHORTCUT_ACTIONS.filter(action => action.group === 'workspace') },
 ] as const
 
@@ -534,6 +535,10 @@ const shortcutBindingCount = computed(() => countShortcutBindings(shortcutConfig
 const terminalSwitchAriaShortcuts = computed(() => toAriaKeyshortcuts([
   ...shortcutConfig.value.actions['terminal.previous'],
   ...shortcutConfig.value.actions['terminal.next'],
+]))
+const projectSwitchAriaShortcuts = computed(() => toAriaKeyshortcuts([
+  ...shortcutConfig.value.actions['project.previous'],
+  ...shortcutConfig.value.actions['project.next'],
 ]))
 const glassStyle = computed(() => glassVariables(wallpaperTransparency.value, wallpaperBlur.value))
 const terminalFontStyle = computed(() => ({
@@ -2754,6 +2759,20 @@ async function switchShortcutTerminal(direction: -1 | 1) {
   await selectTerm(target)
 }
 
+async function switchShortcutProject(direction: -1 | 1) {
+  const list = projects.value
+  if (list.length <= 1) return
+  const current = list.findIndex(project => project.path === activePath.value)
+  const target = list[adjacentIndex(list.length, current, direction)]
+  if (!target || target.path === activePath.value) return
+  activePath.value = target.path
+  await nextTick()
+  revealProjectTab(target.path)
+  const term = selectedTerm.value
+  if (term) await selectTerm(term)
+  else focusNewTerminalControl()
+}
+
 async function moveSelectedTerm(direction: -1 | 1) {
   const term = selectedTerm.value
   if (!term) return
@@ -3410,7 +3429,7 @@ watch(activePath, async path => {
   closeTermMenu()
   cancelRename()
   ensureHistoryFilter(path)
-  activeTerm.value = lastTerms.value[path] ?? (terms.value[path] ?? [])[0]?.key ?? ''
+  activeTerm.value = lastTerms.value[path] || (terms.value[path] ?? [])[0]?.key || ''
   selection.value = null
   diffData.value = null
   diffError.value = ''
@@ -3556,6 +3575,12 @@ function executeShortcutAction(actionId: ShortcutActionId) {
       break
     case 'terminal.next':
       void switchShortcutTerminal(1)
+      break
+    case 'project.previous':
+      void switchShortcutProject(-1)
+      break
+    case 'project.next':
+      void switchShortcutProject(1)
       break
     case 'terminal.new':
       void newTerm()
@@ -3739,6 +3764,7 @@ refreshTimer = window.setInterval(() => {
           :class="[{ active: activePath === p.path, dragging: projectDrag?.path === p.path }, projectDropClass(index)]"
           draggable="true"
           :data-project-path="p.path"
+          :aria-keyshortcuts="projectSwitchAriaShortcuts"
           @click="activePath = p.path"
           @dragstart="startProjectDrag($event, p)"
           @dragend="endProjectDrag"

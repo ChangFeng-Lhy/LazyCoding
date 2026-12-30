@@ -575,11 +575,39 @@ async function checkTerminalConnectionToasts(page) {
 
 async function checkKeyboardShortcuts(page) {
   await page.cdp.send('Page.bringToFront')
+  await evaluate(page, `(() => {
+    const originalFetch = window.fetch.bind(window)
+    window.fetch = (input, init) => {
+      const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (new URL(rawUrl, location.href).pathname === '/api/pick-folder') {
+        window.fetch = originalFetch
+        return Promise.resolve(new Response(JSON.stringify({
+          path: ${JSON.stringify(frontendDir)},
+          authorized: true,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+      }
+      return originalFetch(input, init)
+    }
+    document.querySelector('.open-button').click()
+  })()`)
+  await waitFor(page, `document.querySelectorAll('.project-tab').length === 2
+    && document.querySelector('.project-tab.active')?.dataset.projectPath === ${JSON.stringify(frontendDir)}
+    && document.querySelector('.term-item.selected')?.dataset.termKey`)
+  await waitFor(page, `document.querySelector('.terminal-status')?.textContent?.includes('PTY 已就绪')`)
+  await evaluate(page, `Array.from(document.querySelectorAll('.project-tab'))
+    .find(tab => tab.dataset.projectPath === ${JSON.stringify(workspace)})?.click()`)
+  await waitFor(page, `document.querySelector('.project-tab.active')?.dataset.projectPath === ${JSON.stringify(workspace)}
+    && document.querySelector('.term-item.selected')?.dataset.termKey
+    && document.querySelector('.terminal-status')?.textContent?.includes('PTY 已就绪')`)
+  await page.cdp.send('Page.bringToFront')
   await evaluate(page, `document.querySelector('.terminal-host.visible .xterm-helper-textarea')?.focus()`)
   await waitFor(page, `!!document.activeElement?.closest?.('.terminal-host.visible')`)
   const initialKey = await evaluate(page, `document.querySelector('.term-item.selected')?.dataset.termKey`)
   assert.ok(initialKey, '快捷键验收需要已选中的终端')
   assert.equal(await evaluate(page, `document.querySelectorAll('.term-item').length`), 1)
+  const initialProjectPath = await evaluate(page, `document.querySelector('.project-tab.active')?.dataset.projectPath`)
+  const secondProjectPath = await evaluate(page, `document.querySelector('.project-tab:not(.active)')?.dataset.projectPath`)
+  assert.ok(initialProjectPath && secondProjectPath, '快捷键验收需要两个已打开的项目')
   const inputCount = await evaluate(page, 'window.__myserverTerminalInputs.length')
 
   await pressChord(page, 'n', 'KeyN', 78, 1)
@@ -591,15 +619,32 @@ async function checkKeyboardShortcuts(page) {
   await waitFor(page, `!!document.activeElement?.closest?.('.terminal-host.visible')`)
   assert.equal(await evaluate(page, 'window.__myserverTerminalInputs.length'), inputCount, 'Alt+N 不得写入 PTY')
 
-  await pressChord(page, 'ArrowRight', 'ArrowRight', 39, 2)
+  await pressChord(page, 'ArrowDown', 'ArrowDown', 40, 2)
   await waitFor(page, `document.querySelector('.term-item.selected')?.dataset.termKey === ${JSON.stringify(initialKey)}`)
+  await waitFor(page, `!!document.activeElement?.closest?.('.terminal-host.visible')`)
+  assert.equal(await evaluate(page, 'window.__myserverTerminalInputs.length'), inputCount, 'Ctrl+Down 不得写入 PTY')
+
+  await pressChord(page, 'ArrowUp', 'ArrowUp', 38, 2)
+  await waitFor(page, `document.querySelector('.term-item.selected')?.dataset.termKey === ${JSON.stringify(createdKey)}`)
+  await waitFor(page, `!!document.activeElement?.closest?.('.terminal-host.visible')`)
+  assert.equal(await evaluate(page, 'window.__myserverTerminalInputs.length'), inputCount, 'Ctrl+Up 不得写入 PTY')
+
+  await pressChord(page, 'ArrowRight', 'ArrowRight', 39, 2)
+  await waitFor(page, `document.querySelector('.project-tab.active')?.dataset.projectPath === ${JSON.stringify(secondProjectPath)}`)
+  await waitFor(page, `document.querySelectorAll('.term-item').length === 1
+    && document.querySelector('.term-item.selected')?.dataset.termKey`)
   await waitFor(page, `!!document.activeElement?.closest?.('.terminal-host.visible')`)
   assert.equal(await evaluate(page, 'window.__myserverTerminalInputs.length'), inputCount, 'Ctrl+Right 不得写入 PTY')
 
-  await pressChord(page, 'ArrowDown', 'ArrowDown', 40, 1)
+  await pressChord(page, 'ArrowLeft', 'ArrowLeft', 37, 2)
+  await waitFor(page, `document.querySelector('.project-tab.active')?.dataset.projectPath === ${JSON.stringify(initialProjectPath)}`)
   await waitFor(page, `document.querySelector('.term-item.selected')?.dataset.termKey === ${JSON.stringify(createdKey)}`)
   await waitFor(page, `!!document.activeElement?.closest?.('.terminal-host.visible')`)
-  assert.equal(await evaluate(page, 'window.__myserverTerminalInputs.length'), inputCount, 'Alt+Down 不得写入 PTY')
+  assert.equal(await evaluate(page, 'window.__myserverTerminalInputs.length'), inputCount, 'Ctrl+Left 不得写入 PTY')
+  await evaluate(page, `Array.from(document.querySelectorAll('.project-tab'))
+    .find(tab => tab.dataset.projectPath === ${JSON.stringify(secondProjectPath)})
+    ?.querySelector('.tab-close')?.click()`)
+  await waitFor(page, `document.querySelectorAll('.project-tab').length === 1`)
 
   await pressChord(page, 'f', 'KeyF', 70, 2)
   await waitFor(page, `document.activeElement !== document.body && !document.activeElement?.closest?.('.terminal-host')`)
@@ -618,8 +663,8 @@ async function checkKeyboardShortcuts(page) {
   await waitFor(page, `!!document.querySelector('.settings-modal')`)
   await evaluate(page, `document.querySelector('.shortcut-settings-button').click()`)
   await waitFor(page, `!!document.querySelector('.shortcut-settings-view')`)
-  assert.equal(await evaluate(page, `document.querySelectorAll('.shortcut-item').length`), 9, '设置页应列出全部快捷键动作')
-  assert.equal(await evaluate(page, `document.querySelectorAll('.shortcut-slot').length`), 18, '每个动作必须保留两个槽位')
+  assert.equal(await evaluate(page, `document.querySelectorAll('.shortcut-item').length`), 11, '设置页应列出全部快捷键动作')
+  assert.equal(await evaluate(page, `document.querySelectorAll('.shortcut-slot').length`), 22, '每个动作必须保留两个槽位')
 
   await evaluate(page, `(() => {
     const slot = document.querySelector('.shortcut-slot[data-shortcut-action="focus.toggle"][data-shortcut-slot="1"]')
@@ -648,7 +693,12 @@ async function checkKeyboardShortcuts(page) {
   await evaluate(page, `document.querySelector('.shortcut-reset').click()`)
   await waitFor(page, `(() => {
     const config = JSON.parse(localStorage.getItem('myserver.shortcuts.v1') || 'null')
-    return config?.actions?.['terminal.new']?.[0]?.code === 'KeyN'
+    return config?.actions?.['terminal.previous']?.[0]?.code === 'ArrowUp'
+      && config?.actions?.['terminal.previous']?.[0]?.ctrl === true
+      && config?.actions?.['terminal.previous']?.[1] === null
+      && config?.actions?.['project.previous']?.[0]?.code === 'ArrowLeft'
+      && config?.actions?.['project.next']?.[0]?.code === 'ArrowRight'
+      && config?.actions?.['terminal.new']?.[0]?.code === 'KeyN'
       && config?.actions?.['focus.toggle']?.[1] === null
   })()`)
   await evaluate(page, `document.querySelector('.settings-modal .modal-close').click()`)
@@ -658,11 +708,12 @@ async function checkKeyboardShortcuts(page) {
   await evaluate(page, `document.querySelector('.terminal-host.visible .xterm-helper-textarea')?.focus()`)
   return {
     newTerminalShortcut: true,
-    dualTerminalSwitchBindings: true,
+    terminalSwitchShortcuts: ['Ctrl+Up', 'Ctrl+Down'],
+    projectSwitchShortcuts: ['Ctrl+Left', 'Ctrl+Right'],
     focusToggle: true,
     inputLeaked: false,
     focusRestoredTo: focusAfterLeave,
-    twoSlotsPerAction: 18,
+    twoSlotsPerAction: 22,
     conflictReplacement: true,
     clearBinding: true,
     resetDefaults: true,

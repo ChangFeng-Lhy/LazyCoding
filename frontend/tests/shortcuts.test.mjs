@@ -29,16 +29,16 @@ const key = (overrides = {}) => ({
   ...overrides,
 })
 
-test('defaults bind two simultaneous shortcuts to terminal switching and preserve other actions', () => {
+test('defaults bind ctrl arrow keys to terminal and project switching and preserve other actions', () => {
   const config = createDefaultShortcutConfig()
-  assert.deepEqual(
-    config.actions['terminal.previous'].map(chord => formatChord(chord)),
-    ['Alt+↑', 'Ctrl+←'],
-  )
-  assert.deepEqual(
-    config.actions['terminal.next'].map(chord => formatChord(chord)),
-    ['Alt+↓', 'Ctrl+→'],
-  )
+  assert.equal(formatChord(config.actions['terminal.previous'][0]), 'Ctrl+↑')
+  assert.equal(config.actions['terminal.previous'][1], null)
+  assert.equal(formatChord(config.actions['terminal.next'][0]), 'Ctrl+↓')
+  assert.equal(config.actions['terminal.next'][1], null)
+  assert.equal(formatChord(config.actions['project.previous'][0]), 'Ctrl+←')
+  assert.equal(config.actions['project.previous'][1], null)
+  assert.equal(formatChord(config.actions['project.next'][0]), 'Ctrl+→')
+  assert.equal(config.actions['project.next'][1], null)
   assert.equal(formatChord(config.actions['terminal.new'][0]), 'Alt+N')
   assert.equal(formatChord(config.actions['terminal.close'][0]), 'Ctrl+Q')
   assert.equal(formatChord(config.actions['focus.toggle'][0]), 'Ctrl+F')
@@ -72,26 +72,30 @@ test('matching is exact, layout-stable, and ignored during IME composition', () 
   assert.equal(findShortcutMatch(config, key({ code: 'KeyQ', key: 'q', ctrlKey: true, shiftKey: true })), null)
   assert.equal(findShortcutMatch(config, key({ code: 'KeyQ', key: 'q', ctrlKey: true, isComposing: true })), null)
   assert.equal(findShortcutMatch(config, key({ code: 'KeyQ', key: 'Process', ctrlKey: true, keyCode: 229 })), null)
-  assert.equal(findShortcutMatch(config, key({ code: 'ArrowRight', ctrlKey: true })).actionId, 'terminal.next')
+  assert.equal(findShortcutMatch(config, key({ code: 'ArrowUp', ctrlKey: true })).actionId, 'terminal.previous')
+  assert.equal(findShortcutMatch(config, key({ code: 'ArrowDown', ctrlKey: true })).actionId, 'terminal.next')
+  assert.equal(findShortcutMatch(config, key({ code: 'ArrowLeft', ctrlKey: true })).actionId, 'project.previous')
+  assert.equal(findShortcutMatch(config, key({ code: 'ArrowRight', ctrlKey: true })).actionId, 'project.next')
+  assert.equal(findShortcutMatch(config, key({ code: 'ArrowDown', altKey: true })), null)
 })
 
 test('conflict detection covers other slots and same-action duplicates', () => {
   const config = createDefaultShortcutConfig()
-  const ctrlLeft = config.actions['terminal.previous'][1]
+  const ctrlLeft = config.actions['project.previous'][0]
   assert.deepEqual(findShortcutConflict(config, 'terminal.new', 0, ctrlLeft), {
-    actionId: 'terminal.previous',
-    slotIndex: 1,
+    actionId: 'project.previous',
+    slotIndex: 0,
   })
-  assert.deepEqual(findShortcutConflict(config, 'terminal.previous', 0, ctrlLeft), {
-    actionId: 'terminal.previous',
-    slotIndex: 1,
+  assert.deepEqual(findShortcutConflict(config, 'project.previous', 1, ctrlLeft), {
+    actionId: 'project.previous',
+    slotIndex: 0,
   })
-  assert.equal(findShortcutConflict(config, 'terminal.previous', 1, ctrlLeft), null)
+  assert.equal(findShortcutConflict(config, 'project.previous', 0, ctrlLeft), null)
 })
 
 test('assignment is immutable and conflict replacement clears exactly one other slot', () => {
   const original = createDefaultShortcutConfig()
-  const ctrlLeft = original.actions['terminal.previous'][1]
+  const ctrlLeft = original.actions['project.previous'][0]
   const assigned = assignShortcutBinding(original, 'terminal.new', 1, ctrlLeft)
   assert.equal(original.actions['terminal.new'][1], null)
   assert.equal(chordsEqual(assigned.actions['terminal.new'][1], ctrlLeft), true)
@@ -101,11 +105,11 @@ test('assignment is immutable and conflict replacement clears exactly one other 
     'terminal.new',
     1,
     ctrlLeft,
-    { actionId: 'terminal.previous', slotIndex: 1 },
+    { actionId: 'project.previous', slotIndex: 0 },
   )
-  assert.equal(replaced.actions['terminal.previous'][1], null)
+  assert.equal(replaced.actions['project.previous'][0], null)
   assert.equal(chordsEqual(replaced.actions['terminal.new'][1], ctrlLeft), true)
-  assert.equal(chordsEqual(original.actions['terminal.previous'][1], ctrlLeft), true)
+  assert.equal(chordsEqual(original.actions['project.previous'][0], ctrlLeft), true)
 
   const cleared = clearShortcutBinding(original, 'terminal.new', 0)
   assert.equal(cleared.actions['terminal.new'][0], null)
@@ -127,6 +131,8 @@ test('stored configuration preserves explicit empty slots, fills new actions, an
   assert.deepEqual(normalized.actions['terminal.new'], [null, null])
   assert.equal(normalized.actions['terminal.close'][1], null)
   assert.deepEqual(normalized.actions['terminal.previous'], defaults.actions['terminal.previous'])
+  assert.deepEqual(normalized.actions['project.previous'], defaults.actions['project.previous'])
+  assert.deepEqual(normalized.actions['project.next'], defaults.actions['project.next'])
 
   const roundtrip = parseShortcutConfig(serializeShortcutConfig(normalized))
   assert.deepEqual(roundtrip, normalized)
@@ -134,8 +140,39 @@ test('stored configuration preserves explicit empty slots, fills new actions, an
   assert.deepEqual(parseShortcutConfig(null), defaults)
 })
 
+test('legacy terminal switch defaults migrate without overwriting customized bindings', () => {
+  const defaults = createDefaultShortcutConfig()
+  const migrated = normalizeStoredShortcutConfig({
+    version: 1,
+    actions: {
+      'terminal.previous': [
+        { code: 'ArrowUp', label: '↑', ctrl: false, alt: true, shift: false, meta: false },
+        { code: 'ArrowLeft', label: '←', ctrl: true, alt: false, shift: false, meta: false },
+      ],
+      'terminal.next': [
+        { code: 'ArrowDown', label: '↓', ctrl: false, alt: true, shift: false, meta: false },
+        { code: 'ArrowRight', label: '→', ctrl: true, alt: false, shift: false, meta: false },
+      ],
+    },
+  })
+  assert.deepEqual(migrated.actions['terminal.previous'], defaults.actions['terminal.previous'])
+  assert.deepEqual(migrated.actions['terminal.next'], defaults.actions['terminal.next'])
+  assert.deepEqual(migrated.actions['project.next'], defaults.actions['project.next'])
+
+  const customize = { ...defaults.actions['terminal.previous'][0], alt: true, ctrl: false }
+  const custom = normalizeStoredShortcutConfig({
+    version: 1,
+    actions: {
+      'terminal.previous': [customize, null],
+      'project.previous': [null, null],
+    },
+  })
+  assert.deepEqual(custom.actions['terminal.previous'][0], customize)
+  assert.deepEqual(custom.actions['project.previous'], [null, null])
+})
+
 test('display and accessibility formats use their own key vocabularies', () => {
-  const chord = createDefaultShortcutConfig().actions['terminal.previous'][1]
+  const chord = createDefaultShortcutConfig().actions['project.previous'][0]
   assert.deepEqual(chordDisplayParts(chord), ['Ctrl', '←'])
   assert.equal(formatChord(chord), 'Ctrl+←')
   assert.equal(toAriaKeyshortcuts([chord, createDefaultShortcutConfig().actions['terminal.new'][0]]), 'Control+ArrowLeft Alt+N')
