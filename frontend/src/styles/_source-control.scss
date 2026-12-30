@@ -1031,12 +1031,13 @@
   margin-left: 4px;
 }
 
-.history-ref {
+.commit-ref-capsule {
   height: 17px;
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  max-width: 88px;
+  min-width: 0;
+  max-width: 100%;
   padding: 0 5px;
   overflow: hidden;
   border-radius: 9px;
@@ -1046,9 +1047,20 @@
   white-space: nowrap;
 }
 
-.history-ref > span {
+.history-refs .commit-ref-capsule {
+  max-width: 88px;
+}
+
+.commit-ref-glyph {
   flex: none;
   font-size: 10px;
+}
+
+.commit-ref-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .history-ref-more {

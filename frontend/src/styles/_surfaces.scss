@@ -58,7 +58,7 @@
 
 .pane-heading .count,
 .sc-group-count,
-.history-ref,
+.commit-ref-capsule,
 .history-ref-more {
   border-radius: var(--radius-pill);
 }
@@ -272,10 +272,6 @@
   }
 }
 
-.history-ref {
-  overflow: hidden;
-}
-
 /* Commit hover card: teleported to body so pane/list clipping cannot cut it off. */
 .commit-hover-card {
   position: fixed;
@@ -484,28 +480,16 @@
   color: #c9857c;
 }
 
-.commit-card-oid-line {
+.commit-card-refs {
   min-width: 0;
   display: flex;
-  align-items: baseline;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 5px;
-  color: var(--dim);
-  font: 9px/1.35 var(--mono);
 }
 
-.commit-card-oid-label {
-  flex: none;
-  color: var(--dim);
-  font-size: 8px;
-  letter-spacing: .08em;
-}
-
-.commit-card-full-oid {
-  min-width: 0;
-  color: #7d8c8e;
-  font: inherit;
-  overflow-wrap: anywhere;
-  word-break: break-all;
+.commit-card-refs .commit-ref-capsule {
+  max-width: min(100%, 180px);
 }
 
 .no-project {
@@ -617,7 +601,7 @@ button:focus-visible,
     .term-pane,
     .pane-heading .count,
     .sc-group-count,
-    .history-ref,
+    .commit-ref-capsule,
     .history-ref-more,
     .main-tab,
     .terminal-hosts,

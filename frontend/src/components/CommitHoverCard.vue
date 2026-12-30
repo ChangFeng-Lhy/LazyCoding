@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import CommitRefCapsule from './CommitRefCapsule.vue'
+import type { ColoredCommitRef } from '../commitRefs'
 import type { TimelineCommit } from '../gitTypes'
 import {
   commitFileCountLabel,
@@ -14,6 +16,7 @@ import { copyText } from '../lanAccess'
 
 const props = defineProps<{
   commit: TimelineCommit
+  refs: ColoredCommitRef[]
   anchor: HTMLElement
   tooltipId: string
 }>()
@@ -258,9 +261,12 @@ onBeforeUnmount(() => {
           </template>
         </div>
 
-        <div v-if="hashes.showFull" class="commit-card-oid-line">
-          <span class="commit-card-oid-label">OID</span>
-          <code class="commit-card-full-oid">{{ hashes.full }}</code>
+        <div v-if="refs.length" class="commit-card-refs">
+          <CommitRefCapsule
+            v-for="marker in refs"
+            :key="`${marker.kind}:${marker.name}`"
+            :marker="marker"
+          />
         </div>
       </footer>
     </article>

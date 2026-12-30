@@ -1,4 +1,10 @@
-import type { TimelineCommit, TimelineRef } from './gitTypes'
+import {
+  HEAD_REF_COLOR,
+  compareCommitRefs,
+  explicitCommitRefColor,
+  type ColoredCommitRef,
+} from './commitRefs.ts'
+import type { TimelineCommit } from './gitTypes'
 
 export const SWIMLANE_HEIGHT = 22
 export const SWIMLANE_WIDTH = 11
@@ -7,18 +13,13 @@ const CIRCLE_RADIUS = 4
 const CIRCLE_STROKE_WIDTH = 2
 
 export const GRAPH_COLORS = ['#FFB000', '#DC267F', '#994F00', '#40B0A6', '#B66DFF'] as const
-const REF_COLOR = '#59A4F9'
-const REMOTE_COLOR = '#B180D7'
-const TAG_COLOR = '#EA5C00'
 
 export type GraphNode = {
   id: string
   color: string
 }
 
-export type ColoredRef = TimelineRef & {
-  color: string
-}
+export type ColoredRef = ColoredCommitRef
 
 export type HistoryGraphModel = {
   commit: TimelineCommit
@@ -74,30 +75,12 @@ function rot(value: number, modulo: number) {
   return ((modulo + (value % modulo)) % modulo)
 }
 
-function refExplicitColor(ref: TimelineRef) {
-  if (ref.kind === 'head') return REF_COLOR
-  if (ref.kind === 'remote') return REMOTE_COLOR
-  if (ref.kind === 'tag') return TAG_COLOR
-  return undefined
-}
-
 function getLabelColor(commit: TimelineCommit) {
   for (const ref of commit.refs) {
-    const color = refExplicitColor(ref)
+    const color = explicitCommitRefColor(ref)
     if (color) return color
   }
   return undefined
-}
-
-function compareRefs(left: ColoredRef, right: ColoredRef) {
-  const order = (ref: ColoredRef) => {
-    if (ref.kind === 'head') return 1
-    if (ref.kind === 'remote') return 2
-    if (ref.kind === 'tag') return 3
-    return 4
-  }
-  const delta = order(left) - order(right)
-  return delta || left.name.localeCompare(right.name)
 }
 
 function findLastIndex(nodes: GraphNode[], id: string) {
@@ -171,14 +154,14 @@ export function buildHistoryGraph(
       ? outputSwimlanes[nodeIndex]!.color
       : nodeIndex < inputSwimlanes.length
         ? inputSwimlanes[nodeIndex]!.color
-        : REF_COLOR
+        : HEAD_REF_COLOR
 
     const refs: ColoredRef[] = commit.refs
       .map(ref => ({
         ...ref,
-        color: refExplicitColor(ref) ?? nodeColor,
+        color: explicitCommitRefColor(ref) ?? nodeColor,
       }))
-      .sort(compareRefs)
+      .sort(compareCommitRefs)
 
     models.push({
       commit,
@@ -231,7 +214,7 @@ export function renderHistoryGraph(model: HistoryGraphModel): RenderedGraph {
     ? outputSwimlanes[nodeIndex]!.color
     : nodeIndex < inputSwimlanes.length
       ? inputSwimlanes[nodeIndex]!.color
-      : REF_COLOR
+      : HEAD_REF_COLOR
 
   let outputSwimlaneIndex = 0
   for (let index = 0; index < inputSwimlanes.length; index += 1) {

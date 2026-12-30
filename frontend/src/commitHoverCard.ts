@@ -261,11 +261,11 @@ export type CommitIdentityChoice = 'author' | 'committer'
 export const COMMIT_CARD_IDENTITY: CommitIdentityChoice = 'author'
 
 /**
- * 产品选择：底部同时显示唯一短 hash 与完整 OID。
- * 若后续决定只显示一种，可切换为 'short' 或 'full'。
+ * 产品选择：底部只显示 Git 唯一短 hash；完整 OID 仍可通过点击短 hash 复制，
+ * 但不再直接展开。
  */
 export type CommitHashChoice = 'short' | 'full' | 'both'
-export const COMMIT_CARD_HASH_CHOICE: CommitHashChoice = 'both'
+export const COMMIT_CARD_HASH_CHOICE: CommitHashChoice = 'short'
 
 export type BoxRect = {
   left: number

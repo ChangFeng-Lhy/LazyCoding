@@ -7,7 +7,7 @@
 ## 产品选择（需要用户最终确认）
 
 1. **顶部身份与时间**：当前默认显示 **author / author date**，卡片顶部可见标签为“作者”，时间由 `Intl.DateTimeFormat` 按浏览器本地时区格式化。后端同时返回 `committer` 与 `committerDate`，切换到 committer 只需改 `COMMIT_CARD_IDENTITY`。
-2. **底部 hash**：当前默认显示 **两者**：Git 的唯一短 hash（`%h`）以及下方带 `OID` 标签的完整 OID。可切换为仅短 hash 或仅完整 OID（`COMMIT_CARD_HASH_CHOICE`）。
+2. **底部摘要**：只显示 Git 的唯一短 hash（`%h`），不展开完整 OID；短 hash 仍可点击复制完整 OID。提交关联的分支、远程分支与 tag 胶囊显示在摘要下方，也就是原完整 OID 行的位置。
 
 这两项属于产品偏好，无法由性能实验裁决；当前实现同时把可切换点集中在 `frontend/src/commitHoverCard.ts`。
 
@@ -56,12 +56,12 @@
 - 长 subject/body 使用纯文本插值（无 `v-html`），`overflow-wrap:anywhere` / `white-space:pre-wrap`，不含空格的文本也不会撑破布局；`window.__commitXss` 验证未执行。
 - 窄面板 220px、720×480 窗口、150% 缩放和平移坐标转换均保持卡片完整可见；见 `boundary-geometry.json` 与单元测试。
 - 已展开提交行上 hover 不覆盖文件行；点击提交会先收起卡片，文件点击、diff 面板和提交差异行为不变；见 `click-diff-integrity.json`。
-- 黄色短 hash 仅响应鼠标点击并复制完整 OID；不进入 Tab 顺序，灰色 OID 行保持纯展示。成功后显示 `已复制完整 OID`，失败显示 `复制失败`，通过 `role="status"` / `aria-live="polite"` 播报，1.6 秒后消失，卡片保持打开；见 `copy-interaction.json` 与 `copy-feedback.png`。
+- 黄色短 hash 仅响应鼠标点击并复制完整 OID；不进入 Tab 顺序。成功后显示 `已复制完整 OID`，失败显示 `复制失败`，通过 `role="status"` / `aria-live="polite"` 播报，1.6 秒后消失，卡片保持打开；见 `copy-interaction.json` 与 `copy-feedback.png`。完整 OID 不再直接展示，原位置改由与历史行共用的引用胶囊组件呈现。
 
 ## 验收证据索引
 
 - Rust 测试：`src/git.rs` 与 `src/main.rs` 测试覆盖 root/rename/binary/empty/first-parent merge 的 oracle 对比。
-- 前端测试：`frontend/tests/commitHoverCard.test.mjs`（日期本地化、双 hash 模式、定位/翻转/缩放、纯文本安全、组件契约）。
+- 前端测试：`frontend/tests/commitHoverCard.test.mjs`（日期本地化、默认短 hash、定位/翻转/缩放、纯文本安全、引用胶囊组件契约）与 `frontend/tests/commitRefs.test.mjs`（胶囊颜色、顺序和图标）。
 - 构建/测试结果：`docs/evidence/commit-hover-card/verification.json`。
 - 计算样式：`computed-styles.json`、`fallback-styles.json`。
 - 截图：`desktop-card.png`、`long-body.png`、`keyboard-focus.png`、`narrow-panel.png`、`zoom-150.png`、`fallback-shape.png`、`expanded-row-hover.png`。

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import CommitHoverCard from './CommitHoverCard.vue'
+import CommitRefCapsule from './CommitRefCapsule.vue'
 import FileIcon from './FileIcon.vue'
 import { createBurstScheduler } from '../burstScheduler'
 import {
@@ -93,22 +94,11 @@ const rows = computed<HistoryRow[]>(() => {
   })
 })
 
-function refGlyph(kind: string) {
-  if (kind === 'tag') return '⚑'
-  if (kind === 'remote') return '⌁'
-  return '⎇'
-}
-
-function refTextColor(background: string) {
-  const match = /^#([0-9a-f]{6})$/i.exec(background)
-  if (!match) return '#fff'
-  const value = Number.parseInt(match[1]!, 16)
-  const red = (value >> 16) & 255
-  const green = (value >> 8) & 255
-  const blue = value & 255
-  const luminance = (0.299 * red + 0.587 * green + 0.114 * blue) / 255
-  return luminance > 0.62 ? '#171b1d' : '#fff'
-}
+const activeRefs = computed(() => {
+  const hash = activeCommit.value?.hash
+  if (!hash) return []
+  return rows.value.find(row => row.model.commit.hash === hash)?.model.refs ?? []
+})
 
 function splitPath(path: string) {
   const index = path.lastIndexOf('/')
@@ -276,14 +266,11 @@ onBeforeUnmount(() => {
             <span v-if="!row.model.refs.length" class="history-author">{{ row.model.commit.author }}</span>
           </span>
           <span v-if="row.model.refs.length" class="history-refs">
-            <span
-              v-for="ref in row.model.refs.slice(0, 2)"
-              :key="`${ref.kind}:${ref.name}`"
-              class="history-ref"
-              :style="{ backgroundColor: ref.color, color: refTextColor(ref.color) }"
-            >
-              <span>{{ refGlyph(ref.kind) }}</span>{{ ref.name }}
-            </span>
+            <CommitRefCapsule
+              v-for="marker in row.model.refs.slice(0, 2)"
+              :key="`${marker.kind}:${marker.name}`"
+              :marker="marker"
+            />
             <span v-if="row.model.refs.length > 2" class="history-ref-more">+{{ row.model.refs.length - 2 }}</span>
           </span>
         </div>
@@ -351,6 +338,7 @@ onBeforeUnmount(() => {
     <CommitHoverCard
       v-if="activeCommit && activeAnchor"
       :commit="activeCommit"
+      :refs="activeRefs"
       :anchor="activeAnchor"
       :tooltip-id="tooltipId"
       @pointerenter="onCardPointerEnter"
