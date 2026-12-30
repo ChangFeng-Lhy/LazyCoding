@@ -1,0 +1,445 @@
+{
+  "startedAt": "2026-12-30T08:16:34.670Z",
+  "environment": {
+    "workspace": "/home/lihy/code/rust/lazycoding",
+    "frontend": "/home/lihy/code/rust/lazycoding/frontend",
+    "gitRepo": "/tmp/lazycoding-focus-repo-parent-mqNiEl/focus-diff-repo",
+    "localPort": 32885,
+    "debugPort": 41121,
+    "browserPath": "/home/lihy/.local/bin/chromium",
+    "serverExe": "/home/lihy/code/rust/lazycoding/target/debug/myserver"
+  },
+  "pty": {
+    "bareArrowUp": {
+      "ptyLine": "BYTES-NORM:1b5b41",
+      "inputs": [
+        {
+          "cwd": "/home/lihy/code/rust/lazycoding/frontend",
+          "data": "\u001b[A",
+          "at": 1798618595900
+        }
+      ]
+    },
+    "interceptCtrlArrowUp": {
+      "afterInterceptInputCount": 0,
+      "afterInterceptInputs": [],
+      "completedBeforeBareFollowup": false,
+      "ptyLine": "BYTES-INTER:1b5b42",
+      "keyEvents": [
+        {
+          "key": "ArrowUp",
+          "code": "ArrowUp",
+          "ctrl": true,
+          "alt": false,
+          "shift": false,
+          "repeat": false,
+          "target": "xterm-helper-textarea",
+          "active": "xterm-helper-textarea"
+        },
+        {
+          "key": "ArrowDown",
+          "code": "ArrowDown",
+          "ctrl": false,
+          "alt": false,
+          "shift": false,
+          "repeat": false,
+          "target": "xterm-helper-textarea",
+          "active": "xterm-helper-textarea"
+        }
+      ],
+      "followupInputs": [
+        {
+          "cwd": "/home/lihy/code/rust/lazycoding/frontend",
+          "data": "\u001b[B",
+          "at": 1798618596520
+        }
+      ]
+    },
+    "normalText": {
+      "ptyLine": "BYTES-TEXT:78",
+      "inputs": [
+        {
+          "cwd": "/home/lihy/code/rust/lazycoding/frontend",
+          "data": "x",
+          "at": 1798618596757
+        }
+      ]
+    }
+  },
+  "focusSwitch": {
+    "matrix": [
+      {
+        "start": "terminal",
+        "before": {
+          "projectPath": "/home/lihy/code/rust/lazycoding",
+          "selectedTermKey": "ws-1",
+          "termCount": 2,
+          "view": "terminal",
+          "active": {
+            "tag": "TEXTAREA",
+            "cls": "xterm-helper-textarea",
+            "region": "terminal"
+          },
+          "aria": {
+            "project": "Control+ArrowLeft Control+ArrowRight F6 Shift+F6",
+            "term": "Control+ArrowUp Control+ArrowDown F6 Shift+F6",
+            "terminalClose": "Control+Q"
+          }
+        },
+        "after": {
+          "projectPath": "/home/lihy/code/rust/lazycoding/frontend",
+          "selectedTermKey": "fe-1",
+          "termCount": 1,
+          "view": "terminal",
+          "active": {
+            "tag": "TEXTAREA",
+            "cls": "xterm-helper-textarea",
+            "region": "terminal"
+          },
+          "aria": {
+            "project": "Control+ArrowLeft Control+ArrowRight F6 Shift+F6",
+            "term": "Control+ArrowUp Control+ArrowDown F6 Shift+F6",
+            "terminalClose": "Control+Q"
+          }
+        }
+      },
+      {
+        "start": "terminalList",
+        "before": {
+          "projectPath": "/home/lihy/code/rust/lazycoding",
+          "selectedTermKey": "ws-1",
+          "termCount": 2,
+          "view": "terminal",
+          "active": {
+            "tag": "DIV",
+            "cls": "term-item selected",
+            "region": "terminalList"
+          },
+          "aria": {
+            "project": "Control+ArrowLeft Control+ArrowRight F6 Shift+F6",
+            "term": "Control+ArrowUp Control+ArrowDown F6 Shift+F6",
+            "terminalClose": "Control+Q"
+          }
+        },
+        "after": {
+          "projectPath": "/home/lihy/code/rust/lazycoding/frontend",
+          "selectedTermKey": "fe-1",
+          "termCount": 1,
+          "view": "terminal",
+          "active": {
+            "tag": "DIV",
+            "cls": "term-item selected",
+            "region": "terminalList"
+          },
+          "aria": {
+            "project": "Control+ArrowLeft Control+ArrowRight F6 Shift+F6",
+            "term": "Control+ArrowUp Control+ArrowDown F6 Shift+F6",
+            "terminalClose": "Control+Q"
+          }
+        }
+      },
+      {
+        "start": "project",
+        "before": {
+          "projectPath": "/home/lihy/code/rust/lazycoding",
+          "selectedTermKey": "ws-1",
+          "termCount": 2,
+          "view": "terminal",
+          "active": {
+            "tag": "BUTTON",
+            "cls": "project-tab active",
+            "region": "project"
+          },
+          "aria": {
+            "project": "Control+ArrowLeft Control+ArrowRight F6 Shift+F6",
+            "term": "Control+ArrowUp Control+ArrowDown F6 Shift+F6",
+            "terminalClose": "Control+Q"
+          }
+        },
+        "after": {
+          "projectPath": "/home/lihy/code/rust/lazycoding/frontend",
+          "selectedTermKey": "fe-1",
+          "termCount": 1,
+          "view": "terminal",
+          "active": {
+            "tag": "BUTTON",
+            "cls": "project-tab active",
+            "region": "project"
+          },
+          "aria": {
+            "project": "Control+ArrowLeft Control+ArrowRight F6 Shift+F6",
+            "term": "Control+ArrowUp Control+ArrowDown F6 Shift+F6",
+            "terminalClose": "Control+Q"
+          }
+        }
+      },
+      {
+        "start": "changes",
+        "before": {
+          "projectPath": "/home/lihy/code/rust/lazycoding",
+          "selectedTermKey": "ws-1",
+          "termCount": 2,
+          "view": "terminal",
+          "active": {
+            "tag": "BUTTON",
+            "cls": "zone-toggle",
+            "region": "changes"
+          },
+          "aria": {
+            "project": "Control+ArrowLeft Control+ArrowRight F6 Shift+F6",
+            "term": "Control+ArrowUp Control+ArrowDown F6 Shift+F6",
+            "terminalClose": "Control+Q"
+          }
+        },
+        "after": {
+          "projectPath": "/home/lihy/code/rust/lazycoding/frontend",
+          "selectedTermKey": "fe-1",
+          "termCount": 1,
+          "view": "terminal",
+          "active": {
+            "tag": "BUTTON",
+            "cls": "zone-toggle",
+            "region": "changes"
+          },
+          "aria": {
+            "project": "Control+ArrowLeft Control+ArrowRight F6 Shift+F6",
+            "term": "Control+ArrowUp Control+ArrowDown F6 Shift+F6",
+            "terminalClose": "Control+Q"
+          }
+        }
+      }
+    ],
+    "terminalIsolation": {
+      "afterForward": {
+        "projectPath": "/home/lihy/code/rust/lazycoding/frontend",
+        "selectedTermKey": "fe-1",
+        "termCount": 1,
+        "view": "terminal",
+        "active": {
+          "tag": "TEXTAREA",
+          "cls": "xterm-helper-textarea",
+          "region": "terminal"
+        },
+        "aria": {
+          "project": "Control+ArrowLeft Control+ArrowRight F6 Shift+F6",
+          "term": "Control+ArrowUp Control+ArrowDown F6 Shift+F6",
+          "terminalClose": "Control+Q"
+        }
+      },
+      "afterReturn": {
+        "projectPath": "/home/lihy/code/rust/lazycoding",
+        "selectedTermKey": "ws-2",
+        "termCount": 2,
+        "view": "terminal",
+        "active": {
+          "tag": "TEXTAREA",
+          "cls": "xterm-helper-textarea",
+          "region": "terminal"
+        },
+        "aria": {
+          "project": "Control+ArrowLeft Control+ArrowRight F6 Shift+F6",
+          "term": "Control+ArrowUp Control+ArrowDown F6 Shift+F6",
+          "terminalClose": "Control+Q"
+        }
+      }
+    }
+  },
+  "diff": {
+    "fromBackButton": {
+      "before": {
+        "projectPath": "/tmp/lazycoding-focus-repo-parent-mqNiEl/focus-diff-repo",
+        "selectedTermKey": "dr-1",
+        "termCount": 1,
+        "view": "diff",
+        "active": {
+          "tag": "BUTTON",
+          "cls": "diff-back",
+          "region": "diff"
+        },
+        "aria": {
+          "project": "Control+ArrowLeft Control+ArrowRight F6 Shift+F6",
+          "term": "Control+ArrowUp Control+ArrowDown F6 Shift+F6",
+          "terminalClose": ""
+        }
+      },
+      "after": {
+        "projectPath": "/home/lihy/code/rust/lazycoding",
+        "selectedTermKey": "1798618597784-09eff",
+        "termCount": 3,
+        "view": "terminal",
+        "active": {
+          "tag": "TEXTAREA",
+          "cls": "xterm-helper-textarea",
+          "region": "terminal"
+        },
+        "aria": {
+          "project": "Control+ArrowLeft Control+ArrowRight F6 Shift+F6",
+          "term": "Control+ArrowUp Control+ArrowDown F6 Shift+F6",
+          "terminalClose": "Control+Q"
+        }
+      }
+    },
+    "fromMonaco": {
+      "before": {
+        "projectPath": "/tmp/lazycoding-focus-repo-parent-mqNiEl/focus-diff-repo",
+        "selectedTermKey": "dr-1",
+        "termCount": 1,
+        "view": "diff",
+        "active": {
+          "tag": "TEXTAREA",
+          "cls": "ime-text-area",
+          "region": "diff"
+        },
+        "aria": {
+          "project": "Control+ArrowLeft Control+ArrowRight F6 Shift+F6",
+          "term": "Control+ArrowUp Control+ArrowDown F6 Shift+F6",
+          "terminalClose": ""
+        }
+      },
+      "after": {
+        "projectPath": "/tmp/lazycoding-focus-repo-parent-mqNiEl/focus-diff-repo",
+        "selectedTermKey": "dr-1",
+        "termCount": 1,
+        "view": "diff",
+        "active": {
+          "tag": "TEXTAREA",
+          "cls": "ime-text-area",
+          "region": "diff"
+        },
+        "aria": {
+          "project": "Control+ArrowLeft Control+ArrowRight F6 Shift+F6",
+          "term": "Control+ArrowUp Control+ArrowDown F6 Shift+F6",
+          "terminalClose": ""
+        }
+      },
+      "keyEvents": [
+        {
+          "key": "ArrowRight",
+          "code": "ArrowRight",
+          "ctrl": true,
+          "alt": false,
+          "shift": false,
+          "repeat": false,
+          "target": "ime-text-area",
+          "active": "ime-text-area"
+        }
+      ]
+    }
+  },
+  "modal": {
+    "afterOpen": {
+      "projectPath": "/home/lihy/code/rust/lazycoding",
+      "selectedTermKey": "1798618597784-09eff",
+      "termCount": 3,
+      "view": "terminal",
+      "active": {
+        "tag": "BUTTON",
+        "cls": "modal-close",
+        "region": "modal"
+      },
+      "aria": {
+        "project": "Control+ArrowLeft Control+ArrowRight F6 Shift+F6",
+        "term": "Control+ArrowUp Control+ArrowDown F6 Shift+F6",
+        "terminalClose": "Control+Q"
+      }
+    },
+    "activeInsideModal": true,
+    "afterClose": {
+      "projectPath": "/home/lihy/code/rust/lazycoding",
+      "selectedTermKey": "1798618597784-09eff",
+      "termCount": 3,
+      "view": "terminal",
+      "active": {
+        "tag": "BUTTON",
+        "cls": "settings-button",
+        "region": "other"
+      },
+      "aria": {
+        "project": "Control+ArrowLeft Control+ArrowRight F6 Shift+F6",
+        "term": "Control+ArrowUp Control+ArrowDown F6 Shift+F6",
+        "terminalClose": "Control+Q"
+      }
+    }
+  },
+  "repeats": {
+    "terminalPrevious": {
+      "trace": [
+        "ws-1",
+        "ws-2",
+        "ws-1"
+      ],
+      "inputs": []
+    },
+    "terminalNew": {
+      "beforeNewCount": 2,
+      "afterFirstNew": 3,
+      "afterRepeatNew": 3,
+      "expectedDelta": 1
+    }
+  },
+  "ime": {
+    "duringCompositionInputCount": 0,
+    "committedInputs": [
+      {
+        "cwd": "/home/lihy/code/rust/lazycoding/frontend",
+        "data": "文",
+        "at": 1798618597110
+      }
+    ],
+    "ptyLine": "BYTES-IME:e69687"
+  },
+  "persistenceAndAria": {
+    "initial": {
+      "projectPath": "/tmp/lazycoding-focus-repo-parent-mqNiEl/focus-diff-repo",
+      "selectedTermKey": "dr-1",
+      "termCount": 1,
+      "view": "diff",
+      "active": {
+        "tag": "TEXTAREA",
+        "cls": "ime-text-area",
+        "region": "diff"
+      },
+      "aria": {
+        "project": "Control+ArrowLeft Control+ArrowRight F6 Shift+F6",
+        "term": "Control+ArrowUp Control+ArrowDown F6 Shift+F6",
+        "terminalClose": ""
+      }
+    },
+    "storedShortcuts": null,
+    "activePath": "/tmp/lazycoding-focus-repo-parent-mqNiEl/focus-diff-repo",
+    "storedProjects": [
+      {
+        "name": "lazycoding",
+        "termKeys": [
+          "ws-1",
+          "ws-2",
+          "1798618597784-09eff"
+        ]
+      },
+      {
+        "name": "frontend",
+        "termKeys": [
+          "fe-1"
+        ]
+      },
+      {
+        "name": "focus-diff-repo",
+        "termKeys": [
+          "dr-1"
+        ]
+      }
+    ]
+  },
+  "checks": {
+    "ptyNormalBareArrowDelivered": true,
+    "interceptedCtrlArrowNotInPty": true,
+    "ordinaryTextDelivered": true,
+    "imeNotInterceptedAndCommittedOnce": true,
+    "repeatableShortcutRepeated": true,
+    "nonRepeatableShortcutIgnoredRepeats": true,
+    "modalReceivedFocus": true,
+    "projectSwitchDoesNotCrossTerminal": true,
+    "monacoDiffBlocksShortcut": true
+  },
+  "finishedAt": "2026-12-30T08:16:38.873Z"
+}

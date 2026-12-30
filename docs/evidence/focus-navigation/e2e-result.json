@@ -1,0 +1,1909 @@
+{
+  "startedAt": "2026-12-30T08:16:06.257Z",
+  "environment": {
+    "workspace": "/home/lihy/code/rust/lazycoding",
+    "diffFixtureRepo": "/tmp/myserver-e2e-git-FxhdC7/focus-diff-repo",
+    "localPort": 46381,
+    "lanPort": 43747,
+    "browserPath": "/home/lihy/.local/bin/chromium"
+  },
+  "timings": {
+    "remoteCreateToLocalVisibleMs": 27,
+    "renameToRemoteVisibleMs": 209,
+    "reconnectConvergenceMs": 111,
+    "offlineCreateToLocal1VisibleMs": 572,
+    "endToAllClientsMs": 26
+  },
+  "browserMessages": {
+    "localTab1": [
+      {
+        "at": "2026-12-30T08:16:07.111Z",
+        "requestId": "1164593.38",
+        "message": {
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:07.158Z",
+        "requestId": "1164593.42",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "pty": {
+            "backend": "native"
+          },
+          "revision": 1,
+          "session": {
+            "createRequestId": "1798618566936-8c410",
+            "directory": "lazycoding",
+            "id": 1,
+            "label": "终端 #1",
+            "labelSource": "auto",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 1,
+            "status": "online"
+          },
+          "sessionId": 1,
+          "shell": {
+            "dialect": "posix"
+          },
+          "size": {
+            "cols": 100,
+            "rows": 32
+          },
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:07.163Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 0,
+          "sessions": [],
+          "type": "session_snapshot"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:07.175Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 1,
+          "session": {
+            "createRequestId": "1798618566936-8c410",
+            "directory": "lazycoding",
+            "id": 1,
+            "label": "终端 #1",
+            "labelSource": "auto",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 1,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:07.314Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 2,
+          "session": {
+            "createRequestId": "1798618566936-8c410",
+            "directory": "lazycoding",
+            "id": 1,
+            "label": "本机终端",
+            "labelSource": "manual",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 2,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:07.657Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 2,
+          "sessions": [
+            {
+              "createRequestId": "1798618566936-8c410",
+              "directory": "lazycoding",
+              "id": 1,
+              "label": "本机终端",
+              "labelSource": "manual",
+              "projectPath": "/home/lihy/code/rust/lazycoding",
+              "revision": 2,
+              "status": "online"
+            }
+          ],
+          "type": "session_snapshot"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:11.949Z",
+        "requestId": "1164593.83",
+        "message": {
+          "message": "这个终端已结束，请刷新会话列表",
+          "type": "session_missing"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:11.955Z",
+        "requestId": "1164593.84",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "pty": {
+            "backend": "native"
+          },
+          "revision": 2,
+          "session": {
+            "createRequestId": "1798618566936-8c410",
+            "directory": "lazycoding",
+            "id": 1,
+            "label": "本机终端",
+            "labelSource": "manual",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 2,
+            "status": "online"
+          },
+          "sessionId": 1,
+          "shell": {
+            "dialect": "posix"
+          },
+          "size": {
+            "cols": 89,
+            "rows": 24
+          },
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:14.038Z",
+        "requestId": "1164593.89",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "pty": {
+            "backend": "native"
+          },
+          "revision": 3,
+          "session": {
+            "createRequestId": "1798618573972-0d29e",
+            "directory": "frontend",
+            "id": 2,
+            "label": "终端 #2",
+            "labelSource": "auto",
+            "projectPath": "/home/lihy/code/rust/lazycoding/frontend",
+            "revision": 3,
+            "status": "online"
+          },
+          "sessionId": 2,
+          "shell": {
+            "dialect": "posix"
+          },
+          "size": {
+            "cols": 100,
+            "rows": 32
+          },
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:14.038Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 3,
+          "session": {
+            "createRequestId": "1798618573972-0d29e",
+            "directory": "frontend",
+            "id": 2,
+            "label": "终端 #2",
+            "labelSource": "auto",
+            "projectPath": "/home/lihy/code/rust/lazycoding/frontend",
+            "revision": 3,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:14.104Z",
+        "requestId": "1164593.116",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "pty": {
+            "backend": "native"
+          },
+          "revision": 4,
+          "session": {
+            "createRequestId": "1798618574070-d8e91",
+            "directory": "lazycoding",
+            "id": 3,
+            "label": "终端 #3",
+            "labelSource": "auto",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 4,
+            "status": "online"
+          },
+          "sessionId": 3,
+          "shell": {
+            "dialect": "posix"
+          },
+          "size": {
+            "cols": 100,
+            "rows": 32
+          },
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:14.104Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 4,
+          "session": {
+            "createRequestId": "1798618574070-d8e91",
+            "directory": "lazycoding",
+            "id": 3,
+            "label": "终端 #3",
+            "labelSource": "auto",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 4,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:14.291Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 5,
+          "session": {
+            "createRequestId": "1798618573972-0d29e",
+            "directory": "frontend",
+            "id": 2,
+            "label": "终端 1",
+            "labelSource": "auto",
+            "projectPath": "/home/lihy/code/rust/lazycoding/frontend",
+            "revision": 5,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:14.311Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 6,
+          "session": {
+            "createRequestId": "1798618574070-d8e91",
+            "directory": "lazycoding",
+            "id": 3,
+            "label": "终端 2",
+            "labelSource": "auto",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 6,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:14.494Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 7,
+          "sessionId": 2,
+          "type": "session_removed"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:14.624Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 8,
+          "sessionId": 3,
+          "type": "session_removed"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:14.820Z",
+        "requestId": "1164593.138",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "pty": {
+            "backend": "native"
+          },
+          "revision": 9,
+          "session": {
+            "createRequestId": "1798618574790-5f3d6",
+            "directory": "focus-diff-repo",
+            "id": 4,
+            "label": "终端 #4",
+            "labelSource": "auto",
+            "projectPath": "/tmp/myserver-e2e-git-FxhdC7/focus-diff-repo",
+            "revision": 9,
+            "status": "online"
+          },
+          "sessionId": 4,
+          "shell": {
+            "dialect": "posix"
+          },
+          "size": {
+            "cols": 100,
+            "rows": 32
+          },
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:14.820Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 9,
+          "session": {
+            "createRequestId": "1798618574790-5f3d6",
+            "directory": "focus-diff-repo",
+            "id": 4,
+            "label": "终端 #4",
+            "labelSource": "auto",
+            "projectPath": "/tmp/myserver-e2e-git-FxhdC7/focus-diff-repo",
+            "revision": 9,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:15.128Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 10,
+          "session": {
+            "createRequestId": "1798618574790-5f3d6",
+            "directory": "focus-diff-repo",
+            "id": 4,
+            "label": "终端 1",
+            "labelSource": "auto",
+            "projectPath": "/tmp/myserver-e2e-git-FxhdC7/focus-diff-repo",
+            "revision": 10,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:15.442Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 11,
+          "session": {
+            "createRequestId": "1798618574790-5f3d6",
+            "directory": "focus-diff-repo",
+            "id": 4,
+            "label": "lihy@cachyos-lihy:/tmp/myserver-e2e-git-FxhdC7/focus-diff-repo",
+            "labelSource": "auto",
+            "projectPath": "/tmp/myserver-e2e-git-FxhdC7/focus-diff-repo",
+            "revision": 11,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:15.643Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 12,
+          "sessionId": 4,
+          "type": "session_removed"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:16.787Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 13,
+          "session": {
+            "createRequestId": "b945e55e-98dd-4c28-92f7-28dc4b403e22",
+            "directory": "lazycoding",
+            "id": 5,
+            "label": "终端 #5",
+            "labelSource": "auto",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 13,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:17.025Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 13,
+          "sessions": [
+            {
+              "createRequestId": "1798618566936-8c410",
+              "directory": "lazycoding",
+              "id": 1,
+              "label": "本机终端",
+              "labelSource": "manual",
+              "projectPath": "/home/lihy/code/rust/lazycoding",
+              "revision": 2,
+              "status": "online"
+            },
+            {
+              "createRequestId": "b945e55e-98dd-4c28-92f7-28dc4b403e22",
+              "directory": "lazycoding",
+              "id": 5,
+              "label": "终端 #5",
+              "labelSource": "auto",
+              "projectPath": "/home/lihy/code/rust/lazycoding",
+              "revision": 13,
+              "status": "online"
+            }
+          ],
+          "type": "session_snapshot"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:17.079Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 13,
+          "sessions": [
+            {
+              "createRequestId": "1798618566936-8c410",
+              "directory": "lazycoding",
+              "id": 1,
+              "label": "本机终端",
+              "labelSource": "manual",
+              "projectPath": "/home/lihy/code/rust/lazycoding",
+              "revision": 2,
+              "status": "online"
+            },
+            {
+              "createRequestId": "b945e55e-98dd-4c28-92f7-28dc4b403e22",
+              "directory": "lazycoding",
+              "id": 5,
+              "label": "终端 #5",
+              "labelSource": "auto",
+              "projectPath": "/home/lihy/code/rust/lazycoding",
+              "revision": 13,
+              "status": "online"
+            }
+          ],
+          "type": "session_snapshot"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:17.224Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 14,
+          "session": {
+            "createRequestId": "b945e55e-98dd-4c28-92f7-28dc4b403e22",
+            "directory": "lazycoding",
+            "id": 5,
+            "label": "手机终端",
+            "labelSource": "manual",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 14,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:17.747Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 15,
+          "session": {
+            "createRequestId": "62f061de-8132-49a9-82dc-18bdcaef9951",
+            "directory": "lazycoding",
+            "id": 6,
+            "label": "终端 #6",
+            "labelSource": "auto",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 15,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:17.960Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 16,
+          "session": {
+            "createRequestId": "62f061de-8132-49a9-82dc-18bdcaef9951",
+            "directory": "lazycoding",
+            "id": 6,
+            "label": "离线补齐",
+            "labelSource": "manual",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 16,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:17.985Z",
+        "requestId": "1164593.244",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "pty": {
+            "backend": "native"
+          },
+          "revision": 14,
+          "session": {
+            "createRequestId": "b945e55e-98dd-4c28-92f7-28dc4b403e22",
+            "directory": "lazycoding",
+            "id": 5,
+            "label": "手机终端",
+            "labelSource": "manual",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 14,
+            "status": "online"
+          },
+          "sessionId": 5,
+          "shell": {
+            "dialect": "posix"
+          },
+          "size": {
+            "cols": 101,
+            "rows": 17
+          },
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:17.991Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 17,
+          "sessionId": 5,
+          "type": "session_removed"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:17.997Z",
+        "requestId": "1164593.246",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "pty": {
+            "backend": "native"
+          },
+          "revision": 16,
+          "session": {
+            "createRequestId": "62f061de-8132-49a9-82dc-18bdcaef9951",
+            "directory": "lazycoding",
+            "id": 6,
+            "label": "离线补齐",
+            "labelSource": "manual",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 16,
+            "status": "online"
+          },
+          "sessionId": 6,
+          "shell": {
+            "dialect": "posix"
+          },
+          "size": {
+            "cols": 101,
+            "rows": 17
+          },
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:18.319Z",
+        "requestId": "1164593.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 18,
+          "sessionId": 6,
+          "type": "session_removed"
+        }
+      }
+    ],
+    "localTab2": [
+      {
+        "at": "2026-12-30T08:16:16.069Z",
+        "requestId": "1164634.38",
+        "message": {
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:16.089Z",
+        "requestId": "1164634.42",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "pty": {
+            "backend": "native"
+          },
+          "revision": 2,
+          "session": {
+            "createRequestId": "1798618566936-8c410",
+            "directory": "lazycoding",
+            "id": 1,
+            "label": "本机终端",
+            "labelSource": "manual",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 2,
+            "status": "online"
+          },
+          "sessionId": 1,
+          "shell": {
+            "dialect": "posix"
+          },
+          "size": {
+            "cols": 89,
+            "rows": 24
+          },
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:16.109Z",
+        "requestId": "1164634.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 12,
+          "sessions": [
+            {
+              "createRequestId": "1798618566936-8c410",
+              "directory": "lazycoding",
+              "id": 1,
+              "label": "本机终端",
+              "labelSource": "manual",
+              "projectPath": "/home/lihy/code/rust/lazycoding",
+              "revision": 2,
+              "status": "online"
+            }
+          ],
+          "type": "session_snapshot"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:16.787Z",
+        "requestId": "1164634.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 13,
+          "session": {
+            "createRequestId": "b945e55e-98dd-4c28-92f7-28dc4b403e22",
+            "directory": "lazycoding",
+            "id": 5,
+            "label": "终端 #5",
+            "labelSource": "auto",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 13,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:17.226Z",
+        "requestId": "1164634.38",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 14,
+          "session": {
+            "createRequestId": "b945e55e-98dd-4c28-92f7-28dc4b403e22",
+            "directory": "lazycoding",
+            "id": 5,
+            "label": "手机终端",
+            "labelSource": "manual",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 14,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:18.169Z",
+        "requestId": "1164634.71",
+        "message": {
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:18.213Z",
+        "requestId": "1164634.71",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 17,
+          "sessions": [
+            {
+              "createRequestId": "1798618566936-8c410",
+              "directory": "lazycoding",
+              "id": 1,
+              "label": "本机终端",
+              "labelSource": "manual",
+              "projectPath": "/home/lihy/code/rust/lazycoding",
+              "revision": 2,
+              "status": "online"
+            },
+            {
+              "createRequestId": "62f061de-8132-49a9-82dc-18bdcaef9951",
+              "directory": "lazycoding",
+              "id": 6,
+              "label": "离线补齐",
+              "labelSource": "manual",
+              "projectPath": "/home/lihy/code/rust/lazycoding",
+              "revision": 16,
+              "status": "online"
+            }
+          ],
+          "type": "session_snapshot"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:18.316Z",
+        "requestId": "1164634.71",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 18,
+          "sessionId": 6,
+          "type": "session_removed"
+        }
+      }
+    ],
+    "remote": [
+      {
+        "at": "2026-12-30T08:16:16.666Z",
+        "requestId": "1166259.41",
+        "message": {
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:16.682Z",
+        "requestId": "1166259.43",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "pty": {
+            "backend": "native"
+          },
+          "revision": 2,
+          "session": {
+            "createRequestId": "1798618566936-8c410",
+            "directory": "lazycoding",
+            "id": 1,
+            "label": "本机终端",
+            "labelSource": "manual",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 2,
+            "status": "online"
+          },
+          "sessionId": 1,
+          "shell": {
+            "dialect": "posix"
+          },
+          "size": {
+            "cols": 89,
+            "rows": 24
+          },
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:16.701Z",
+        "requestId": "1166259.41",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 12,
+          "sessions": [
+            {
+              "createRequestId": "1798618566936-8c410",
+              "directory": "lazycoding",
+              "id": 1,
+              "label": "本机终端",
+              "labelSource": "manual",
+              "projectPath": "/home/lihy/code/rust/lazycoding",
+              "revision": 2,
+              "status": "online"
+            }
+          ],
+          "type": "session_snapshot"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:16.741Z",
+        "requestId": "1166259.41",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 12,
+          "sessions": [
+            {
+              "createRequestId": "1798618566936-8c410",
+              "directory": "lazycoding",
+              "id": 1,
+              "label": "本机终端",
+              "labelSource": "manual",
+              "projectPath": "/home/lihy/code/rust/lazycoding",
+              "revision": 2,
+              "status": "online"
+            }
+          ],
+          "type": "session_snapshot"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:16.788Z",
+        "requestId": "1166259.45",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "pty": {
+            "backend": "native"
+          },
+          "revision": 13,
+          "session": {
+            "createRequestId": "b945e55e-98dd-4c28-92f7-28dc4b403e22",
+            "directory": "lazycoding",
+            "id": 5,
+            "label": "终端 #5",
+            "labelSource": "auto",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 13,
+            "status": "online"
+          },
+          "sessionId": 5,
+          "shell": {
+            "dialect": "posix"
+          },
+          "size": {
+            "cols": 100,
+            "rows": 32
+          },
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:16.790Z",
+        "requestId": "1166259.41",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 13,
+          "session": {
+            "createRequestId": "b945e55e-98dd-4c28-92f7-28dc4b403e22",
+            "directory": "lazycoding",
+            "id": 5,
+            "label": "终端 #5",
+            "labelSource": "auto",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 13,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:16.812Z",
+        "requestId": "1166259.47",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "pty": {
+            "backend": "native"
+          },
+          "revision": 13,
+          "session": {
+            "createRequestId": "b945e55e-98dd-4c28-92f7-28dc4b403e22",
+            "directory": "lazycoding",
+            "id": 5,
+            "label": "终端 #5",
+            "labelSource": "auto",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 13,
+            "status": "online"
+          },
+          "sessionId": 5,
+          "shell": {
+            "dialect": "posix"
+          },
+          "size": {
+            "cols": 101,
+            "rows": 17
+          },
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:17.224Z",
+        "requestId": "1166259.41",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 14,
+          "session": {
+            "createRequestId": "b945e55e-98dd-4c28-92f7-28dc4b403e22",
+            "directory": "lazycoding",
+            "id": 5,
+            "label": "手机终端",
+            "labelSource": "manual",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 14,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:17.747Z",
+        "requestId": "1166259.48",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "pty": {
+            "backend": "native"
+          },
+          "revision": 15,
+          "session": {
+            "createRequestId": "62f061de-8132-49a9-82dc-18bdcaef9951",
+            "directory": "lazycoding",
+            "id": 6,
+            "label": "终端 #6",
+            "labelSource": "auto",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 15,
+            "status": "online"
+          },
+          "sessionId": 6,
+          "shell": {
+            "dialect": "posix"
+          },
+          "size": {
+            "cols": 100,
+            "rows": 32
+          },
+          "type": "ready"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:17.747Z",
+        "requestId": "1166259.41",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 15,
+          "session": {
+            "createRequestId": "62f061de-8132-49a9-82dc-18bdcaef9951",
+            "directory": "lazycoding",
+            "id": 6,
+            "label": "终端 #6",
+            "labelSource": "auto",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 15,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:17.960Z",
+        "requestId": "1166259.41",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 16,
+          "session": {
+            "createRequestId": "62f061de-8132-49a9-82dc-18bdcaef9951",
+            "directory": "lazycoding",
+            "id": 6,
+            "label": "离线补齐",
+            "labelSource": "manual",
+            "projectPath": "/home/lihy/code/rust/lazycoding",
+            "revision": 16,
+            "status": "online"
+          },
+          "type": "session_upsert"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:17.988Z",
+        "requestId": "1166259.41",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 17,
+          "sessionId": 5,
+          "type": "session_removed"
+        }
+      },
+      {
+        "at": "2026-12-30T08:16:18.319Z",
+        "requestId": "1166259.41",
+        "message": {
+          "epoch": "0238a26ebc003cb3",
+          "revision": 18,
+          "sessionId": 6,
+          "type": "session_removed"
+        }
+      }
+    ],
+    "tab2WebSocketLifecycle": [
+      {
+        "method": "Network.webSocketCreated",
+        "at": "2026-12-30T08:16:16.064Z",
+        "url": "ws://127.0.0.1:46381/ws/events",
+        "requestId": "1164634.38"
+      },
+      {
+        "method": "Network.webSocketCreated",
+        "at": "2026-12-30T08:16:16.065Z",
+        "url": "ws://127.0.0.1:46381/ws",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketWillSendHandshakeRequest",
+        "at": "2026-12-30T08:16:16.066Z",
+        "requestId": "1164634.38"
+      },
+      {
+        "method": "Network.webSocketHandshakeResponseReceived",
+        "at": "2026-12-30T08:16:16.067Z",
+        "requestId": "1164634.38"
+      },
+      {
+        "method": "Network.webSocketFrameSent",
+        "at": "2026-12-30T08:16:16.067Z",
+        "requestId": "1164634.38"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.069Z",
+        "requestId": "1164634.38"
+      },
+      {
+        "method": "Network.webSocketWillSendHandshakeRequest",
+        "at": "2026-12-30T08:16:16.074Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketHandshakeResponseReceived",
+        "at": "2026-12-30T08:16:16.075Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameSent",
+        "at": "2026-12-30T08:16:16.075Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.089Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameSent",
+        "at": "2026-12-30T08:16:16.089Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.091Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.091Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.092Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.092Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.092Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.092Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.092Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.092Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.092Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.092Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.092Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.092Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.092Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.092Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.092Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.093Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.094Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.095Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.095Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.095Z",
+        "requestId": "1164634.42"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.109Z",
+        "requestId": "1164634.38"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:16.787Z",
+        "requestId": "1164634.38"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:17.226Z",
+        "requestId": "1164634.38"
+      },
+      {
+        "method": "Network.webSocketClosed",
+        "at": "2026-12-30T08:16:17.330Z",
+        "requestId": "1164634.38"
+      },
+      {
+        "method": "Network.webSocketCreated",
+        "at": "2026-12-30T08:16:18.115Z",
+        "url": "ws://127.0.0.1:46381/ws/events",
+        "requestId": "1164634.71"
+      },
+      {
+        "method": "Network.webSocketWillSendHandshakeRequest",
+        "at": "2026-12-30T08:16:18.119Z",
+        "requestId": "1164634.71"
+      },
+      {
+        "method": "Network.webSocketHandshakeResponseReceived",
+        "at": "2026-12-30T08:16:18.169Z",
+        "requestId": "1164634.71"
+      },
+      {
+        "method": "Network.webSocketFrameSent",
+        "at": "2026-12-30T08:16:18.169Z",
+        "requestId": "1164634.71"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:18.169Z",
+        "requestId": "1164634.71"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:18.213Z",
+        "requestId": "1164634.71"
+      },
+      {
+        "method": "Network.webSocketFrameReceived",
+        "at": "2026-12-30T08:16:18.316Z",
+        "requestId": "1164634.71"
+      }
+    ]
+  },
+  "snapshots": {
+    "initial": {
+      "epoch": "0238a26ebc003cb3",
+      "projects": [
+        {
+          "active": true,
+          "name": "lazycoding",
+          "path": "/home/lihy/code/rust/lazycoding"
+        }
+      ],
+      "revision": 12,
+      "sessions": [
+        {
+          "createRequestId": "1798618566936-8c410",
+          "directory": "lazycoding",
+          "id": 1,
+          "label": "本机终端",
+          "labelSource": "manual",
+          "projectPath": "/home/lihy/code/rust/lazycoding",
+          "revision": 2,
+          "status": "online"
+        }
+      ]
+    },
+    "afterRemoteCreate": {
+      "epoch": "0238a26ebc003cb3",
+      "projects": [
+        {
+          "active": true,
+          "name": "lazycoding",
+          "path": "/home/lihy/code/rust/lazycoding"
+        }
+      ],
+      "revision": 13,
+      "sessions": [
+        {
+          "createRequestId": "1798618566936-8c410",
+          "directory": "lazycoding",
+          "id": 1,
+          "label": "本机终端",
+          "labelSource": "manual",
+          "projectPath": "/home/lihy/code/rust/lazycoding",
+          "revision": 2,
+          "status": "online"
+        },
+        {
+          "createRequestId": "b945e55e-98dd-4c28-92f7-28dc4b403e22",
+          "directory": "lazycoding",
+          "id": 5,
+          "label": "终端 #5",
+          "labelSource": "auto",
+          "projectPath": "/home/lihy/code/rust/lazycoding",
+          "revision": 13,
+          "status": "online"
+        }
+      ]
+    },
+    "afterRename": {
+      "epoch": "0238a26ebc003cb3",
+      "projects": [
+        {
+          "active": true,
+          "name": "lazycoding",
+          "path": "/home/lihy/code/rust/lazycoding"
+        }
+      ],
+      "revision": 14,
+      "sessions": [
+        {
+          "createRequestId": "1798618566936-8c410",
+          "directory": "lazycoding",
+          "id": 1,
+          "label": "本机终端",
+          "labelSource": "manual",
+          "projectPath": "/home/lihy/code/rust/lazycoding",
+          "revision": 2,
+          "status": "online"
+        },
+        {
+          "createRequestId": "b945e55e-98dd-4c28-92f7-28dc4b403e22",
+          "directory": "lazycoding",
+          "id": 5,
+          "label": "手机终端",
+          "labelSource": "manual",
+          "projectPath": "/home/lihy/code/rust/lazycoding",
+          "revision": 14,
+          "status": "online"
+        }
+      ]
+    },
+    "afterReconnect": {
+      "epoch": "0238a26ebc003cb3",
+      "projects": [
+        {
+          "active": true,
+          "name": "lazycoding",
+          "path": "/home/lihy/code/rust/lazycoding"
+        }
+      ],
+      "revision": 17,
+      "sessions": [
+        {
+          "createRequestId": "1798618566936-8c410",
+          "directory": "lazycoding",
+          "id": 1,
+          "label": "本机终端",
+          "labelSource": "manual",
+          "projectPath": "/home/lihy/code/rust/lazycoding",
+          "revision": 2,
+          "status": "online"
+        },
+        {
+          "createRequestId": "62f061de-8132-49a9-82dc-18bdcaef9951",
+          "directory": "lazycoding",
+          "id": 6,
+          "label": "离线补齐",
+          "labelSource": "manual",
+          "projectPath": "/home/lihy/code/rust/lazycoding",
+          "revision": 16,
+          "status": "online"
+        }
+      ]
+    },
+    "final": {
+      "epoch": "0238a26ebc003cb3",
+      "projects": [
+        {
+          "active": true,
+          "name": "lazycoding",
+          "path": "/home/lihy/code/rust/lazycoding"
+        }
+      ],
+      "revision": 18,
+      "sessions": [
+        {
+          "createRequestId": "1798618566936-8c410",
+          "directory": "lazycoding",
+          "id": 1,
+          "label": "本机终端",
+          "labelSource": "manual",
+          "projectPath": "/home/lihy/code/rust/lazycoding",
+          "revision": 2,
+          "status": "online"
+        }
+      ]
+    }
+  },
+  "checks": {
+    "localTerminalRowRendering": true,
+    "terminalConnectionToasts": {
+      "missing-directory": {
+        "durationMs": 1999.8999999985099,
+        "alertCalls": 0,
+        "dialogs": 0,
+        "maxVisibleToasts": 1,
+        "focusStayedInTerminal": true,
+        "terminalInputDelivered": true
+      },
+      "handshake": {
+        "durationMs": 1999.699999999255,
+        "alertCalls": 0,
+        "dialogs": 0,
+        "maxVisibleToasts": 1,
+        "focusStayedInTerminal": true,
+        "terminalInputDelivered": true
+      },
+      "reselectReconnectedExistingTerminal": true,
+      "sessionMissingToast": true
+    },
+    "keyboardShortcuts": {
+      "focusOrder": [
+        "changes",
+        "terminal",
+        "terminalList",
+        "project"
+      ],
+      "forwardTrace": [
+        "changes",
+        "terminal",
+        "terminalList",
+        "project",
+        "changes"
+      ],
+      "reverseTrace": [
+        "changes",
+        "project",
+        "terminalList",
+        "terminal",
+        "changes"
+      ],
+      "projectSwitchTrace": [
+        {
+          "start": "terminal",
+          "after": "terminal"
+        },
+        {
+          "start": "terminalList",
+          "after": "terminalList"
+        },
+        {
+          "start": "project",
+          "after": "project"
+        },
+        {
+          "start": "changes",
+          "after": "changes"
+        }
+      ],
+      "emptyTerminal": {
+        "forward": [
+          "changes",
+          "terminal(empty)",
+          "terminalList(empty)",
+          "project",
+          "changes"
+        ],
+        "reverse": true
+      },
+      "singleProjectTerminal": [
+        "terminal",
+        "terminalList",
+        "project",
+        "changes"
+      ],
+      "repeatF6": true,
+      "ordinaryArrowReachedInput": true,
+      "imeCommittedOnce": true,
+      "menuFocusRestored": true,
+      "modalFocusTrappedAndRestored": true,
+      "shortcutCount": 24,
+      "conflictReplacement": true,
+      "clearBinding": true,
+      "resetDefaults": true,
+      "ariaUsesSameConfig": true,
+      "inputLeaked": false
+    },
+    "diffFocus": {
+      "focusRegionIndependentFromView": true,
+      "terminalRegionFocusesDiffAnchor": true,
+      "projectSwitchClosesInvalidDiff": true,
+      "monacoInputBlocksShortcut": true
+    },
+    "secondLocalTabReusesServerSession": true,
+    "remoteTerminalRowRendering": true,
+    "phoneCreateVisibleWithoutRefresh": {
+      "selectedTermKey": "local-1",
+      "localTab1Terms": [
+        {
+          "key": "local-1",
+          "label": "本机终端",
+          "ariaLabel": "本机终端，运行中，第 1 个终端"
+        },
+        {
+          "key": "server-session-5",
+          "label": "终端 #5",
+          "ariaLabel": "终端 #5，等待连接，第 2 个终端"
+        }
+      ],
+      "localTab2Terms": [
+        {
+          "key": "local-1",
+          "label": "本机终端",
+          "ariaLabel": "本机终端，运行中，第 1 个终端"
+        },
+        {
+          "key": "server-session-5",
+          "label": "终端 #5",
+          "ariaLabel": "终端 #5，等待连接，第 2 个终端"
+        }
+      ],
+      "remoteOptions": [
+        {
+          "value": "",
+          "label": "选择终端",
+          "disabled": true
+        },
+        {
+          "value": "1",
+          "label": "本机终端",
+          "disabled": false
+        },
+        {
+          "value": "5",
+          "label": "终端 #5",
+          "disabled": false
+        },
+        {
+          "value": "__new",
+          "label": "＋ 新建终端",
+          "disabled": false
+        }
+      ],
+      "sessionId": 5
+    },
+    "duplicateCreateRequestConvergesToSameServerId": {
+      "requestId": "b945e55e-98dd-4c28-92f7-28dc4b403e22",
+      "sessionId": 5
+    },
+    "renameVisibleAcrossTabsAndPhone": true,
+    "reconnectFillsAddsAndRemovals": {
+      "tab2Before": [
+        {
+          "key": "local-1",
+          "label": "本机终端",
+          "ariaLabel": "本机终端，运行中，第 1 个终端"
+        },
+        {
+          "key": "server-session-5",
+          "label": "手机终端",
+          "ariaLabel": "手机终端，等待连接，第 2 个终端"
+        }
+      ],
+      "tab2After": [
+        {
+          "key": "local-1",
+          "label": "本机终端",
+          "ariaLabel": "本机终端，运行中，第 1 个终端"
+        },
+        {
+          "key": "server-session-6",
+          "label": "离线补齐",
+          "ariaLabel": "离线补齐，等待连接，第 2 个终端"
+        }
+      ],
+      "tab1After": [
+        {
+          "key": "local-1",
+          "label": "本机终端",
+          "ariaLabel": "本机终端，运行中，第 1 个终端"
+        },
+        {
+          "key": "server-session-6",
+          "label": "离线补齐",
+          "ariaLabel": "离线补齐，运行中，第 2 个终端"
+        }
+      ],
+      "serverIds": [
+        1,
+        6
+      ]
+    },
+    "endVisibleAcrossAllClients": true,
+    "localSessionConnectionToast": {
+      "retryRecovered": true,
+      "alertCalls": 0,
+      "modalCount": 0
+    },
+    "lifecycleFramesObserved": true
+  },
+  "finishedAt": "2026-12-30T08:16:18.706Z"
+}

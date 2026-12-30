@@ -1,5 +1,6 @@
-export const SHORTCUT_CONFIG_VERSION = 1
-export const SHORTCUTS_STORAGE_KEY = 'myserver.shortcuts.v1'
+export const SHORTCUT_CONFIG_VERSION = 2
+export const SHORTCUTS_STORAGE_KEY = 'myserver.shortcuts.v2'
+export const LEGACY_SHORTCUTS_STORAGE_KEY = 'myserver.shortcuts.v1'
 export const SHORTCUT_SLOTS = [0, 1] as const
 
 export type ShortcutSlotIndex = 0 | 1
@@ -10,7 +11,8 @@ export type ShortcutActionId =
   | 'project.next'
   | 'terminal.new'
   | 'terminal.close'
-  | 'focus.toggle'
+  | 'focus.next'
+  | 'focus.previous'
   | 'terminal.moveUp'
   | 'terminal.moveDown'
   | 'change.previous'
@@ -123,11 +125,18 @@ export const SHORTCUT_ACTIONS: readonly ShortcutActionDefinition[] = [
     repeatable: false,
   },
   {
-    id: 'focus.toggle',
+    id: 'focus.next',
     group: 'workspace',
-    label: '切换聚焦',
-    description: '在当前终端与上一个工作区焦点之间切换',
-    repeatable: false,
+    label: '下一个焦点区域',
+    description: '按“更改 → 终端 → 终端列表 → 项目”循环移动焦点',
+    repeatable: true,
+  },
+  {
+    id: 'focus.previous',
+    group: 'workspace',
+    label: '上一个焦点区域',
+    description: '按“项目 → 终端列表 → 终端 → 更改”反向循环移动焦点',
+    repeatable: true,
   },
   {
     id: 'change.previous',
@@ -252,6 +261,21 @@ const LEGACY_TERMINAL_SWITCH_DEFAULTS: Partial<Record<ShortcutActionId, Shortcut
   ],
 }
 
+const LEGACY_FOCUS_TOGGLE_DEFAULT: ShortcutSlots = [
+  chord('KeyF', 'F', { ctrl: true }),
+  null,
+]
+
+function slotsEqual(left: ShortcutSlots, right: ShortcutSlots): boolean {
+  return (left[0] === null && right[0] === null || chordsEqual(left[0], right[0]))
+    && (left[1] === null && right[1] === null || chordsEqual(left[1], right[1]))
+}
+
+function normalizedSlots(value: unknown): ShortcutSlots | null {
+  if (!Array.isArray(value) || value.length !== 2) return null
+  return [normalizeStoredChord(value[0]), normalizeStoredChord(value[1])]
+}
+
 export function createDefaultShortcutConfig(): ShortcutConfig {
   return {
     version: SHORTCUT_CONFIG_VERSION,
@@ -288,8 +312,12 @@ export function createDefaultShortcutConfig(): ShortcutConfig {
         chord('ArrowDown', '↓', { alt: true, shift: true }),
         null,
       ],
-      'focus.toggle': [
-        chord('KeyF', 'F', { ctrl: true }),
+      'focus.next': [
+        chord('F6', 'F6'),
+        null,
+      ],
+      'focus.previous': [
+        chord('F6', 'F6', { shift: true }),
         null,
       ],
       'change.previous': [null, null],
@@ -343,8 +371,9 @@ export function captureShortcutChord(event: ShortcutKeyboardInput): ShortcutCapt
   if (isModifierKeyCode(code, event.key)) return { kind: 'modifier' }
   if (!code) return { kind: 'invalid', reason: '无法识别这个按键，请换一个组合键。' }
   const primaryModifier = event.ctrlKey === true || event.altKey === true || event.metaKey === true
-  if (!primaryModifier) {
-    return { kind: 'invalid', reason: '组合键至少需要 Ctrl、Alt 或 Meta。' }
+  const standaloneFunctionKey = /^F([1-9]|1[0-9]|2[0-4])$/.test(code)
+  if (!primaryModifier && !standaloneFunctionKey) {
+    return { kind: 'invalid', reason: '组合键至少需要 Ctrl、Alt 或 Meta；F1–F24 可直接使用。' }
   }
   return {
     kind: 'chord',
@@ -503,7 +532,8 @@ function normalizeStoredChord(value: unknown): KeyChord | null {
   const alt = value.alt === true
   const shift = value.shift === true
   const meta = value.meta === true
-  if (!ctrl && !alt && !meta) return null
+  const standaloneFunctionKey = /^F([1-9]|1[0-9]|2[0-4])$/.test(code)
+  if (!ctrl && !alt && !meta && !standaloneFunctionKey) return null
   const rawLabel = typeof value.label === 'string' ? value.label.trim() : ''
   return {
     code,
@@ -517,20 +547,36 @@ function normalizeStoredChord(value: unknown): KeyChord | null {
 
 export function normalizeStoredShortcutConfig(value: unknown): ShortcutConfig {
   const defaults = createDefaultShortcutConfig()
-  if (!isRecord(value)
-    || value.version !== SHORTCUT_CONFIG_VERSION
-    || !isRecord(value.actions)) {
-    return defaults
-  }
+  if (!isRecord(value) || !isRecord(value.actions)) return defaults
+  const sourceVersion = value.version
+  if (sourceVersion !== 1 && sourceVersion !== SHORTCUT_CONFIG_VERSION) return defaults
+  const storedActions = value.actions as Record<string, unknown>
+
+  const legacyFocusToggle = sourceVersion === 1
+    ? normalizedSlots(storedActions['focus.toggle'])
+    : null
+  const migratedFocusNext = legacyFocusToggle
+    && !slotsEqual(legacyFocusToggle, LEGACY_FOCUS_TOGGLE_DEFAULT)
+    ? legacyFocusToggle
+    : null
 
   const actions = {} as ShortcutBindings
   for (const action of SHORTCUT_ACTIONS) {
-    const stored = value.actions[action.id]
-    let slots = Array.isArray(stored) && stored.length === 2
-      ? [normalizeStoredChord(stored[0]), normalizeStoredChord(stored[1])] as ShortcutSlots
-      : defaults.actions[action.id].map(slot => slot ? { ...slot } : null) as ShortcutSlots
+    const stored = storedActions[action.id]
+    let slots: ShortcutSlots
+    if (action.id === 'focus.next' && sourceVersion === 1) {
+      slots = migratedFocusNext
+        ? migratedFocusNext.map(slot => slot ? { ...slot } : null) as ShortcutSlots
+        : defaults.actions[action.id].map(slot => slot ? { ...slot } : null) as ShortcutSlots
+    } else {
+      slots = normalizedSlots(stored)
+        ?? defaults.actions[action.id].map(slot => slot ? { ...slot } : null) as ShortcutSlots
+    }
     const legacy = LEGACY_TERMINAL_SWITCH_DEFAULTS[action.id]
-    if (legacy && chordsEqual(slots[0], legacy[0]) && chordsEqual(slots[1], legacy[1])) {
+    if (sourceVersion === 1
+      && legacy
+      && chordsEqual(slots[0], legacy[0])
+      && chordsEqual(slots[1], legacy[1])) {
       slots = defaults.actions[action.id].map(slot => slot ? { ...slot } : null) as ShortcutSlots
     }
     actions[action.id] = slots

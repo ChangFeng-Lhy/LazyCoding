@@ -116,6 +116,7 @@ import {
   type MergeableLocalTerm,
 } from './localSessionMerge'
 import {
+  LEGACY_SHORTCUTS_STORAGE_KEY,
   SHORTCUT_ACTIONS,
   SHORTCUT_SLOTS,
   SHORTCUTS_STORAGE_KEY,
@@ -139,6 +140,14 @@ import {
   type ShortcutActionId,
 } from './shortcuts'
 import { adjacentIndex, nextTermKeyAfterRemoval } from './terminalShortcutActions'
+import { WorkspaceController } from './workspaceController'
+import {
+  createInitialWorkspaceState,
+  type FocusRegion,
+  type WorkspaceDiffSelection,
+  type WorkspaceEntities,
+  type WorkspaceFocusTarget,
+} from './workspaceModel'
 
 type SavedProject = { path: string; name: string; terms?: PersistedTermTitle[] }
 type Project = {
@@ -187,13 +196,8 @@ type Term = {
   windowsPty?: WindowsPtyInfo
   shellDialect?: string
 }
-type Selection = {
-  key: string
-  file: GitFile
-  commitHash?: string
-  commitTitle?: string
-  commitSubtitle?: string
-}
+type Selection = WorkspaceDiffSelection
+
 type RequestRecord = { seq: number; controller: AbortController }
 type RemoteServiceInfo = {
   lanEnabled: boolean
@@ -240,12 +244,6 @@ type ShortcutConflictPrompt = ShortcutTarget & {
   chord: KeyChord
   conflict: ShortcutBindingRef
 }
-type WorkspaceFocusSnapshot = {
-  element: HTMLElement
-  view: 'terminal' | 'diff'
-}
-type ShortcutFocusLocation = 'terminal-host' | 'terminal-list' | 'other'
-
 const TOKEN_KEY = 'myserver.session-token'
 const PUBLIC_REMOTE_PORT = 3397
 const TERMINAL_CONNECTION_FAILURE = '终端连接失败'
@@ -294,7 +292,14 @@ function readFlatChanges() {
 }
 
 function readShortcutConfig() {
-  return parseShortcutConfig(localStorage.getItem(SHORTCUTS_STORAGE_KEY))
+  const stored = localStorage.getItem(SHORTCUTS_STORAGE_KEY)
+  if (stored !== null) return parseShortcutConfig(stored)
+  const legacy = localStorage.getItem(LEGACY_SHORTCUTS_STORAGE_KEY)
+  if (legacy === null) return parseShortcutConfig(null)
+  const migrated = parseShortcutConfig(legacy)
+  localStorage.setItem(SHORTCUTS_STORAGE_KEY, serializeShortcutConfig(migrated))
+  localStorage.removeItem(LEGACY_SHORTCUTS_STORAGE_KEY)
+  return migrated
 }
 
 function readGlassTransparency() {
@@ -387,7 +392,6 @@ const publicAddressDraft = ref('')
 const publicConfigDirty = ref(false)
 const publicSwitching = ref(false)
 const publicAccessError = ref('')
-const settingsView = ref<SettingsView>('settings')
 const selectedRemoteUrl = ref('')
 const remoteQrDataUrl = ref('')
 const remoteQrError = ref('')
@@ -395,6 +399,7 @@ const remoteCopyState = ref<'idle' | 'copied' | 'failed'>('idle')
 const firewallCopyState = ref<'idle' | 'copied' | 'failed'>('idle')
 const settingsButton = ref<HTMLButtonElement | null>(null)
 const settingsModal = ref<HTMLElement | null>(null)
+const diffPanel = ref<InstanceType<typeof DiffPanel> | null>(null)
 const settingsBackButton = ref<HTMLButtonElement | null>(null)
 const showQrButton = ref<HTMLButtonElement | null>(null)
 const shortcutManagerButton = ref<HTMLButtonElement | null>(null)
@@ -412,11 +417,6 @@ const projectTabsElement = ref<HTMLDivElement | null>(null)
 const historyFilters = ref<Record<string, HistoryFilter>>(readHistoryFilters(savedProjects.map(project => project.path)))
 const emptyRefs: GitRefs = { local: [], remote: [], tags: [] }
 const savedActivePath = localStorage.getItem(ACTIVE_PATH_KEY) ?? ''
-const activePath = ref(
-  projects.value.some(project => project.path === savedActivePath)
-    ? savedActivePath
-    : projects.value[0]?.path ?? '',
-)
 const terms = ref<Record<string, Term[]>>(Object.fromEntries(savedProjects.map(project => [
   project.path,
   (project.terms ?? []).map((term, index) => {
@@ -435,8 +435,49 @@ const terms = ref<Record<string, Term[]>>(Object.fromEntries(savedProjects.map(p
     }
   }),
 ])))
-const activeTerm = ref('')
-const lastTerms = ref<Record<string, string>>({})
+const workspaceFocusElements = new Map<string, HTMLElement>()
+const workspace = new WorkspaceController(
+  createInitialWorkspaceState({
+    projectIds: projects.value.map(project => project.path),
+    terminalIdsByProject: Object.fromEntries(projects.value.map(project => [
+      project.path,
+      (terms.value[project.path] ?? []).map(term => term.key),
+    ])),
+    savedProjectId: savedActivePath,
+  }),
+  workspaceEntities,
+  {
+    focusTarget: target => focusWorkspaceTarget(target),
+    connectTerminal: (path, key) => {
+      const term = (terms.value[path] ?? []).find(item => item.key === key)
+      if (term) connect(term)
+    },
+    fitTerminal: (path, key) => {
+      fitTerminal((terms.value[path] ?? []).find(item => item.key === key))
+    },
+    revealProject: path => revealProjectTab(path),
+    revealTerminal: (_path, key) => revealTermItem(key),
+  },
+)
+const activePath = computed(() => workspace.state.value.currentProjectId)
+const activeTerm = computed(() => {
+  const path = activePath.value
+  const list = terms.value[path] ?? []
+  const stored = workspace.state.value.currentTerminalByProject[path] ?? ''
+  return list.some(term => term.key === stored) ? stored : list[0]?.key ?? ''
+})
+const mainView = computed(() => workspace.state.value.currentView)
+const selection = computed(() => workspace.state.value.diffSelection)
+const settings = computed(() => {
+  const kind = workspace.state.value.overlay?.kind
+  return kind === 'settings' || kind === 'lan-connect' || kind === 'shortcuts'
+})
+const settingsView = computed<SettingsView>(() => {
+  const kind = workspace.state.value.overlay?.kind
+  if (kind === 'lan-connect') return 'lan-connect'
+  if (kind === 'shortcuts') return 'shortcuts'
+  return 'settings'
+})
 const splitTermKeys = ref<Record<string, string>>({})
 const termMenu = ref<TermMenu | null>(null)
 const renamingTerm = ref<RenameTarget | null>(null)
@@ -448,7 +489,6 @@ const termOrderAnnouncement = ref('')
 const renameInput = ref<HTMLInputElement | null>(null)
 const folderBusy = ref(false)
 const folderError = ref('')
-const settings = ref(false)
 const flatChanges = ref(readFlatChanges())
 const wallpaperUrl = ref('')
 const wallpaperName = ref('')
@@ -462,8 +502,6 @@ const termTitleDisplayLengthDraft = ref(String(termTitleDisplayLength.value))
 const terminalFontSize = ref(readTerminalFontSize())
 const terminalFontSizeDraft = ref(String(terminalFontSize.value))
 
-const mainView = ref<'terminal' | 'diff'>('terminal')
-const selection = ref<Selection | null>(null)
 const diffData = ref<DiffPayload | null>(null)
 const diffLoading = ref(false)
 const diffError = ref('')
@@ -518,7 +556,6 @@ let settingsPollTimer: number | undefined
 let remoteUrlCopiedTimer: number | undefined
 let firewallCommandCopiedTimer: number | undefined
 let shortcutResetTimer: number | undefined
-let lastWorkspaceFocus: WorkspaceFocusSnapshot | null = null
 const endingTermKeys = new Set<string>()
 const gitRequests = new Map<string, RequestRecord>()
 const timelineRequests = new Map<string, RequestRecord>()
@@ -540,6 +577,18 @@ const projectSwitchAriaShortcuts = computed(() => toAriaKeyshortcuts([
   ...shortcutConfig.value.actions['project.previous'],
   ...shortcutConfig.value.actions['project.next'],
 ]))
+const focusNavigationAriaShortcuts = computed(() => toAriaKeyshortcuts([
+  ...shortcutConfig.value.actions['focus.next'],
+  ...shortcutConfig.value.actions['focus.previous'],
+]))
+const projectTabAriaShortcuts = computed(() => [
+  projectSwitchAriaShortcuts.value,
+  focusNavigationAriaShortcuts.value,
+].filter(Boolean).join(' '))
+const terminalItemAriaShortcuts = computed(() => [
+  terminalSwitchAriaShortcuts.value,
+  focusNavigationAriaShortcuts.value,
+].filter(Boolean).join(' '))
 const glassStyle = computed(() => glassVariables(wallpaperTransparency.value, wallpaperBlur.value))
 const terminalFontStyle = computed(() => ({
   '--terminal-list-font-size': `${terminalListFontSize(terminalFontSize.value)}px`,
@@ -1354,7 +1403,7 @@ async function reconcileSelection(mutation?: GitFileMutation) {
   const target = mutation && current.key === selectionKey(mutation.file) ? mutation : undefined
   const exists = resolveWorktreeSelection(worktreeFiles(project.staged, project.files), current.file, target)
   if (!exists) {
-    if (target) selection.value = null
+    if (target) workspace.dispatch({ type: 'view/clearDiffSelection' })
     if (diffOpen) {
       diffRequest += 1
       diffData.value = null
@@ -1364,7 +1413,10 @@ async function reconcileSelection(mutation?: GitFileMutation) {
     }
     return
   }
-  selection.value = { ...current, key: selectionKey(exists), file: exists }
+  workspace.dispatch({
+    type: 'view/updateDiffSelection',
+    selection: { ...current, key: selectionKey(exists), file: exists },
+  })
   if (diffOpen) await loadWorktreeDiff(exists)
 }
 
@@ -1464,7 +1516,6 @@ async function loadWorktreeDiff(file: GitFile) {
   diffLoading.value = true
   diffError.value = ''
   diffData.value = null
-  mainView.value = 'diff'
   try {
     const scope = file.staged ? 'staged' : 'unstaged'
     const params = new URLSearchParams({ path: project.path, file: file.path, scope })
@@ -1483,8 +1534,17 @@ async function loadWorktreeDiff(file: GitFile) {
 }
 
 async function selectWorktreeFile(file: GitFile) {
+  const project = activeGitProject.value
+  if (!project) return
   const normalized = { ...file, staged: !!file.staged }
-  selection.value = { key: selectionKey(normalized), file: normalized }
+  workspace.dispatch({
+    type: 'view/openDiff',
+    selection: {
+      projectId: project.path,
+      key: selectionKey(normalized),
+      file: normalized,
+    },
+  })
   await loadWorktreeDiff(normalized)
 }
 
@@ -1508,18 +1568,21 @@ async function selectCommitFile(commit: TimelineCommit, file: CommitFile) {
     staged: false,
     origPath: file.oldPath ?? null,
   }
-  selection.value = {
-    key: `commit:${commit.hash}:${file.path}`,
-    file: normalized,
-    commitHash: commit.hash,
-    commitTitle: `${commit.short} · ${commit.subject}`,
-    commitSubtitle: `${commit.author} · ${commit.date}`,
-  }
+  workspace.dispatch({
+    type: 'view/openDiff',
+    selection: {
+      projectId: project.path,
+      key: `commit:${commit.hash}:${file.path}`,
+      file: normalized,
+      commitHash: commit.hash,
+      commitTitle: `${commit.short} · ${commit.subject}`,
+      commitSubtitle: `${commit.author} · ${commit.date}`,
+    },
+  })
   const request = ++diffRequest
   diffLoading.value = true
   diffError.value = ''
   diffData.value = null
-  mainView.value = 'diff'
   try {
     const params = new URLSearchParams({ path: project.path, file: file.path, hash: commit.hash })
     if (file.oldPath) params.set('oldPath', file.oldPath)
@@ -1549,7 +1612,16 @@ function retryDiff() {
 }
 
 function closeDiff() {
-  mainView.value = 'terminal'
+  workspace.dispatch({ type: 'view/closeDiff' })
+}
+
+function showTerminalView() {
+  workspace.dispatch({ type: 'view/closeDiff' })
+}
+
+function showDiffView() {
+  const current = selection.value
+  if (current) workspace.dispatch({ type: 'view/openDiff', selection: current })
 }
 
 function abortCommitRequests() {
@@ -1564,12 +1636,17 @@ function abortProjectRequests(path: string) {
   timelineRequests.delete(path)
 }
 
+function selectProject(path: string, cause: 'pointer' | 'shortcut' | 'open' | 'restore' = 'pointer') {
+  if (!path) return
+  workspace.dispatch({ type: 'project/select', projectId: path, cause })
+}
+
 function addProject(path: string) {
   if (!path) return
   const existing = projects.value.find(project => project.path === path)
   if (existing) {
     ensureHistoryFilter(existing.path)
-    activePath.value = existing.path
+    selectProject(existing.path, 'open')
     void refreshGit(existing, false)
     return
   }
@@ -1578,8 +1655,7 @@ function addProject(path: string) {
   projects.value.push(project)
   ensureHistoryFilter(path)
   terms.value[path] = []
-  activePath.value = path
-  lastTerms.value[path] = ''
+  selectProject(path, 'open')
   save()
   void refreshGit(project, false)
   void newTerm()
@@ -1593,11 +1669,13 @@ function closeProject(path: string) {
   if (renamingTerm.value?.path === path) cancelRename()
   projects.value = projects.value.filter(project => project.path !== path)
   delete terms.value[path]
-  if (activePath.value === path) {
-    activePath.value = projects.value[0]?.path ?? ''
-    selection.value = null
+  workspace.dispatch({
+    type: 'project/removed',
+    projectId: path,
+    remainingProjectIds: projects.value.map(project => project.path),
+  })
+  if (selection.value) {
     diffData.value = null
-    mainView.value = 'terminal'
   }
   save()
 }
@@ -2053,28 +2131,42 @@ function onShortcutViewClickCapture(event: MouseEvent) {
 
 function closeSettings() {
   resetShortcutInteractionState()
-  settings.value = false
-  void nextTick(() => settingsButton.value?.focus())
+  workspace.dispatch({ type: 'overlay/close' })
+}
+
+function scrollSettingsToTop() {
+  void nextTick(() => settingsModal.value?.scrollTo({ top: 0 }))
 }
 
 function openSettings() {
   terminalFontSizeDraft.value = String(terminalFontSize.value)
   termTitleDisplayLengthDraft.value = String(termTitleDisplayLength.value)
   resetShortcutInteractionState()
-  settingsView.value = 'settings'
   clearRemoteCopyFeedback()
-  settings.value = true
+  workspace.dispatch({
+    type: 'overlay/open',
+    kind: 'settings',
+    targetKey: 'overlay:settings-close',
+    returnTarget: {
+      key: 'overlay:trigger-settings',
+      region: 'overlay',
+      kind: 'overlay',
+    },
+  })
+  scrollSettingsToTop()
   void loadRemoteServiceInfo()
   void loadPublicAccessInfo()
   void loadLocalShells()
 }
 
-async function openShortcutSettings() {
+function openShortcutSettings() {
   resetShortcutInteractionState()
-  settingsView.value = 'shortcuts'
-  await nextTick()
-  settingsModal.value?.scrollTo({ top: 0 })
-  settingsBackButton.value?.focus()
+  workspace.dispatch({
+    type: 'overlay/change',
+    kind: 'shortcuts',
+    targetKey: 'overlay:active-back',
+  })
+  scrollSettingsToTop()
 }
 
 async function loadLocalShells() {
@@ -2163,6 +2255,7 @@ watch(
   shortcutConfig,
   config => {
     localStorage.setItem(SHORTCUTS_STORAGE_KEY, serializeShortcutConfig(config))
+    localStorage.removeItem(LEGACY_SHORTCUTS_STORAGE_KEY)
   },
   { deep: true },
 )
@@ -2171,7 +2264,6 @@ watch(settings, open => {
   stopSettingsPolling()
   if (!open) {
     resetShortcutInteractionState()
-    settingsView.value = 'settings'
     publicConfigDirty.value = false
     clearRemoteCopyFeedback()
     return
@@ -2220,24 +2312,29 @@ watch(
   { immediate: true },
 )
 
-async function openLanConnect() {
+function openLanConnect() {
   if (!activeRemoteAddress.value) return
   clearRemoteCopyFeedback()
-  settingsView.value = 'lan-connect'
-  await nextTick()
-  settingsModal.value?.scrollTo({ top: 0 })
-  settingsBackButton.value?.focus()
+  workspace.dispatch({
+    type: 'overlay/change',
+    kind: 'lan-connect',
+    targetKey: 'overlay:active-back',
+  })
+  scrollSettingsToTop()
 }
 
-async function backToSettings() {
+function backToSettings() {
   const previousView = settingsView.value
   resetShortcutInteractionState()
-  settingsView.value = 'settings'
   clearRemoteCopyFeedback()
-  await nextTick()
-  settingsModal.value?.scrollTo({ top: 0 })
-  if (previousView === 'shortcuts') shortcutManagerButton.value?.focus()
-  else showQrButton.value?.focus()
+  workspace.dispatch({
+    type: 'overlay/change',
+    kind: 'settings',
+    targetKey: previousView === 'shortcuts'
+      ? 'overlay:shortcut-manager'
+      : 'overlay:show-qr',
+  })
+  scrollSettingsToTop()
 }
 
 function selectRemoteUrl(event: Event) {
@@ -2285,7 +2382,13 @@ async function toggleLanAccess() {
       throw new Error(body?.error || `无法更新局域网访问设置（HTTP ${response.status}）`)
     }
     remoteServiceInfo.value = body
-    if (!body.lanEnabled) settingsView.value = 'settings'
+    if (!body.lanEnabled) {
+      workspace.dispatch({
+        type: 'overlay/change',
+        kind: 'settings',
+        targetKey: 'overlay:settings-close',
+      })
+    }
   } catch (error) {
     lanError.value = (error as Error).message || '无法更新局域网访问设置'
   } finally {
@@ -2649,7 +2752,7 @@ function reorderTerm(path: string, key: string, insertion: number) {
   return true
 }
 
-async function moveTermByKeyboard(term: Term, delta: -1 | 1, focusMovedItem = true) {
+async function moveTermByKeyboard(term: Term, delta: -1 | 1) {
   const list = terms.value[term.path] ?? []
   const from = list.findIndex(item => item.key === term.key)
   if (from < 0) return
@@ -2657,12 +2760,8 @@ async function moveTermByKeyboard(term: Term, delta: -1 | 1, focusMovedItem = tr
   if (target < 0 || target >= list.length) return
   if (!reorderTerm(term.path, term.key, delta < 0 ? from - 1 : from + 2)) return
   await nextTick()
-  if (focusMovedItem) {
-    const item = Array.from(document.querySelectorAll<HTMLElement>('.term-item'))
-      .find(element => element.dataset.termKey === term.key)
-    item?.focus()
-  }
   revealTermItem(term.key)
+  await workspace.focusCurrent()
 }
 
 async function onTermListDrop(event: DragEvent) {
@@ -2702,14 +2801,15 @@ function createTerm(path = activePath.value) {
 }
 
 async function newTerm() {
-  if (!activePath.value) return
-  mainView.value = 'terminal'
-  const term = createTerm()
+  const path = activePath.value
+  if (!path) return
+  const term = createTerm(path)
   if (!term) return
-  activeTerm.value = term.key
-  await nextTick()
-  revealTermItem(term.key)
-  connect(term)
+  workspace.dispatch({
+    type: 'terminal/created',
+    projectId: path,
+    terminalId: term.key,
+  })
 }
 
 function setSplitTerm(path: string, key: string) {
@@ -2723,64 +2823,38 @@ function clearSplitTerm(path: string) {
   splitTermKeys.value = next
 }
 
-function activateTerm(term: Term) {
+function activateTerm(term: Term, cause: 'pointer' | 'keyboard' | 'focus' | 'restore' = 'restore') {
   if (term.path !== activePath.value) return
   const splitKey = splitTermKeys.value[term.path]
+  const previous = activeTerm.value
   if (splitKey === term.key) {
-    const previous = activeTerm.value
-    activeTerm.value = term.key
     if (previous && previous !== term.key) setSplitTerm(term.path, previous)
     else clearSplitTerm(term.path)
-    return
   }
-  if (activeTerm.value !== term.key) activeTerm.value = term.key
+  workspace.dispatch({
+    type: 'terminal/select',
+    projectId: term.path,
+    terminalId: term.key,
+    cause,
+  })
 }
 
-async function selectTerm(term: Term) {
-  activateTerm(term)
-  await nextTick()
-  if (term.terminal && term.host) {
-    fitTerminal(term)
-    term.terminal.focus()
-    if (term.status === 'idle' || term.connectionError) connect(term)
-  } else {
-    connect(term)
-  }
+function selectTerm(term: Term, cause: 'pointer' | 'keyboard' | 'focus' = 'pointer') {
+  activateTerm(term, cause)
 }
 
-async function switchShortcutTerminal(direction: -1 | 1) {
-  const list = currentTerms.value
-  if (!list.length) return
-  const current = list.findIndex(term => term.key === activeTerm.value)
-  const index = adjacentIndex(list.length, current, direction)
-  const target = list[index]
-  if (!target) return
-  if (mainView.value !== 'terminal') mainView.value = 'terminal'
-  await selectTerm(target)
+function switchShortcutTerminal(direction: -1 | 1) {
+  workspace.dispatch({ type: 'terminal/step', direction })
 }
 
-async function switchShortcutProject(direction: -1 | 1) {
-  const list = projects.value
-  if (list.length <= 1) return
-  const current = list.findIndex(project => project.path === activePath.value)
-  const target = list[adjacentIndex(list.length, current, direction)]
-  if (!target || target.path === activePath.value) return
-  activePath.value = target.path
-  await nextTick()
-  revealProjectTab(target.path)
-  const term = selectedTerm.value
-  if (term) await selectTerm(term)
-  else focusNewTerminalControl()
+function switchShortcutProject(direction: -1 | 1) {
+  workspace.dispatch({ type: 'project/step', direction })
 }
 
 async function moveSelectedTerm(direction: -1 | 1) {
   const term = selectedTerm.value
   if (!term) return
-  const active = document.activeElement
-  const focusMovedItem = active instanceof Element && !!active.closest('.term-item')
-  const focusTerminalHost = active instanceof Element && !!active.closest('.terminal-host')
-  await moveTermByKeyboard(term, direction, focusMovedItem)
-  if (focusTerminalHost) selectedTerm.value?.terminal?.focus()
+  await moveTermByKeyboard(term, direction)
 }
 
 async function splitTerm(term: Term) {
@@ -2803,8 +2877,8 @@ async function unsplitTerm(path = activePath.value) {
 }
 
 function onTerminalFocus(term: Term) {
-  if (term.path !== activePath.value || activeTerm.value === term.key) return
-  activateTerm(term)
+  if (term.path !== activePath.value) return
+  activateTerm(term, 'focus')
 }
 
 function isTermVisible(term: Term) {
@@ -2968,6 +3042,7 @@ function mountTerminal(term: Term) {
   terminal.onTitleChange(title => applyTerminalTitle(term, title))
   term.terminal = terminal
   term.fit = fit
+  registerWorkspaceFocusElement(`terminal-input:${term.key}`, terminal.textarea ?? null)
   const pendingOutput = term.pendingOutput
   term.pendingOutput = undefined
   if (pendingOutput) for (const chunk of pendingOutput) terminal.write(chunk)
@@ -2978,7 +3053,7 @@ function mountTerminal(term: Term) {
   term.observer.observe(term.host)
   fitTerminal(term)
   term.fitScheduler.cancel()
-  if (activeTerm.value === term.key) terminal.focus()
+  if (shouldFocusTerminalInput(term)) void workspace.focusCurrent()
 }
 
 async function copyTerminalSelection(term: Term) {
@@ -3002,7 +3077,7 @@ async function pasteTerminalClipboard(term: Term) {
     const text = await navigator.clipboard.readText()
     if (term.terminal !== terminal) return false
     terminal.paste(text)
-    terminal.focus()
+    void workspace.focusCurrent()
     return true
   } catch {
     return false
@@ -3065,6 +3140,7 @@ function dispose(term: Term, end: boolean) {
   term.observer?.disconnect()
   term.fitScheduler?.cancel()
   term.fitScheduler = undefined
+  registerWorkspaceFocusElement(`terminal-input:${term.key}`, null)
   term.terminal?.dispose()
   term.terminal = undefined
   term.fit = undefined
@@ -3079,17 +3155,20 @@ function removeTerm(term: Term, end: boolean) {
   if (!list.some(item => item.key === term.key)) return
   if (term.id !== undefined) cancelSessionNameSync(term.id)
   const splitKey = splitTermKeys.value[path]
+  const previousTerminalIds = list.map(item => item.key)
   dispose(term, end)
   term.status = 'ended'
   const remaining = list.filter(item => item.key !== term.key)
-  const nextKey = nextTermKeyAfterRemoval(list, term.key, splitKey)
   terms.value[path] = remaining
   if (splitKey === term.key) clearSplitTerm(path)
-  if (path === activePath.value && activeTerm.value === term.key) {
-    const fallback = remaining.find(item => item.key === nextKey)?.key ?? remaining[0]?.key ?? ''
-    activeTerm.value = fallback
-    if (splitKey && splitKey !== term.key && fallback === splitKey) clearSplitTerm(path)
-  }
+  workspace.dispatch({
+    type: 'terminal/removed',
+    projectId: path,
+    terminalId: term.key,
+    previousTerminalIds,
+    ...(splitKey ? { splitKey } : {}),
+  })
+  if (splitKey && splitKey !== term.key && activeTerm.value === splitKey) clearSplitTerm(path)
   save()
 }
 
@@ -3116,31 +3195,7 @@ async function endTerm(term: Term): Promise<boolean> {
 async function closeSelectedTermByShortcut() {
   const term = selectedTerm.value
   if (!term || endingTermKeys.has(term.key)) return
-  const path = term.path
-  const focusLocation = shortcutFocusLocation()
-  const targetKey = nextTermKeyAfterRemoval(
-    terms.value[path] ?? [],
-    term.key,
-    splitTermKeys.value[path] ?? '',
-  )
-  if (!await endTerm(term)) return
-  if (activePath.value !== path) return
-  await nextTick()
-  if (activeTerm.value && targetKey && activeTerm.value !== targetKey) return
-  const remaining = terms.value[path] ?? []
-  if (focusLocation === 'terminal-host') {
-    const target = remaining.find(item => item.key === targetKey) ?? selectedTerm.value
-    if (target) {
-      mainView.value = 'terminal'
-      await selectTerm(target)
-    } else {
-      focusNewTerminalControl()
-    }
-  } else if (focusLocation === 'terminal-list') {
-    const target = remaining.find(item => item.key === targetKey) ?? selectedTerm.value
-    if (target) focusTermListItem(target.key)
-    else focusNewTerminalControl()
-  }
+  await endTerm(term)
 }
 
 function openTermMenu(event: MouseEvent, term: Term) {
@@ -3154,23 +3209,32 @@ function openTermMenu(event: MouseEvent, term: Term) {
     path: term.path,
     key: term.key,
   }
+  workspace.dispatch({
+    type: 'overlay/open',
+    kind: 'terminal-menu',
+    targetKey: 'overlay:term-menu-first',
+  })
 }
 
-function closeTermMenu() {
+function closeTermMenu(restoreFocus = true) {
+  if (!termMenu.value) return
   termMenu.value = null
+  if (workspace.state.value.overlay?.kind === 'terminal-menu') {
+    workspace.dispatch({ type: 'overlay/close', restoreFocus })
+  }
 }
 
 async function copyMenuTerm() {
   const term = contextTerm.value
-  closeTermMenu()
+  closeTermMenu(false)
   if (!term) return
   await copyTerminalSelection(term)
-  term.terminal?.focus()
+  void workspace.focusCurrent()
 }
 
 async function pasteMenuTerm() {
   const term = contextTerm.value
-  closeTermMenu()
+  closeTermMenu(false)
   if (!term) return
   await pasteTerminalClipboard(term)
 }
@@ -3183,7 +3247,7 @@ function terminateMenuTerm() {
 
 async function splitMenuTerm() {
   const term = contextTerm.value
-  closeTermMenu()
+  closeTermMenu(false)
   if (term) await splitTerm(term)
 }
 
@@ -3195,7 +3259,7 @@ async function unsplitMenuTerm() {
 
 async function renameMenuTerm() {
   const term = contextTerm.value
-  closeTermMenu()
+  closeTermMenu(false)
   if (term) await startRename(term)
 }
 
@@ -3218,7 +3282,7 @@ async function startRename(term: Term) {
   renameInput.value?.select()
 }
 
-function commitRename() {
+function commitRename(restoreFocus = false) {
   const target = renamingTerm.value
   if (!target) return
   const term = (terms.value[target.path] ?? []).find(item => item.key === target.key)
@@ -3230,10 +3294,12 @@ function commitRename() {
     save()
   }
   renamingTerm.value = null
+  if (restoreFocus) void workspace.focusCurrent()
 }
 
-function cancelRename() {
+function cancelRename(restoreFocus = false) {
   renamingTerm.value = null
+  if (restoreFocus) void workspace.focusCurrent()
 }
 
 function setRenameInput(element: unknown) {
@@ -3429,11 +3495,8 @@ watch(activePath, async path => {
   closeTermMenu()
   cancelRename()
   ensureHistoryFilter(path)
-  activeTerm.value = lastTerms.value[path] || (terms.value[path] ?? [])[0]?.key || ''
-  selection.value = null
   diffData.value = null
   diffError.value = ''
-  mainView.value = 'terminal'
   expandedCommits.value = {}
   commitDetails.value = {}
   abortCommitRequests()
@@ -3444,24 +3507,7 @@ watch(activePath, async path => {
   if (project) void refreshGit(project, false)
   await nextTick()
   if (activeTerm.value) revealTermItem(activeTerm.value)
-  const term = selectedTerm.value
-  if (term) {
-    if (term.status === 'idle') connect(term)
-    else fitTerminal(term)
-  }
-  fitTerminal(selectedSplitTerm.value)
-})
-
-watch(activeTerm, async key => {
-  if (activePath.value && key) lastTerms.value[activePath.value] = key
-  await nextTick()
-  if (key) revealTermItem(key)
-  const term = selectedTerm.value
-  if (term) {
-    if (term.status === 'idle') connect(term)
-    fitTerminal(term)
-  }
-  fitTerminal(selectedSplitTerm.value)
+  fitVisibleTerminals()
 })
 
 watch(activeSplitTermKey, async () => {
@@ -3479,6 +3525,112 @@ watch(mainView, async view => {
   fitTerminal(selectedSplitTerm.value)
 })
 
+function workspaceEntities(): WorkspaceEntities {
+  return {
+    projectIds: projects.value.map(project => project.path),
+    terminalIdsByProject: Object.fromEntries(projects.value.map(project => [
+      project.path,
+      (terms.value[project.path] ?? []).map(term => term.key),
+    ])),
+  }
+}
+
+function registerWorkspaceFocusElement(key: string, element: unknown) {
+  if (element instanceof HTMLElement) workspaceFocusElements.set(key, element)
+  else workspaceFocusElements.delete(key)
+}
+
+function setSettingsButton(element: unknown) {
+  settingsButton.value = element instanceof HTMLButtonElement ? element : null
+  registerWorkspaceFocusElement('overlay:trigger-settings', element)
+}
+
+function setSettingsBackButton(element: unknown) {
+  settingsBackButton.value = element instanceof HTMLButtonElement ? element : null
+  registerWorkspaceFocusElement('overlay:active-back', element)
+}
+
+function setSettingsCloseButton(element: unknown) {
+  registerWorkspaceFocusElement('overlay:settings-close', element)
+}
+
+function setSettingsModal(element: unknown) {
+  settingsModal.value = element instanceof HTMLElement ? element : null
+  registerWorkspaceFocusElement('overlay:settings-dialog', element)
+}
+
+function setShortcutManagerButton(element: unknown) {
+  shortcutManagerButton.value = element instanceof HTMLButtonElement ? element : null
+  registerWorkspaceFocusElement('overlay:shortcut-manager', element)
+}
+
+function setShowQrButton(element: unknown) {
+  showQrButton.value = element instanceof HTMLButtonElement ? element : null
+  registerWorkspaceFocusElement('overlay:show-qr', element)
+}
+
+function setTermListElement(element: unknown) {
+  termListElement.value = element instanceof HTMLDivElement ? element : null
+  registerWorkspaceFocusElement('terminal-list:empty', element)
+}
+
+function setTermMenuElement(element: unknown) {
+  registerWorkspaceFocusElement('overlay:term-menu', element)
+}
+
+function setTermMenuFirstItem(element: unknown) {
+  registerWorkspaceFocusElement('overlay:term-menu-first', element)
+}
+
+function focusableModalElements(): HTMLElement[] {
+  const modal = settingsModal.value
+  if (!modal) return []
+  return Array.from(modal.querySelectorAll<HTMLElement>(
+    'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])',
+  )).filter(isFocusableAndVisible)
+}
+
+function onSettingsModalKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Tab') return
+  const elements = focusableModalElements()
+  if (!elements.length) {
+    event.preventDefault()
+    settingsModal.value?.focus()
+    return
+  }
+  const first = elements[0]!
+  const last = elements[elements.length - 1]!
+  const active = document.activeElement
+  if (event.shiftKey && (active === first || !settingsModal.value?.contains(active))) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && (active === last || !settingsModal.value?.contains(active))) {
+    event.preventDefault()
+    first.focus()
+  }
+}
+
+function onTermMenuKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    closeTermMenu()
+    return
+  }
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+  const menu = workspaceFocusElements.get('overlay:term-menu')
+  if (!menu) return
+  const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'))
+  if (!items.length) return
+  event.preventDefault()
+  const current = items.indexOf(document.activeElement as HTMLButtonElement)
+  let next = 0
+  if (event.key === 'ArrowDown') next = (current + 1 + items.length) % items.length
+  else if (event.key === 'ArrowUp') next = (current - 1 + items.length) % items.length
+  else if (event.key === 'End') next = items.length - 1
+  items[next]?.focus()
+}
+
 function isFocusableAndVisible(element: HTMLElement | null): element is HTMLElement {
   return !!element
     && element.isConnected
@@ -3486,83 +3638,118 @@ function isFocusableAndVisible(element: HTMLElement | null): element is HTMLElem
     && element.getClientRects().length > 0
 }
 
-function visibleFocusTarget(selector: string) {
-  return Array.from(document.querySelectorAll<HTMLElement>(selector))
-    .find(element => isFocusableAndVisible(element)) ?? null
+function focusElement(element: HTMLElement | null): boolean {
+  if (!isFocusableAndVisible(element)) return false
+  element.focus({ preventScroll: true })
+  return document.activeElement === element
 }
 
-function focusTermListItem(key: string) {
-  void nextTick(() => {
-    const item = Array.from(document.querySelectorAll<HTMLElement>('.term-item'))
-      .find(element => element.dataset.termKey === key)
-    item?.focus()
-  })
+function registerFocusEvent(event: FocusEvent): HTMLElement | null {
+  const target = event.target
+  if (!(target instanceof HTMLElement)) return null
+  const keyed = target.closest<HTMLElement>('[data-workspace-focus-key]')
+  if (keyed?.dataset.workspaceFocusKey) {
+    registerWorkspaceFocusElement(keyed.dataset.workspaceFocusKey, keyed)
+    return keyed
+  }
+  return null
 }
 
-function focusNewTerminalControl() {
-  const target = visibleFocusTarget('.new-term-row')
-    ?? visibleFocusTarget('.add-term')
-    ?? visibleFocusTarget('.open-button')
-  target?.focus()
+function parseFocusRegion(value: string | undefined): FocusRegion | null {
+  if (value === 'changes' || value === 'terminal' || value === 'terminalList' || value === 'project') {
+    return value
+  }
+  return null
 }
 
-function shortcutFocusLocation(): ShortcutFocusLocation {
-  const active = document.activeElement
-  if (!(active instanceof Element)) return 'other'
-  if (mainView.value === 'terminal' && active.closest('.terminal-host.visible')) return 'terminal-host'
-  if (active.closest('.term-pane')) return 'terminal-list'
-  return 'other'
-}
-
-function recordWorkspaceFocus(target: EventTarget | null = document.activeElement) {
-  if (!(target instanceof HTMLElement)) return
-  if (target.closest('.terminal-host')) return
-  if (settings.value || target.closest('.modal-backdrop, .terminal-context-menu')) return
-  if (!target.closest('.workspace') && !target.closest('.project-tabs')) return
-  lastWorkspaceFocus = { element: target, view: mainView.value }
+function defaultFocusKey(region: FocusRegion): string {
+  if (region === 'project') {
+    return activePath.value ? `project:${activePath.value}` : 'project:open'
+  }
+  if (region === 'changes') return 'changes:zone-toggle'
+  if (region === 'terminal') return 'terminal:input'
+  return activePath.value
+    ? `terminal-list:${activePath.value}:${activeTerm.value}`
+    : 'terminal-list:empty'
 }
 
 function onWorkspaceFocusIn(event: FocusEvent) {
-  if (settings.value) return
-  recordWorkspaceFocus(event.target)
+  if (workspace.state.value.overlay || settings.value) return
+  const target = event.target
+  if (!(target instanceof HTMLElement)) return
+  const regionElement = target.closest<HTMLElement>('[data-workspace-focus-region]')
+  const region = parseFocusRegion(regionElement?.dataset.workspaceFocusRegion)
+  if (!region) return
+  const keyed = registerFocusEvent(event)
+  const key = keyed?.dataset.workspaceFocusKey || defaultFocusKey(region)
+  workspace.dispatch({
+    type: 'focus/set',
+    target: {
+      key,
+      region,
+      kind: region === 'project'
+        ? 'project'
+        : region === 'terminalList'
+          ? 'terminal-list-item'
+          : region === 'terminal'
+            ? 'terminal-input'
+            : 'changes',
+    },
+  })
 }
 
-async function restoreWorkspaceFocus() {
-  const snapshot = lastWorkspaceFocus
-  if (snapshot?.view === 'diff' && selection.value && mainView.value !== 'diff') {
-    mainView.value = 'diff'
-    await nextTick()
-  }
-  if (snapshot && isFocusableAndVisible(snapshot.element)) {
-    snapshot.element.focus()
-    return
-  }
-  const fallback = visibleFocusTarget('.git-pane .sc-tree-row[tabindex="0"]')
-    ?? visibleFocusTarget('.git-pane button:not(:disabled)')
-    ?? visibleFocusTarget('.project-tab.active')
-    ?? visibleFocusTarget('.main-tab.active')
-  fallback?.focus()
-}
-
-async function toggleTerminalFocus() {
-  if (shortcutFocusLocation() === 'terminal-host') {
-    await restoreWorkspaceFocus()
-    return
-  }
-  recordWorkspaceFocus(document.activeElement)
-  const term = selectedTerm.value
-  if (!term) {
-    focusNewTerminalControl()
-    return
-  }
-  if (mainView.value !== 'terminal') mainView.value = 'terminal'
+async function focusWorkspaceTarget(target: WorkspaceFocusTarget): Promise<boolean> {
   await nextTick()
-  await selectTerm(term)
+  let element = workspaceFocusElements.get(target.key) ?? null
+  if (target.kind === 'terminal-input' && !element) {
+    const keyed = workspaceFocusElements.get(target.key)
+    element = keyed ?? null
+  }
+  if (target.kind === 'diff' && !isFocusableAndVisible(element)) {
+    if (diffPanel.value?.focusPrimary()) return true
+  }
+  if (target.kind === 'terminal-input' && !isFocusableAndVisible(element)) {
+    const term = (terms.value[activePath.value] ?? []).find(item => item.key === activeTerm.value)
+    element = term?.terminal?.textarea ?? null
+  }
+  if (target.kind === 'terminal-list-item' && !isFocusableAndVisible(element)) {
+    const fallback = activePath.value
+      ? workspaceFocusElements.get(`terminal-list:${activePath.value}:${activeTerm.value}`)
+      : null
+    element = fallback ?? null
+  }
+  if (target.key === 'overlay:term-menu-first' && !isFocusableAndVisible(element)) {
+    const menu = workspaceFocusElements.get('overlay:term-menu')
+    element = menu?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)') ?? null
+  }
+  if (target.kind === 'overlay' && !isFocusableAndVisible(element)) {
+    element = settingsModal.value
+  }
+  if (!isFocusableAndVisible(element) && target.region === 'changes') {
+    element = workspaceFocusElements.get('changes:zone-toggle') ?? null
+  }
+  if (!isFocusableAndVisible(element) && target.region === 'project') {
+    element = workspaceFocusElements.get(`project:${activePath.value}`)
+      ?? workspaceFocusElements.get('project:open')
+      ?? null
+  }
+  return focusElement(element)
 }
+
+function shouldFocusTerminalInput(term: Term): boolean {
+  const state = workspace.state.value
+  return !state.overlay
+    && state.focus.region === 'terminal'
+    && state.currentView === 'terminal'
+    && state.currentProjectId === term.path
+    && state.currentTerminalByProject[term.path] === term.key
+}
+
 
 function shortcutInputBlocked(target: EventTarget | null) {
   if (!(target instanceof Element)) return false
   if (target.closest('.terminal-host')) return false
+  if (target.closest('[role="menu"], [role="dialog"]')) return true
   return !!target.closest(
     'input, textarea, select, [contenteditable=""], [contenteditable="true"], [role="textbox"]',
   )
@@ -3588,8 +3775,11 @@ function executeShortcutAction(actionId: ShortcutActionId) {
     case 'terminal.close':
       void closeSelectedTermByShortcut()
       break
-    case 'focus.toggle':
-      void toggleTerminalFocus()
+    case 'focus.next':
+      workspace.dispatch({ type: 'focus/move', direction: 1 })
+      break
+    case 'focus.previous':
+      workspace.dispatch({ type: 'focus/move', direction: -1 })
       break
     case 'terminal.moveUp':
       void moveSelectedTerm(-1)
@@ -3700,12 +3890,6 @@ function cleanup() {
 
 onBeforeUnmount(cleanup)
 
-if (activePath.value) {
-  const restored = terms.value[activePath.value] ?? []
-  if (restored.length) activeTerm.value = restored[0]!.key
-  else terms.value[activePath.value] = []
-}
-
 onMounted(async () => {
   window.addEventListener('keydown', onShortcutKeydownCapture, true)
   window.addEventListener('keydown', onKeydown)
@@ -3751,6 +3935,9 @@ refreshTimer = window.setInterval(() => {
       <div
         ref="projectTabsElement"
         class="project-tabs"
+        data-workspace-focus-region="project"
+        :aria-label="'项目'"
+        :aria-keyshortcuts="focusNavigationAriaShortcuts"
         @dragenter="onProjectListDragOver"
         @dragover="onProjectListDragOver"
         @dragleave="onProjectListDragLeave"
@@ -3764,8 +3951,11 @@ refreshTimer = window.setInterval(() => {
           :class="[{ active: activePath === p.path, dragging: projectDrag?.path === p.path }, projectDropClass(index)]"
           draggable="true"
           :data-project-path="p.path"
-          :aria-keyshortcuts="projectSwitchAriaShortcuts"
-          @click="activePath = p.path"
+          :data-workspace-focus-key="`project:${p.path}`"
+          :ref="el => registerWorkspaceFocusElement(`project:${p.path}`, el)"
+          :aria-current="activePath === p.path ? 'page' : undefined"
+          :aria-keyshortcuts="projectTabAriaShortcuts"
+          @click="selectProject(p.path, 'pointer')"
           @dragstart="startProjectDrag($event, p)"
           @dragend="endProjectDrag"
         >
@@ -3773,13 +3963,13 @@ refreshTimer = window.setInterval(() => {
           {{ p.name }}
           <span class="tab-close" draggable="false" @click.stop="closeProject(p.path)">×</span>
         </button>
-        <button class="open-button" type="button" :disabled="folderBusy" :title="folderBusy ? '选择中…' : '打开文件夹'" :aria-label="folderBusy ? '选择中…' : '打开文件夹'" :aria-busy="folderBusy" @click="openPicker"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z" /><path d="M12 11v5M9.5 13.5h5" /></svg></button>
+        <button class="open-button" type="button" data-workspace-focus-key="project:open" :ref="el => registerWorkspaceFocusElement('project:open', el)" :disabled="folderBusy" :title="folderBusy ? '选择中…' : '打开文件夹'" :aria-label="folderBusy ? '选择中…' : '打开文件夹'" :aria-busy="folderBusy" @click="openPicker"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z" /><path d="M12 11v5M9.5 13.5h5" /></svg></button>
       </div>
       <p class="visually-hidden" aria-live="polite" aria-atomic="true">{{ projectOrderAnnouncement }}</p>
       <div class="local-state"><i></i>{{ remoteServiceInfo?.lanEnabled ? '局域网监听' : '仅本机' }}<span v-if="remoteServiceInfo?.pin" class="local-pin" title="远程终端配对 PIN">PIN <code>{{ remoteServiceInfo.pin }}</code></span></div>
-      <button ref="settingsButton" class="settings-button" title="设置" aria-label="打开设置" @click="openSettings">⚙</button>
+      <button :ref="setSettingsButton" class="settings-button" title="设置" aria-label="打开设置" @click="openSettings">⚙</button>
     </header>
-    <section v-if="activeProject" class="workspace" :class="{hasDiff:mainView==='diff'}" :style="workspaceStyle"><aside class="git-pane">
+    <section v-if="activeProject" class="workspace" :class="{hasDiff:mainView==='diff'}" :style="workspaceStyle" :aria-keyshortcuts="focusNavigationAriaShortcuts"><aside class="git-pane" data-workspace-focus-region="changes">
       <div class="pane-heading">
         <span>源代码管理</span>
         <span class="count">{{ totalChanges }}</span>
@@ -3793,7 +3983,7 @@ refreshTimer = window.setInterval(() => {
       <div class="sc-stack" :class="{ 'history-collapsed': historyCollapsed }" :style="stackStyle">
         <section class="sc-zone sc-changes-zone" :class="{ collapsed: changesCollapsed }">
           <header class="sc-zone-head">
-            <button class="zone-toggle" type="button" :aria-expanded="!changesCollapsed" aria-label="展开或收起更改" @click="changesCollapsed = !changesCollapsed">
+            <button class="zone-toggle" type="button" data-workspace-focus-key="changes:zone-toggle" :ref="el => registerWorkspaceFocusElement('changes:zone-toggle', el)" :aria-expanded="!changesCollapsed" aria-label="展开或收起更改" @click="changesCollapsed = !changesCollapsed">
               <span class="zone-chevron" :class="{ collapsed: changesCollapsed }">›</span>
             </button>
             <span class="zone-title">更改</span>
@@ -3820,7 +4010,7 @@ refreshTimer = window.setInterval(() => {
         <div class="sc-splitter" :class="{ dragging: draggingResizer === 'stack' }" title="拖动调整更改与提交图高度，双击恢复默认" @pointerdown="startStackResize" @dblclick="resetStackRatio"></div>
         <section class="sc-zone sc-history-zone" :class="{ collapsed: historyCollapsed }">
           <header class="sc-zone-head">
-            <button class="zone-toggle" type="button" :aria-expanded="!historyCollapsed" aria-label="展开或收起提交图" @click="historyCollapsed = !historyCollapsed">
+            <button class="zone-toggle" type="button" data-workspace-focus-key="changes:history-toggle" :aria-expanded="!historyCollapsed" aria-label="展开或收起提交图" @click="historyCollapsed = !historyCollapsed">
               <span class="zone-chevron" :class="{ collapsed: historyCollapsed }">›</span>
             </button>
             <span class="zone-title">提交图</span>
@@ -3853,9 +4043,9 @@ refreshTimer = window.setInterval(() => {
       </div>
       <div class="git-resizer" :class="{ dragging: draggingResizer === 'git' }" title="拖动调整源代码管理宽度" @pointerdown="startGitResize"></div>
     </aside>
-      <section class="main-pane"><div class="main-tabs"><button class="main-tab" :class="{active:mainView==='terminal'}" @click="mainView='terminal'"><span>›_</span> 终端</button><button v-if="selection" class="main-tab diff-tab" :class="{active:mainView==='diff'}" @click="mainView='diff'"><span>↔</span><span class="main-tab-name" :title="selection.file.path">{{selection.file.path}}</span><i class="tab-x" @click.stop="closeDiff()">×</i></button><div v-if="mainView==='terminal'" class="terminal-actions"><span class="connection" :class="{online:connected}"><i></i>{{connected?'已连接':'未连接'}}</span><button v-if="selectedTerm" class="end-action" :title="shortcutActionTitle('结束终端', 'terminal.close')" :aria-keyshortcuts="shortcutAria('terminal.close')" @click="endTerm(selectedTerm!)">结束终端</button></div></div>
+      <section class="main-pane" data-workspace-focus-region="terminal"><div class="main-tabs"><button class="main-tab" data-workspace-focus-key="terminal:tab" :class="{active:mainView==='terminal'}" @click="showTerminalView"><span>›_</span> 终端</button><button v-if="selection" class="main-tab diff-tab" data-workspace-focus-key="diff:tab" :class="{active:mainView==='diff'}" @click="showDiffView"><span>↔</span><span class="main-tab-name" :title="selection?.file.path">{{selection.file.path}}</span><i class="tab-x" @click.stop="closeDiff()">×</i></button><div v-if="mainView==='terminal'" class="terminal-actions"><span class="connection" :class="{online:connected}"><i></i>{{connected?'已连接':'未连接'}}</span><button v-if="selectedTerm" class="end-action" :title="shortcutActionTitle('结束终端', 'terminal.close')" :aria-keyshortcuts="shortcutAria('terminal.close')" @click="endTerm(selectedTerm!)">结束终端</button></div></div>
         <div class="terminal-pane" v-show="mainView==='terminal'">
-          <div class="terminal-hosts" :class="{ split: !!activeSplitTermKey }"><div v-for="t in Object.values(terms).flat()" :key="t.key" :ref="el=>t.host=el as HTMLDivElement" class="terminal-host" :class="{ visible: isTermVisible(t), 'primary-pane': activeTerm===t.key }" :style="{ order: activeTerm===t.key ? 0 : 1 }" @focusin="onTerminalFocus(t)" @contextmenu.prevent.stop="openTermMenu($event,t)"></div><div v-if="!currentTerms.length" class="terminal-empty"><span class="prompt">›_</span><h2>从终端开始</h2><p>在 <code>{{activeProject.path}}</code> 中运行 Codex、Git 或其他本机命令。</p><button :title="shortcutActionTitle('新建终端', 'terminal.new')" :aria-keyshortcuts="shortcutAria('terminal.new')" @click="newTerm">＋ 新建终端</button></div></div>
+          <div class="terminal-hosts" :class="{ split: !!activeSplitTermKey }"><div v-for="t in Object.values(terms).flat()" :key="t.key" :ref="el=>t.host=el as HTMLDivElement" class="terminal-host" :class="{ visible: isTermVisible(t), 'primary-pane': activeTerm===t.key }" :style="{ order: activeTerm===t.key ? 0 : 1 }" @focusin="onTerminalFocus(t)" @contextmenu.prevent.stop="openTermMenu($event,t)"></div><div v-if="!currentTerms.length" class="terminal-empty" tabindex="-1" role="region" aria-label="当前项目没有终端" data-workspace-focus-key="terminal:empty" :ref="el => registerWorkspaceFocusElement('terminal:empty', el)"><span class="prompt">›_</span><h2>从终端开始</h2><p>在 <code>{{activeProject.path}}</code> 中运行 Codex、Git 或其他本机命令。</p><button :title="shortcutActionTitle('新建终端', 'terminal.new')" :aria-keyshortcuts="shortcutAria('terminal.new')" @click="newTerm">＋ 新建终端</button></div></div>
           <div class="terminal-status">
             <span class="terminal-status-detail">
               <i></i>
@@ -3865,16 +4055,16 @@ refreshTimer = window.setInterval(() => {
             <span>{{ selectedTerm?.label ?? '无活动终端' }}</span>
           </div>
         </div>
-        <DiffPanel v-show="mainView==='diff'" :diff="diffData" :loading="diffLoading" :error="diffError" :title="selection?.commitHash ? selection.file.path : selection?.file.path" :subtitle="selection?.commitHash ? `${selection.commitTitle} · ${selection.commitSubtitle}` : selection?.file.origPath ? `${selection.file.origPath} → ${selection.file.path}` : undefined" @back="closeDiff" @retry="retryDiff" />
+        <DiffPanel ref="diffPanel" v-show="mainView==='diff'" :diff="diffData" :loading="diffLoading" :error="diffError" :title="selection?.commitHash ? selection.file.path : selection?.file.path" :subtitle="selection?.commitHash ? `${selection.commitTitle} · ${selection.commitSubtitle}` : selection?.file.origPath ? `${selection.file.origPath} → ${selection.file.path}` : undefined" @back="closeDiff" @retry="retryDiff" />
       </section>
-      <aside class="term-pane">
+      <aside class="term-pane" data-workspace-focus-region="terminalList">
         <div class="pane-heading">
           <span>终端</span>
           <button class="add-term" :title="shortcutActionTitle('新建终端', 'terminal.new')" :aria-label="shortcutActionTitle('新建终端', 'terminal.new')" :aria-keyshortcuts="shortcutAria('terminal.new')" @click="newTerm">＋</button>
         </div>
         <p class="visually-hidden" aria-live="polite" aria-atomic="true">{{ termOrderAnnouncement }}</p>
         <div class="term-stack" :style="termStackStyle">
-          <div ref="termListElement" class="term-list" :class="{ 'term-dragging': !!termDrag }" @dragenter="onTermListDragOver" @dragover="onTermListDragOver" @dragleave="onTermListDragLeave" @drop="onTermListDrop">
+          <div :ref="setTermListElement" class="term-list" tabindex="-1" :aria-label="currentTerms.length ? '终端列表' : '当前项目没有终端'" data-workspace-focus-key="terminal-list:empty" :class="{ 'term-dragging': !!termDrag }" @dragenter="onTermListDragOver" @dragover="onTermListDragOver" @dragleave="onTermListDragLeave" @drop="onTermListDrop">
             <div
               v-for="(t,index) in currentTerms"
               :key="t.key"
@@ -3886,10 +4076,13 @@ refreshTimer = window.setInterval(() => {
               :aria-label="`${t.label}，${t.connectionError ?? terminalStatusText(t.status)}，第 ${index+1} 个终端`"
               :title="t.connectionError"
               :data-term-key="t.key"
-              :aria-keyshortcuts="terminalSwitchAriaShortcuts"
-              @click="selectTerm(t)"
-              @keydown.enter.prevent="selectTerm(t)"
-              @keydown.space.prevent="selectTerm(t)"
+              :data-workspace-focus-key="`terminal-list:${activePath}:${t.key}`"
+              :ref="el => registerWorkspaceFocusElement(`terminal-list:${activePath}:${t.key}`, el)"
+              :aria-current="activeTerm === t.key ? 'true' : undefined"
+              :aria-keyshortcuts="terminalItemAriaShortcuts"
+              @click="selectTerm(t, 'pointer')"
+              @keydown.enter.prevent="selectTerm(t, 'keyboard')"
+              @keydown.space.prevent="selectTerm(t, 'keyboard')"
               @contextmenu.prevent.stop="openTermMenu($event,t)"
               @dragstart="startTermDrag($event, t)"
               @dragend="endTermDrag"
@@ -3904,9 +4097,9 @@ refreshTimer = window.setInterval(() => {
                   aria-label="终端名称"
                   @click.stop
                   @contextmenu.stop
-                  @keydown.enter.stop.prevent="commitRename"
-                  @keydown.esc.stop.prevent="cancelRename"
-                  @blur="commitRename"
+                  @keydown.enter.stop.prevent="commitRename(true)"
+                  @keydown.esc.stop.prevent="cancelRename(true)"
+                  @blur="commitRename(false)"
                 />
                 <TermTitle v-else :key="terminalFontSize" :label="t.label" :max-graphemes="termTitleDisplayLength" />
               </span>
@@ -3917,7 +4110,7 @@ refreshTimer = window.setInterval(() => {
           </div>
           <div class="term-splitter" :class="{ dragging: draggingResizer === 'term-stack' }" title="拖动调整终端列表与新建终端区域高度，双击恢复默认" @pointerdown="startTermStackResize" @dblclick="resetTermStackRatio"></div>
           <section class="term-create-zone" aria-label="新建终端">
-            <button class="new-term-row" :title="shortcutActionTitle('新建终端', 'terminal.new')" :aria-keyshortcuts="shortcutAria('terminal.new')" @click="newTerm"><span>＋</span> 新建终端</button>
+            <button class="new-term-row" data-workspace-focus-key="terminal-list:new" :title="shortcutActionTitle('新建终端', 'terminal.new')" :aria-keyshortcuts="shortcutAria('terminal.new')" @click="newTerm"><span>＋</span> 新建终端</button>
             <div class="term-note">
               <span class="note-dot"></span>每个终端独立运行<br>
               <span class="note-indent">切换项目不会结束进程</span>
@@ -3929,17 +4122,17 @@ refreshTimer = window.setInterval(() => {
     </section>
     <section v-else class="no-project"><div class="welcome-mark">⌘</div><h1>先打开一个文件夹</h1><p>选择本机项目目录。终端将在该目录中启动，Git 变更也会显示在工作区。</p><button class="primary" :disabled="folderBusy" @click="openPicker">{{ folderBusy ? '正在等待系统选择…' : '打开文件夹' }}</button><div class="home-hint">默认从 <code>{{ homeLabel }}</code> 开始。其他目录可在本机明确授权。</div></section>
     <div v-if="settings" class="modal-backdrop" @click.self="closeSettings">
-      <section ref="settingsModal" class="folder-modal settings-modal" :class="{ 'is-lan-share-view': settingsView === 'lan-connect', 'is-shortcuts-view': settingsView === 'shortcuts' }" role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title">
+      <section :ref="setSettingsModal" class="folder-modal settings-modal" tabindex="-1" @keydown="onSettingsModalKeydown" :class="{ 'is-lan-share-view': settingsView === 'lan-connect', 'is-shortcuts-view': settingsView === 'shortcuts' }" role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title">
         <header v-if="settingsView === 'settings'" class="settings-header">
           <h2 id="settings-dialog-title">设置</h2>
-          <button class="modal-close" type="button" aria-label="关闭设置" @click="closeSettings">×</button>
+          <button :ref="setSettingsCloseButton" class="modal-close" type="button" data-workspace-focus-key="overlay:settings-close" aria-label="关闭设置" @click="closeSettings">×</button>
         </header>
         <header v-else class="settings-header settings-subview-header">
-          <button ref="settingsBackButton" class="settings-back-button" type="button" aria-label="返回设置" title="返回设置" @click="backToSettings">
+          <button :ref="setSettingsBackButton" class="settings-back-button" type="button" data-workspace-focus-key="overlay:active-back" aria-label="返回设置" title="返回设置" @click="backToSettings">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M14.5 5.5 8 12l6.5 6.5" /></svg>
           </button>
           <h2 id="settings-dialog-title">{{ settingsView === 'lan-connect' ? '连接新设备' : '键盘快捷键' }}</h2>
-          <button class="modal-close" type="button" aria-label="关闭设置" @click="closeSettings">×</button>
+          <button :ref="setSettingsCloseButton" class="modal-close" type="button" data-workspace-focus-key="overlay:settings-close" aria-label="关闭设置" @click="closeSettings">×</button>
         </header>
 
         <div v-if="settingsView === 'lan-connect'" class="lan-share-view">
@@ -4013,8 +4206,8 @@ refreshTimer = window.setInterval(() => {
           @click.capture="onShortcutViewClickCapture"
         >
           <div class="shortcut-intro">
-            <p id="shortcut-help">点击任一键位槽，然后直接按下包含 Ctrl、Alt 或 Meta 的组合键。每个动作的两个槽位会同时生效。</p>
-            <p class="shortcut-reservation-note">浏览器或系统保留的组合键可能无法被网页截获；Ctrl+Q 的实际行为取决于当前浏览器和操作系统。</p>
+            <p id="shortcut-help">点击任一键位槽，然后按下包含 Ctrl、Alt 或 Meta 的组合键，或直接按 F1–F24。每个动作的两个槽位会同时生效。</p>
+            <p class="shortcut-reservation-note">浏览器或系统保留的组合键可能无法被网页截获；Ctrl+Q、F6 及 Shift+F6 的实际行为取决于当前浏览器和操作系统，可为同一动作设置第二个槽位作为替代。</p>
           </div>
 
           <p class="shortcut-message" :class="{ error: shortcutMessageError }" role="status" aria-live="polite">{{ shortcutMessage || ' ' }}</p>
@@ -4138,7 +4331,7 @@ refreshTimer = window.setInterval(() => {
                   </div>
                   <span v-else class="lan-device-empty">暂无已连接设备</span>
                 </div>
-                <button ref="showQrButton" class="lan-show-qr-button" type="button" :disabled="!activeRemoteAddress" :title="activeRemoteAddress ? '显示连接二维码和链接地址' : '未找到可用局域网地址'" @click="openLanConnect">
+                <button :ref="setShowQrButton" class="lan-show-qr-button" type="button" :disabled="!activeRemoteAddress" :title="activeRemoteAddress ? '显示连接二维码和链接地址' : '未找到可用局域网地址'" @click="openLanConnect">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="4" y="4" width="6" height="6" /><rect x="14" y="4" width="6" height="6" /><rect x="4" y="14" width="6" height="6" /><path d="M14 14h2v2h-2zM18 14h2v2h-2zM14 18h2v2h-2zM18 18h2v2h-2z" /></svg>
                   <span>显示二维码</span>
                 </button>
@@ -4235,7 +4428,7 @@ refreshTimer = window.setInterval(() => {
               <span class="setting-label">键盘快捷键</span>
               <p>已绑定 {{ shortcutBindingCount }} 个组合键，每个动作最多两个</p>
             </div>
-            <button ref="shortcutManagerButton" type="button" class="shortcut-settings-button" @click="openShortcutSettings">管理</button>
+            <button :ref="setShortcutManagerButton" type="button" class="shortcut-settings-button" @click="openShortcutSettings">管理</button>
           </div>
 
           <div class="setting-row wallpaper-row">
@@ -4295,9 +4488,9 @@ refreshTimer = window.setInterval(() => {
   </div>
   <Teleport to="body">
     <template v-if="termMenu">
-      <div class="terminal-context-backdrop" @pointerdown="closeTermMenu" @contextmenu.prevent="closeTermMenu"></div>
-      <div class="terminal-context-menu" :style="{ left: `${termMenu.x}px`, top: `${termMenu.y}px` }" role="menu" @contextmenu.prevent>
-        <button type="button" role="menuitem" :disabled="!contextTerm?.terminal?.hasSelection()" @click="copyMenuTerm"><span class="menu-icon">⧉</span>复制<span class="menu-shortcut">Ctrl/Cmd+C</span></button>
+      <div class="terminal-context-backdrop" @pointerdown="closeTermMenu()" @contextmenu.prevent="closeTermMenu()"></div>
+      <div :ref="setTermMenuElement" class="terminal-context-menu" tabindex="-1" :style="{ left: `${termMenu.x}px`, top: `${termMenu.y}px` }" role="menu" aria-label="终端操作" @keydown="onTermMenuKeydown" @contextmenu.prevent>
+        <button :ref="setTermMenuFirstItem" type="button" role="menuitem" data-workspace-focus-key="overlay:term-menu-first" :disabled="!contextTerm?.terminal?.hasSelection()" @click="copyMenuTerm"><span class="menu-icon">⧉</span>复制<span class="menu-shortcut">Ctrl/Cmd+C</span></button>
         <button type="button" role="menuitem" @click="pasteMenuTerm"><span class="menu-icon">⇩</span>粘贴<span class="menu-shortcut">Shift+Insert</span></button>
         <div class="menu-separator"></div>
         <button type="button" role="menuitem" @click="terminateMenuTerm"><span class="menu-icon">×</span>终止终端</button>

@@ -564,8 +564,12 @@
 
 button:focus-visible,
 .term-item:focus-visible,
+.term-list:focus-visible,
+.terminal-empty:focus-visible,
 .history-row:focus-visible,
-.sc-tree-row:focus-visible {
+.sc-tree-row:focus-visible,
+.settings-modal:focus-visible,
+.terminal-context-menu:focus-visible {
   z-index: 1;
 }
 

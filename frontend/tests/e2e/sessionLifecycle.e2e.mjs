@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
@@ -573,8 +573,50 @@ async function checkTerminalConnectionToasts(page) {
   }
 }
 
-async function checkKeyboardShortcuts(page) {
-  await page.cdp.send('Page.bringToFront')
+const focusSnapshotExpression = `(() => {
+  const el = document.activeElement
+  const terminalHost = el?.closest?.('.terminal-host.visible')
+  const diffPane = el?.closest?.('.diff-pane')
+  const mainPane = el?.closest?.('.main-pane')
+  const termPane = el?.closest?.('.term-pane')
+  const projectTabs = el?.closest?.('.project-tabs')
+  const gitPane = el?.closest?.('.git-pane')
+  const modal = el?.closest?.('.settings-modal')
+  const menu = el?.closest?.('.terminal-context-menu')
+  const region = modal ? 'modal'
+    : menu ? 'menu'
+    : terminalHost ? 'terminal'
+    : diffPane ? 'terminal'
+    : mainPane ? 'terminal'
+    : termPane ? 'terminalList'
+    : projectTabs ? 'project'
+    : gitPane ? 'changes'
+    : 'other'
+  return {
+    region,
+    tag: el?.tagName || '',
+    cls: el?.className || '',
+    key: el?.getAttribute?.('data-workspace-focus-key') || '',
+    project: el?.closest?.('.project-tab')?.dataset.projectPath || '',
+    selectedTerm: document.querySelector('.term-item.selected')?.dataset.termKey || '',
+    termCount: document.querySelectorAll('.term-item').length,
+    view: document.querySelector('.diff-pane') && getComputedStyle(document.querySelector('.diff-pane')).display !== 'none'
+      ? 'diff' : 'terminal',
+    insideModal: !!modal,
+    insideMenu: !!menu,
+  }
+})()`
+
+async function activeFocusSnapshot(page) {
+  return evaluate(page, focusSnapshotExpression)
+}
+
+async function waitFocusRegion(page, region, timeout = 5000) {
+  await waitFor(page, `(${focusSnapshotExpression}).region === ${JSON.stringify(region)}`, timeout)
+  return activeFocusSnapshot(page)
+}
+
+async function openProjectThroughPicker(page, path) {
   await evaluate(page, `(() => {
     const originalFetch = window.fetch.bind(window)
     window.fetch = (input, init) => {
@@ -582,7 +624,7 @@ async function checkKeyboardShortcuts(page) {
       if (new URL(rawUrl, location.href).pathname === '/api/pick-folder') {
         window.fetch = originalFetch
         return Promise.resolve(new Response(JSON.stringify({
-          path: ${JSON.stringify(frontendDir)},
+          path: ${JSON.stringify(path)},
           authorized: true,
         }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
       }
@@ -590,25 +632,28 @@ async function checkKeyboardShortcuts(page) {
     }
     document.querySelector('.open-button').click()
   })()`)
+  await waitFor(page, `document.querySelector('.project-tab.active')?.dataset.projectPath === ${JSON.stringify(path)}`)
+  await waitFor(page, `document.querySelector('.terminal-status')?.textContent?.includes('PTY 已就绪')`)
+}
+
+async function checkKeyboardShortcuts(page) {
+  await page.cdp.send('Page.bringToFront')
+
+  await openProjectThroughPicker(page, frontendDir)
   await waitFor(page, `document.querySelectorAll('.project-tab').length === 2
     && document.querySelector('.project-tab.active')?.dataset.projectPath === ${JSON.stringify(frontendDir)}
     && document.querySelector('.term-item.selected')?.dataset.termKey`)
-  await waitFor(page, `document.querySelector('.terminal-status')?.textContent?.includes('PTY 已就绪')`)
-  await evaluate(page, `Array.from(document.querySelectorAll('.project-tab'))
-    .find(tab => tab.dataset.projectPath === ${JSON.stringify(workspace)})?.click()`)
+  await evaluate(page, `document.querySelector('.project-tab[data-project-path=${JSON.stringify(workspace)}]')?.click()`)
   await waitFor(page, `document.querySelector('.project-tab.active')?.dataset.projectPath === ${JSON.stringify(workspace)}
-    && document.querySelector('.term-item.selected')?.dataset.termKey
     && document.querySelector('.terminal-status')?.textContent?.includes('PTY 已就绪')`)
   await page.cdp.send('Page.bringToFront')
   await evaluate(page, `document.querySelector('.terminal-host.visible .xterm-helper-textarea')?.focus()`)
   await waitFor(page, `!!document.activeElement?.closest?.('.terminal-host.visible')`)
   const initialKey = await evaluate(page, `document.querySelector('.term-item.selected')?.dataset.termKey`)
   assert.ok(initialKey, '快捷键验收需要已选中的终端')
-  assert.equal(await evaluate(page, `document.querySelectorAll('.term-item').length`), 1)
-  const initialProjectPath = await evaluate(page, `document.querySelector('.project-tab.active')?.dataset.projectPath`)
-  const secondProjectPath = await evaluate(page, `document.querySelector('.project-tab:not(.active)')?.dataset.projectPath`)
-  assert.ok(initialProjectPath && secondProjectPath, '快捷键验收需要两个已打开的项目')
-  const inputCount = await evaluate(page, 'window.__myserverTerminalInputs.length')
+  const initialProjectPath = workspace
+  const secondProjectPath = frontendDir
+  let inputCount = await evaluate(page, 'window.__myserverTerminalInputs.length')
 
   await pressChord(page, 'n', 'KeyN', 78, 1)
   await waitFor(page, `document.querySelectorAll('.term-item').length === 2
@@ -621,53 +666,180 @@ async function checkKeyboardShortcuts(page) {
 
   await pressChord(page, 'ArrowDown', 'ArrowDown', 40, 2)
   await waitFor(page, `document.querySelector('.term-item.selected')?.dataset.termKey === ${JSON.stringify(initialKey)}`)
-  await waitFor(page, `!!document.activeElement?.closest?.('.terminal-host.visible')`)
+  await waitFocusRegion(page, 'terminal')
   assert.equal(await evaluate(page, 'window.__myserverTerminalInputs.length'), inputCount, 'Ctrl+Down 不得写入 PTY')
 
   await pressChord(page, 'ArrowUp', 'ArrowUp', 38, 2)
   await waitFor(page, `document.querySelector('.term-item.selected')?.dataset.termKey === ${JSON.stringify(createdKey)}`)
-  await waitFor(page, `!!document.activeElement?.closest?.('.terminal-host.visible')`)
+  await waitFocusRegion(page, 'terminal')
   assert.equal(await evaluate(page, 'window.__myserverTerminalInputs.length'), inputCount, 'Ctrl+Up 不得写入 PTY')
 
+  // Project switching preserves the logical focus region for all four start regions.
+  const projectSwitchTrace = []
   await pressChord(page, 'ArrowRight', 'ArrowRight', 39, 2)
   await waitFor(page, `document.querySelector('.project-tab.active')?.dataset.projectPath === ${JSON.stringify(secondProjectPath)}`)
-  await waitFor(page, `document.querySelectorAll('.term-item').length === 1
-    && document.querySelector('.term-item.selected')?.dataset.termKey`)
-  await waitFor(page, `!!document.activeElement?.closest?.('.terminal-host.visible')`)
+  let snapshot = await waitFocusRegion(page, 'terminal')
+  projectSwitchTrace.push({ start: 'terminal', after: snapshot.region })
   assert.equal(await evaluate(page, 'window.__myserverTerminalInputs.length'), inputCount, 'Ctrl+Right 不得写入 PTY')
 
+  await evaluate(page, `document.querySelector('.term-item.selected')?.focus()`)
   await pressChord(page, 'ArrowLeft', 'ArrowLeft', 37, 2)
   await waitFor(page, `document.querySelector('.project-tab.active')?.dataset.projectPath === ${JSON.stringify(initialProjectPath)}`)
-  await waitFor(page, `document.querySelector('.term-item.selected')?.dataset.termKey === ${JSON.stringify(createdKey)}`)
-  await waitFor(page, `!!document.activeElement?.closest?.('.terminal-host.visible')`)
-  assert.equal(await evaluate(page, 'window.__myserverTerminalInputs.length'), inputCount, 'Ctrl+Left 不得写入 PTY')
+  snapshot = await waitFocusRegion(page, 'terminalList')
+  projectSwitchTrace.push({ start: 'terminalList', after: snapshot.region })
+  assert.equal(snapshot.selectedTerm, createdKey, '返回项目后应恢复该项目先前选择的终端')
+
+  await evaluate(page, `document.querySelector('.project-tab.active')?.focus()`)
+  await pressChord(page, 'ArrowRight', 'ArrowRight', 39, 2)
+  await waitFor(page, `document.querySelector('.project-tab.active')?.dataset.projectPath === ${JSON.stringify(secondProjectPath)}`)
+  snapshot = await waitFocusRegion(page, 'project')
+  projectSwitchTrace.push({ start: 'project', after: snapshot.region })
+
+  await evaluate(page, `document.querySelector('.project-tab.active')?.focus()`)
+  await pressChord(page, 'ArrowLeft', 'ArrowLeft', 37, 2)
+  await waitFor(page, `document.querySelector('.project-tab.active')?.dataset.projectPath === ${JSON.stringify(initialProjectPath)}`)
+  await waitFocusRegion(page, 'project')
+
+  await evaluate(page, `document.querySelector('.git-pane .zone-toggle')?.focus()`)
+  await pressChord(page, 'ArrowRight', 'ArrowRight', 39, 2)
+  await waitFor(page, `document.querySelector('.project-tab.active')?.dataset.projectPath === ${JSON.stringify(secondProjectPath)}`)
+  snapshot = await waitFocusRegion(page, 'changes')
+  projectSwitchTrace.push({ start: 'changes', after: snapshot.region })
+  await pressChord(page, 'ArrowLeft', 'ArrowLeft', 37, 2)
+  await waitFor(page, `document.querySelector('.project-tab.active')?.dataset.projectPath === ${JSON.stringify(initialProjectPath)}`)
+  await waitFocusRegion(page, 'changes')
+  assert.deepEqual(projectSwitchTrace.map(item => item.after), ['terminal', 'terminalList', 'project', 'changes'])
+
+  // Exact forward and reverse focus-region cycles.
+  const forwardTrace = []
+  for (const expected of ['terminal', 'terminalList', 'project', 'changes']) {
+    await pressChord(page, 'F6', 'F6', 117, 0)
+    await waitFocusRegion(page, expected)
+    forwardTrace.push(expected)
+  }
+  const reverseTrace = []
+  for (const expected of ['project', 'terminalList', 'terminal', 'changes']) {
+    await pressChord(page, 'F6', 'F6', 117, 8)
+    await waitFocusRegion(page, expected)
+    reverseTrace.push(expected)
+  }
+  assert.deepEqual(forwardTrace, ['terminal', 'terminalList', 'project', 'changes'])
+  assert.deepEqual(reverseTrace, ['project', 'terminalList', 'terminal', 'changes'])
+
+  // Repeating F6 advances exactly one region per repeat; non-repeatable Alt+N ignores repeats.
+  await evaluate(page, `document.querySelector('.git-pane .zone-toggle')?.focus()`)
+  const f6Base = { key: 'F6', code: 'F6', windowsVirtualKeyCode: 117, nativeVirtualKeyCode: 117, modifiers: 0 }
+  await page.cdp.send('Input.dispatchKeyEvent', { ...f6Base, type: 'rawKeyDown', autoRepeat: false })
+  await page.cdp.send('Input.dispatchKeyEvent', { ...f6Base, type: 'rawKeyDown', autoRepeat: true })
+  await page.cdp.send('Input.dispatchKeyEvent', { ...f6Base, type: 'keyUp' })
+  await waitFocusRegion(page, 'terminalList')
+
+  // IME composition never triggers shortcuts and commits exactly one character.
+  await pressChord(page, 'F6', 'F6', 117, 8)
+  await waitFocusRegion(page, 'terminal')
+  await evaluate(page, `document.querySelector('.terminal-host.visible .xterm-helper-textarea')?.focus()`)
+  inputCount = await evaluate(page, 'window.__myserverTerminalInputs.length')
+  await pressChord(page, 'ArrowUp', 'ArrowUp', 38, 0)
+  await waitFor(page, `window.__myserverTerminalInputs.length === ${inputCount + 1}`)
+  const bareArrowInput = await evaluate(page, 'window.__myserverTerminalInputs.at(-1)')
+  assert.ok(bareArrowInput === '\u001b[A' || bareArrowInput === '\u001bOA', 'Unbound bare arrow must still reach terminal input')
+  inputCount += 1
+  await evaluate(page, `document.querySelector('.terminal-host.visible .xterm-helper-textarea')?.focus()`)
+  await page.cdp.send('Input.imeSetComposition', { text: '中', selectionStart: 1, selectionEnd: 1 })
+  await sleep(100)
+  assert.equal(await evaluate(page, 'window.__myserverTerminalInputs.length'), inputCount, 'IME composition must not reach PTY')
+  await page.cdp.send('Input.insertText', { text: '文' })
+  await waitFor(page, `window.__myserverTerminalInputs.length === ${inputCount + 1}`)
+  assert.equal(await evaluate(page, 'window.__myserverTerminalInputs.at(-1)'), '文')
+  inputCount += 1
+
+  // Empty terminal list keeps all four logical focus stops and reverse traversal.
+  await evaluate(page, `document.querySelector('.project-tab[data-project-path=${JSON.stringify(secondProjectPath)}]')?.click()`)
+  await waitFor(page, `document.querySelector('.project-tab.active')?.dataset.projectPath === ${JSON.stringify(secondProjectPath)}`)
+  await waitFor(page, `document.querySelector('.terminal-status')?.textContent?.includes('PTY 已就绪')`)
+  await evaluate(page, `document.querySelector('.terminal-host.visible .xterm-helper-textarea')?.focus()`)
+  await pressChord(page, 'q', 'KeyQ', 81, 2)
+  await waitFor(page, `document.querySelectorAll('.term-item').length === 0`)
+  await evaluate(page, `document.querySelector('.git-pane .zone-toggle')?.focus()`)
+  await pressChord(page, 'F6', 'F6', 117, 0)
+  const emptyTerminal = await waitFocusRegion(page, 'terminal')
+  assert.ok(emptyTerminal.cls.includes('terminal-empty'))
+  await pressChord(page, 'F6', 'F6', 117, 0)
+  const emptyList = await waitFocusRegion(page, 'terminalList')
+  assert.ok(emptyList.cls.includes('term-list'))
+  await pressChord(page, 'F6', 'F6', 117, 0)
+  await waitFocusRegion(page, 'project')
+  await pressChord(page, 'F6', 'F6', 117, 0)
+  await waitFocusRegion(page, 'changes')
+  await pressChord(page, 'F6', 'F6', 117, 8)
+  await waitFocusRegion(page, 'project')
+  await pressChord(page, 'F6', 'F6', 117, 8)
+  await waitFocusRegion(page, 'terminalList')
+  const emptyReverse = await pressChordAndSnapshot(page, 'F6', 'F6', 117, 8)
+  assert.equal(emptyReverse.region, 'terminal')
+  assert.ok(emptyReverse.cls.includes('terminal-empty'))
+
   await evaluate(page, `Array.from(document.querySelectorAll('.project-tab'))
     .find(tab => tab.dataset.projectPath === ${JSON.stringify(secondProjectPath)})
     ?.querySelector('.tab-close')?.click()`)
   await waitFor(page, `document.querySelectorAll('.project-tab').length === 1`)
 
-  await pressChord(page, 'f', 'KeyF', 70, 2)
-  await waitFor(page, `document.activeElement !== document.body && !document.activeElement?.closest?.('.terminal-host')`)
-  const focusAfterLeave = await evaluate(page, `document.activeElement?.className || document.activeElement?.tagName || ''`)
-  await pressChord(page, 'f', 'KeyF', 70, 2)
-  await waitFor(page, `!!document.activeElement?.closest?.('.terminal-host.visible')`)
-  assert.equal(await evaluate(page, 'window.__myserverTerminalInputs.length'), inputCount, 'Ctrl+F 不得写入 PTY')
-
+  // Single project + single terminal still visits all four focus regions.
+  await evaluate(page, `document.querySelector('[data-term-key="${createdKey}"]')?.click()`)
+  await waitFor(page, `document.querySelector('.term-item.selected')?.dataset.termKey === ${JSON.stringify(createdKey)}`)
   await pressChord(page, 'q', 'KeyQ', 81, 2)
   await waitFor(page, `document.querySelectorAll('.term-item').length === 1
     && document.querySelector('.term-item.selected')?.dataset.termKey === ${JSON.stringify(initialKey)}`)
-  await waitFor(page, `!!document.activeElement?.closest?.('.terminal-host.visible')`)
-  assert.equal(await evaluate(page, 'window.__myserverTerminalInputs.length'), inputCount, 'Ctrl+Q 不得写入 PTY')
+  await evaluate(page, `document.querySelector('.git-pane .zone-toggle')?.focus()`)
+  const singleTrace = []
+  for (const expected of ['terminal', 'terminalList', 'project', 'changes']) {
+    await pressChord(page, 'F6', 'F6', 117, 0)
+    await waitFocusRegion(page, expected)
+    singleTrace.push(expected)
+  }
+  assert.deepEqual(singleTrace, ['terminal', 'terminalList', 'project', 'changes'])
 
-  await evaluate(page, `document.querySelector('.settings-button').click()`)
+  // Terminal context menu takes focus and restores the terminal-list region.
+  await evaluate(page, `(() => {
+    const item = document.querySelector('.term-item.selected')
+    item?.focus()
+    const rect = item?.getBoundingClientRect()
+    item?.dispatchEvent(new MouseEvent('contextmenu', {
+      bubbles: true, cancelable: true, button: 2,
+      clientX: rect ? rect.left + 20 : 40,
+      clientY: rect ? rect.top + 10 : 40,
+    }))
+  })()`)
+  await waitFor(page, `!!document.querySelector('.terminal-context-menu')`)
+  await waitFor(page, `(${focusSnapshotExpression}).insideMenu`)
+  await pressChord(page, 'ArrowDown', 'ArrowDown', 40, 0)
+  const menuFocus = await activeFocusSnapshot(page)
+  assert.ok(menuFocus.insideMenu)
+  await pressChord(page, 'Escape', 'Escape', 27, 0)
+  await waitFor(page, `!document.querySelector('.terminal-context-menu')`)
+  await waitFocusRegion(page, 'terminalList')
+
+  // Settings dialog receives and traps focus, then restores its trigger.
+  await evaluate(page, `document.querySelector('.git-pane .zone-toggle')?.focus()`)
+  await evaluate(page, `document.querySelector('.settings-button')?.click()`)
   await waitFor(page, `!!document.querySelector('.settings-modal')`)
+  await waitFor(page, `document.activeElement?.closest?.('.settings-modal') === document.querySelector('.settings-modal') || !!document.activeElement?.closest?.('.settings-modal')`)
+  const modalSnapshot = await activeFocusSnapshot(page)
+  assert.equal(modalSnapshot.insideModal, true, '打开设置后焦点必须进入弹窗')
+  for (let i = 0; i < 4; i += 1) {
+    await pressChord(page, 'Tab', 'Tab', 9, 0)
+    assert.equal(await evaluate(page, `!!document.activeElement?.closest?.('.settings-modal')`), true, 'Tab 必须保持在弹窗内')
+  }
   await evaluate(page, `document.querySelector('.shortcut-settings-button').click()`)
   await waitFor(page, `!!document.querySelector('.shortcut-settings-view')`)
-  assert.equal(await evaluate(page, `document.querySelectorAll('.shortcut-item').length`), 11, '设置页应列出全部快捷键动作')
-  assert.equal(await evaluate(page, `document.querySelectorAll('.shortcut-slot').length`), 22, '每个动作必须保留两个槽位')
+  assert.equal(await evaluate(page, `document.querySelectorAll('.shortcut-item').length`), 12, '设置页应列出全部 12 个快捷键动作')
+  assert.equal(await evaluate(page, `document.querySelectorAll('.shortcut-slot').length`), 24, '每个动作必须保留两个槽位')
+  assert.ok((await evaluate(page, `document.querySelector('.workspace')?.getAttribute('aria-keyshortcuts') || ''`)).includes('F6'))
+  assert.ok((await evaluate(page, `document.querySelector('.project-tab')?.getAttribute('aria-keyshortcuts') || ''`)).includes('Shift+F6'))
 
+  // Conflict replacement, clearing, reset, persistence, and aria all project from the same config.
   await evaluate(page, `(() => {
-    const slot = document.querySelector('.shortcut-slot[data-shortcut-action="focus.toggle"][data-shortcut-slot="1"]')
+    const slot = document.querySelector('.shortcut-slot[data-shortcut-action="focus.next"][data-shortcut-slot="1"]')
     slot.click()
     slot.focus()
   })()`)
@@ -675,48 +847,121 @@ async function checkKeyboardShortcuts(page) {
   await waitFor(page, `!!document.querySelector('.shortcut-conflict')`)
   await evaluate(page, `document.querySelector('.shortcut-conflict-replace').click()`)
   await waitFor(page, `(() => {
-    const config = JSON.parse(localStorage.getItem('myserver.shortcuts.v1') || 'null')
+    const config = JSON.parse(localStorage.getItem('myserver.shortcuts.v2') || 'null')
     return config?.actions?.['terminal.new']?.[0] === null
-      && config?.actions?.['focus.toggle']?.[1]?.code === 'KeyN'
+      && config?.actions?.['focus.next']?.[1]?.code === 'KeyN'
+      && config?.actions?.['focus.next']?.[1]?.alt === true
   })()`)
+  assert.ok((await evaluate(page, `document.querySelector('.workspace')?.getAttribute('aria-keyshortcuts') || ''`)).includes('Alt+N'), 'aria-keyshortcuts 必须反映同源快捷键设置')
 
   await evaluate(page, `(() => {
-    const slot = document.querySelector('.shortcut-slot[data-shortcut-action="focus.toggle"][data-shortcut-slot="1"]')
+    const slot = document.querySelector('.shortcut-slot[data-shortcut-action="focus.next"][data-shortcut-slot="1"]')
     slot.click()
     slot.focus()
   })()`)
   await pressChord(page, 'Backspace', 'Backspace', 8, 0)
-  await waitFor(page, `JSON.parse(localStorage.getItem('myserver.shortcuts.v1') || 'null')?.actions?.['focus.toggle']?.[1] === null`)
+  await waitFor(page, `JSON.parse(localStorage.getItem('myserver.shortcuts.v2') || 'null')?.actions?.['focus.next']?.[1] === null`)
+  assert.ok(!(await evaluate(page, `document.querySelector('.workspace')?.getAttribute('aria-keyshortcuts') || ''`)).includes('Alt+N'))
 
   await evaluate(page, `document.querySelector('.shortcut-reset').click()`)
   await waitFor(page, `document.querySelector('.shortcut-reset')?.textContent?.includes('确认恢复默认')`)
   await evaluate(page, `document.querySelector('.shortcut-reset').click()`)
   await waitFor(page, `(() => {
-    const config = JSON.parse(localStorage.getItem('myserver.shortcuts.v1') || 'null')
-    return config?.actions?.['terminal.previous']?.[0]?.code === 'ArrowUp'
-      && config?.actions?.['terminal.previous']?.[0]?.ctrl === true
-      && config?.actions?.['terminal.previous']?.[1] === null
+    const config = JSON.parse(localStorage.getItem('myserver.shortcuts.v2') || 'null')
+    return config?.version === 2
+      && config?.actions?.['terminal.previous']?.[0]?.code === 'ArrowUp'
       && config?.actions?.['project.previous']?.[0]?.code === 'ArrowLeft'
-      && config?.actions?.['project.next']?.[0]?.code === 'ArrowRight'
+      && config?.actions?.['focus.next']?.[0]?.code === 'F6'
+      && config?.actions?.['focus.next']?.[1] === null
+      && config?.actions?.['focus.previous']?.[0]?.code === 'F6'
+      && config?.actions?.['focus.previous']?.[0]?.shift === true
       && config?.actions?.['terminal.new']?.[0]?.code === 'KeyN'
-      && config?.actions?.['focus.toggle']?.[1] === null
   })()`)
+  const finalFocusAria = await evaluate(page, `document.querySelector('.workspace')?.getAttribute('aria-keyshortcuts') || ''`)
+  assert.ok(finalFocusAria.includes('F6') && finalFocusAria.includes('Shift+F6'))
   await evaluate(page, `document.querySelector('.settings-modal .modal-close').click()`)
   await waitFor(page, `!document.querySelector('.settings-modal')`)
+  await waitFor(page, `document.activeElement?.classList?.contains('settings-button')`)
 
   assert.equal(await evaluate(page, 'window.__myserverTerminalInputs.length'), inputCount, '快捷键操作不得产生终端输入')
   await evaluate(page, `document.querySelector('.terminal-host.visible .xterm-helper-textarea')?.focus()`)
   return {
-    newTerminalShortcut: true,
-    terminalSwitchShortcuts: ['Ctrl+Up', 'Ctrl+Down'],
-    projectSwitchShortcuts: ['Ctrl+Left', 'Ctrl+Right'],
-    focusToggle: true,
-    inputLeaked: false,
-    focusRestoredTo: focusAfterLeave,
-    twoSlotsPerAction: 22,
+    focusOrder: ['changes', 'terminal', 'terminalList', 'project'],
+    forwardTrace: ['changes', 'terminal', 'terminalList', 'project', 'changes'],
+    reverseTrace: ['changes', 'project', 'terminalList', 'terminal', 'changes'],
+    projectSwitchTrace,
+    emptyTerminal: { forward: ['changes', 'terminal(empty)', 'terminalList(empty)', 'project', 'changes'], reverse: true },
+    singleProjectTerminal: singleTrace,
+    repeatF6: true,
+    ordinaryArrowReachedInput: true,
+    imeCommittedOnce: true,
+    menuFocusRestored: true,
+    modalFocusTrappedAndRestored: true,
+    shortcutCount: 24,
     conflictReplacement: true,
     clearBinding: true,
     resetDefaults: true,
+    ariaUsesSameConfig: true,
+    inputLeaked: false,
+  }
+}
+
+async function pressChordAndSnapshot(page, key, code, virtualKey, modifiers) {
+  await pressChord(page, key, code, virtualKey, modifiers)
+  await sleep(30)
+  return activeFocusSnapshot(page)
+}
+
+async function checkDiffFocus(page, diffRepoPath) {
+  await page.cdp.send('Page.bringToFront')
+  await openProjectThroughPicker(page, diffRepoPath)
+  await waitFor(page, `document.querySelector('.project-tab.active')?.dataset.projectPath === ${JSON.stringify(diffRepoPath)}`)
+  await waitFor(page, `document.querySelector('.terminal-status')?.textContent?.includes('PTY 已就绪')`)
+  await waitFor(page, `document.querySelectorAll('.sc-tree-row').length > 0`, 15_000)
+  await evaluate(page, `document.querySelector('.sc-tree-row')?.click()`)
+  await waitFor(page, `!!document.querySelector('.diff-pane') && getComputedStyle(document.querySelector('.diff-pane')).display !== 'none'`)
+  await waitFor(page, `!!document.querySelector('.diff-back')`)
+  await evaluate(page, `document.querySelector('.diff-back')?.focus()`)
+  const diffBefore = await activeFocusSnapshot(page)
+  assert.equal(diffBefore.view, 'diff')
+  assert.equal(diffBefore.region, 'terminal')
+  assert.equal(diffBefore.key, 'diff:back')
+
+  await pressChord(page, 'F6', 'F6', 117, 0)
+  await waitFocusRegion(page, 'terminalList')
+  assert.equal((await activeFocusSnapshot(page)).view, 'diff', 'FocusRegion 离开主内容区不应关闭差异视图')
+  await pressChord(page, 'F6', 'F6', 117, 8)
+  const returnedToMain = await waitFocusRegion(page, 'terminal')
+  assert.equal(returnedToMain.view, 'diff')
+  assert.equal(returnedToMain.key, 'diff:back', '差异视图中的 terminal 区域应聚焦安全锚点')
+
+  await pressChord(page, 'ArrowRight', 'ArrowRight', 39, 2)
+  await waitFor(page, `document.querySelector('.project-tab.active')?.dataset.projectPath === ${JSON.stringify(workspace)}`)
+  const afterProjectSwitch = await waitFocusRegion(page, 'terminal')
+  assert.equal(afterProjectSwitch.view, 'terminal', '切换项目必须使失效的差异选择回到终端视图')
+  assert.ok(afterProjectSwitch.cls.includes('xterm-helper-textarea'))
+
+  await evaluate(page, `document.querySelector('.project-tab[data-project-path=${JSON.stringify(diffRepoPath)}]')?.click()`)
+  await waitFor(page, `document.querySelector('.project-tab.active')?.dataset.projectPath === ${JSON.stringify(diffRepoPath)}`)
+  await waitFor(page, `document.querySelectorAll('.sc-tree-row').length > 0`, 15_000)
+  await evaluate(page, `document.querySelector('.sc-tree-row')?.click()`)
+  await waitFor(page, `!!document.querySelector('.monaco-editor textarea')`, 15_000)
+  await sleep(250)
+  await evaluate(page, `document.querySelector('.monaco-editor textarea')?.focus()`)
+  await waitFor(page, `document.activeElement?.classList?.contains('ime-text-area')`)
+  await pressChord(page, 'ArrowRight', 'ArrowRight', 39, 2)
+  await sleep(100)
+  assert.equal(await evaluate(page, `document.querySelector('.project-tab.active')?.dataset.projectPath`), diffRepoPath, 'Monaco 输入框内的快捷键应被输入目标过滤')
+
+  await evaluate(page, `Array.from(document.querySelectorAll('.project-tab'))
+    .find(tab => tab.dataset.projectPath === ${JSON.stringify(diffRepoPath)})
+    ?.querySelector('.tab-close')?.click()`)
+  await waitFor(page, `document.querySelectorAll('.project-tab').length === 1`)
+  return {
+    focusRegionIndependentFromView: true,
+    terminalRegionFocusesDiffAnchor: true,
+    projectSwitchClosesInvalidDiff: true,
+    monacoInputBlocksShortcut: true,
   }
 }
 
@@ -857,9 +1102,17 @@ const lanPort = await freePort()
 const debugPort = await freePort()
 const configDir = await mkdtemp(join(tmpdir(), 'myserver-e2e-config-'))
 const profileDir = await mkdtemp(join(tmpdir(), 'myserver-e2e-chrome-'))
+const diffFixtureParent = await mkdtemp(join(tmpdir(), 'myserver-e2e-git-'))
+const diffFixtureRepo = join(diffFixtureParent, 'focus-diff-repo')
+await mkdir(diffFixtureRepo)
+await writeFile(join(diffFixtureRepo, 'tracked.txt'), 'before\n')
+run('git', ['init', '-q', diffFixtureRepo])
+run('git', ['-C', diffFixtureRepo, '-c', 'user.name=E2E', '-c', 'user.email=e2e@example.invalid', 'add', 'tracked.txt'])
+run('git', ['-C', diffFixtureRepo, '-c', 'user.name=E2E', '-c', 'user.email=e2e@example.invalid', 'commit', '-q', '-m', 'fixture'])
+await writeFile(join(diffFixtureRepo, 'tracked.txt'), 'after\n')
 const result = {
   startedAt: new Date().toISOString(),
-  environment: { workspace, localPort, lanPort, browserPath },
+  environment: { workspace, diffFixtureRepo, localPort, lanPort, browserPath },
   timings: {},
   browserMessages: {},
   snapshots: {},
@@ -896,6 +1149,12 @@ try {
     body: JSON.stringify({ path: workspace }),
   })
   assert.ok(projectRoot.ok, '无法授权验收工作目录')
+  const diffProjectRoot = await fetch(`http://127.0.0.1:${localPort}/api/local/project-roots`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${localToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: diffFixtureParent }),
+  })
+  assert.ok(diffProjectRoot.ok, '无法授权差异视图夹具目录')
 
   chrome = spawn(browserPath, [
     '--headless=new',
@@ -999,6 +1258,7 @@ try {
   }
   result.checks.terminalConnectionToasts = await checkTerminalConnectionToasts(localTab1)
   result.checks.keyboardShortcuts = await checkKeyboardShortcuts(localTab1)
+  result.checks.diffFocus = await checkDiffFocus(localTab1, diffFixtureRepo)
   await evaluate(localTab1, `(async () => {
     await fetch('/api/local/projects', {
       method: 'POST',
@@ -1275,4 +1535,5 @@ try {
   await sleep(250)
   await rm(profileDir, { recursive: true, force: true }).catch(() => {})
   await rm(configDir, { recursive: true, force: true }).catch(() => {})
+  await rm(diffFixtureParent, { recursive: true, force: true }).catch(() => {})
 }

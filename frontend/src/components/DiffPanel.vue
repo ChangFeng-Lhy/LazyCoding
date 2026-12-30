@@ -33,7 +33,17 @@ const props = defineProps<{
 
 const emit = defineEmits<{ (e: 'back'): void; (e: 'retry'): void }>()
 
+const backButton = ref<HTMLButtonElement | null>(null)
 const swiping = ref(false)
+
+defineExpose({
+  focusPrimary() {
+    if (!backButton.value || !backButton.value.getClientRects().length) return false
+    backButton.value.focus({ preventScroll: true })
+    return document.activeElement === backButton.value
+  },
+})
+
 watch(
   () => props.diff,
   () => {
@@ -46,9 +56,9 @@ watch(
 </script>
 
 <template>
-  <section class="diff-pane">
+  <section class="diff-pane" data-workspace-focus-region="terminal">
     <header class="diff-header">
-      <button class="diff-back" :title="backLabel || '返回终端'" :aria-label="backLabel || '返回终端'" @click="emit('back')">←</button>
+      <button ref="backButton" class="diff-back" data-workspace-focus-key="diff:back" :title="backLabel || '返回终端'" :aria-label="backLabel || '返回终端'" @click="emit('back')">←</button>
       <div class="diff-titles">
         <strong :title="title || path || ''">{{ title || path || '差异' }}</strong>
         <span v-if="subtitle" :title="subtitle">{{ subtitle }}</span>

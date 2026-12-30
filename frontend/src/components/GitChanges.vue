@@ -389,7 +389,7 @@ async function copyDiagnostics() {
 </script>
 
 <template>
-  <div ref="rootEl" class="sc-body">
+  <div ref="rootEl" class="sc-body" data-workspace-focus-region="changes">
     <div v-if="actionBusy" class="sc-action-feedback" role="status">正在更新 Git 更改…</div>
     <div v-else-if="actionFeedback" class="sc-action-feedback" :class="{ failed: actionFeedback.error }"
       :role="actionFeedback.error ? 'alert' : 'status'" :title="actionFeedback.path">
@@ -412,7 +412,7 @@ async function copyDiagnostics() {
     </div>
 
     <template v-else>
-      <div class="sc-nav" tabindex="-1" aria-label="变更文件导航">
+      <div class="sc-nav" tabindex="-1" aria-label="变更文件导航" data-workspace-focus-key="changes:nav">
         <button class="sc-step" :disabled="!total" title="上一个变更 (Alt+↑)" @click="emit('navigate', 'prev')">↑</button>
         <button class="sc-step" :disabled="!total" title="下一个变更 (Alt+↓)" @click="emit('navigate', 'next')">↓</button>
         <span class="sc-position" :title="`当前第 ${positionText} 个变更文件`">{{ positionText }}</span>
@@ -430,7 +430,7 @@ async function copyDiagnostics() {
       </div>
       <div v-else class="sc-groups" :class="{ under: loading }">
         <section class="sc-group" data-git-group="staged">
-          <button class="sc-group-head" type="button" :aria-expanded="stagedGroup.expanded" :aria-disabled="stagedGroup.empty ? 'true' : undefined" @click="toggleStagedGroup">
+          <button class="sc-group-head" type="button" data-workspace-focus-key="changes:group:staged" :aria-expanded="stagedGroup.expanded" :aria-disabled="stagedGroup.empty ? 'true' : undefined" @click="toggleStagedGroup">
             <span class="sc-chevron" :class="{ open: stagedGroup.expanded }">›</span>
             <span class="sc-group-title">暂存的更改</span>
             <span class="sc-group-count">{{ staged.length }}</span>
@@ -443,6 +443,7 @@ async function copyDiagnostics() {
               :class="{ folder: row.kind === 'folder', flat, selected: row.file && selectedKey === fileKey(row.file) }"
               :style="{ paddingLeft: `${7 + row.depth * 12}px` }"
               :data-path="row.path"
+              :data-workspace-focus-key="`changes:row:${row.key}`"
               :data-git-file-key="row.file ? fileKey(row.file) : undefined"
               :aria-haspopup="row.file?.actions?.length ? 'menu' : undefined"
               :aria-keyshortcuts="row.file?.actions?.length ? 'Shift+F10' : undefined"
@@ -474,7 +475,7 @@ async function copyDiagnostics() {
         </section>
 
         <section class="sc-group" data-git-group="change">
-          <button class="sc-group-head" type="button" :aria-expanded="changesExpanded" @click="changesExpanded = !changesExpanded">
+          <button class="sc-group-head" type="button" data-workspace-focus-key="changes:group:change" :aria-expanded="changesExpanded" @click="changesExpanded = !changesExpanded">
             <span class="sc-chevron" :class="{ open: changesExpanded }">›</span>
             <span class="sc-group-title">更改</span>
             <span class="sc-group-count">{{ changes.length }}</span>
@@ -487,6 +488,7 @@ async function copyDiagnostics() {
               :class="{ folder: row.kind === 'folder', flat, selected: row.file && selectedKey === fileKey(row.file) }"
               :style="{ paddingLeft: `${7 + row.depth * 12}px` }"
               :data-path="row.path"
+              :data-workspace-focus-key="`changes:row:${row.key}`"
               :data-git-file-key="row.file ? fileKey(row.file) : undefined"
               :aria-haspopup="row.file?.actions?.length ? 'menu' : undefined"
               :aria-keyshortcuts="row.file?.actions?.length ? 'Shift+F10' : undefined"

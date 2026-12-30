@@ -15,6 +15,7 @@ import {
   parseShortcutConfig,
   replaceShortcutBinding,
   serializeShortcutConfig,
+  SHORTCUT_CONFIG_VERSION,
   toAriaKeyshortcuts,
 } from '../src/shortcuts.ts'
 import { adjacentIndex, nextTermKeyAfterRemoval } from '../src/terminalShortcutActions.ts'
@@ -29,7 +30,7 @@ const key = (overrides = {}) => ({
   ...overrides,
 })
 
-test('defaults bind ctrl arrow keys to terminal and project switching and preserve other actions', () => {
+test('defaults bind ctrl arrow keys, F6 focus cycling, and preserve other actions', () => {
   const config = createDefaultShortcutConfig()
   assert.equal(formatChord(config.actions['terminal.previous'][0]), 'Ctrl+↑')
   assert.equal(config.actions['terminal.previous'][1], null)
@@ -41,10 +42,12 @@ test('defaults bind ctrl arrow keys to terminal and project switching and preser
   assert.equal(config.actions['project.next'][1], null)
   assert.equal(formatChord(config.actions['terminal.new'][0]), 'Alt+N')
   assert.equal(formatChord(config.actions['terminal.close'][0]), 'Ctrl+Q')
-  assert.equal(formatChord(config.actions['focus.toggle'][0]), 'Ctrl+F')
+  assert.equal(formatChord(config.actions['focus.next'][0]), 'F6')
+  assert.equal(formatChord(config.actions['focus.previous'][0]), 'Shift+F6')
+  assert.equal(config.actions['focus.previous'][1], null)
   assert.equal(formatChord(config.actions['terminal.moveUp'][0]), 'Alt+Shift+↑')
   assert.equal(config.actions['terminal.close'][1], null)
-  assert.equal(countShortcutBindings(config), 9)
+  assert.equal(countShortcutBindings(config), 10)
 })
 
 test('capture uses physical code plus exact modifiers and rejects plain or partial keys', () => {
@@ -60,6 +63,10 @@ test('capture uses physical code plus exact modifiers and rejects plain or parti
   assert.equal(captureShortcutChord(key({ code: 'KeyA', key: 'a' })).kind, 'invalid')
   assert.equal(captureShortcutChord(key({ code: 'KeyA', key: 'A', shiftKey: true })).kind, 'invalid')
   assert.equal(captureShortcutChord(key({ key: 'a', ctrlKey: true })).kind, 'invalid')
+  assert.equal(captureShortcutChord(key({ code: 'F6', key: 'F6' })).kind, 'chord')
+  const shiftedF6 = captureShortcutChord(key({ code: 'F6', key: 'F6', shiftKey: true }))
+  assert.equal(shiftedF6.kind, 'chord')
+  assert.equal(shiftedF6.chord.shift, true)
 })
 
 test('matching is exact, layout-stable, and ignored during IME composition', () => {
@@ -118,7 +125,7 @@ test('assignment is immutable and conflict replacement clears exactly one other 
 test('stored configuration preserves explicit empty slots, fills new actions, and repairs duplicates', () => {
   const defaults = createDefaultShortcutConfig()
   const partial = {
-    version: 1,
+    version: SHORTCUT_CONFIG_VERSION,
     actions: {
       'terminal.new': [null, null],
       'terminal.close': [
@@ -138,6 +145,39 @@ test('stored configuration preserves explicit empty slots, fills new actions, an
   assert.deepEqual(roundtrip, normalized)
   assert.deepEqual(parseShortcutConfig('{bad json'), defaults)
   assert.deepEqual(parseShortcutConfig(null), defaults)
+})
+
+test('legacy focus toggle migrates customized bindings and replaces untouched defaults with F6', () => {
+  const defaults = createDefaultShortcutConfig()
+  const untouched = normalizeStoredShortcutConfig({
+    version: 1,
+    actions: {
+      'focus.toggle': [
+        { code: 'KeyF', label: 'F', ctrl: true, alt: false, shift: false, meta: false },
+        null,
+      ],
+    },
+  })
+  assert.deepEqual(untouched.actions['focus.next'], defaults.actions['focus.next'])
+  assert.deepEqual(untouched.actions['focus.previous'], defaults.actions['focus.previous'])
+
+  const customChord = { code: 'KeyJ', label: 'J', ctrl: true, alt: true, shift: false, meta: false }
+  const customized = normalizeStoredShortcutConfig({
+    version: 1,
+    actions: {
+      'focus.toggle': [customChord, null],
+    },
+  })
+  assert.deepEqual(customized.actions['focus.next'], [customChord, null])
+  assert.deepEqual(customized.actions['focus.previous'], defaults.actions['focus.previous'])
+
+  const cleared = normalizeStoredShortcutConfig({
+    version: 1,
+    actions: {
+      'focus.toggle': [null, null],
+    },
+  })
+  assert.deepEqual(cleared.actions['focus.next'], [null, null])
 })
 
 test('legacy terminal switch defaults migrate without overwriting customized bindings', () => {
@@ -176,6 +216,7 @@ test('display and accessibility formats use their own key vocabularies', () => {
   assert.deepEqual(chordDisplayParts(chord), ['Ctrl', '←'])
   assert.equal(formatChord(chord), 'Ctrl+←')
   assert.equal(toAriaKeyshortcuts([chord, createDefaultShortcutConfig().actions['terminal.new'][0]]), 'Control+ArrowLeft Alt+N')
+  assert.equal(toAriaKeyshortcuts(createDefaultShortcutConfig().actions['focus.previous']), 'Shift+F6')
 })
 
 test('terminal navigation wraps and chooses a deterministic neighbor after removal', () => {
