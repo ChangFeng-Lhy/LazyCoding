@@ -1,0 +1,331 @@
+@use 'tokens' as design;
+
+/* Keyboard shortcuts: a compact two-slot binding rail inside the existing settings dialog. */
+
+.settings-modal.is-shortcuts-view {
+  width: min(760px, 100%);
+}
+
+.shortcut-settings-button {
+  flex: none;
+  min-height: 36px;
+  padding: 0 13px;
+  border: 1px solid #48545a;
+  border-radius: var(--radius-control);
+  background: #293237;
+  color: #d4dcd9;
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.shortcut-settings-button:hover {
+  border-color: #6b786f;
+  background: #303c41;
+  color: var(--text);
+}
+
+.shortcut-settings-button:focus-visible,
+.shortcut-slot:focus-visible,
+.shortcut-reset:focus-visible,
+.shortcut-conflict button:focus-visible {
+  outline: 2px solid var(--amber);
+  outline-offset: 2px;
+}
+
+.shortcut-settings-view {
+  min-width: 0;
+  padding: 18px 24px 20px;
+  display: grid;
+  gap: 14px;
+}
+
+.shortcut-intro {
+  display: grid;
+  gap: 8px;
+}
+
+.shortcut-intro p {
+  margin: 0;
+  color: #99a6a5;
+  font-size: 11px;
+  line-height: 1.7;
+}
+
+.shortcut-intro .shortcut-reservation-note {
+  padding: 8px 11px;
+  border-left: 2px solid #8a6d32;
+  background: #1b2225;
+  color: #869493;
+}
+
+.shortcut-message {
+  min-height: 18px;
+  margin: -2px 0 0;
+  color: #93bea4;
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.shortcut-message.error {
+  color: var(--red);
+}
+
+.shortcut-group {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-component);
+  background: #1a2226;
+}
+
+.shortcut-group-title {
+  margin: 0;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--line-soft);
+  background: #1d262a;
+  color: #b6c1be;
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.shortcut-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.shortcut-item {
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.shortcut-item:last-child {
+  border-bottom: 0;
+}
+
+.shortcut-row {
+  min-width: 0;
+  padding: 11px 14px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(300px, 352px);
+  align-items: center;
+  gap: 20px;
+}
+
+.shortcut-copy {
+  min-width: 0;
+}
+
+.shortcut-copy strong,
+.shortcut-copy span {
+  display: block;
+}
+
+.shortcut-copy strong {
+  color: #dae2df;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.shortcut-copy span {
+  margin-top: 3px;
+  color: #819091;
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+.shortcut-slots {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.shortcut-slot {
+  min-width: 0;
+  min-height: 44px;
+  padding: 6px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  border: 1px solid #3e4a50;
+  border-radius: var(--radius-control);
+  background: #151c20;
+  box-shadow:
+    inset 0 -2px 0 #0d1215,
+    inset 0 1px 0 rgb(255 255 255 / 4%);
+  color: #d7dfdc;
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color 130ms ease, background-color 130ms ease, color 130ms ease;
+}
+
+.shortcut-slot:hover {
+  border-color: #59686d;
+  background: #192227;
+  color: #edf3f0;
+}
+
+.shortcut-slot.recording {
+  border-color: #b68b3f;
+  background: #27231b;
+  color: var(--amber);
+}
+
+.shortcut-key {
+  min-width: 24px;
+  height: 24px;
+  padding: 0 6px;
+  display: inline-grid;
+  place-items: center;
+  border: 1px solid #4b595f;
+  border-radius: 5px;
+  background: #222c31;
+  box-shadow: inset 0 -2px 0 #0c1215;
+  color: #edf3f0;
+  font: 700 11px/1 var(--mono);
+  white-space: nowrap;
+}
+
+.shortcut-plus {
+  color: #627176;
+  font: 11px var(--mono);
+}
+
+.shortcut-empty {
+  color: #68767a;
+}
+
+.shortcut-recording-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--amber);
+}
+
+.shortcut-conflict {
+  margin: 0 14px 12px;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border: 1px solid #744c48;
+  border-radius: var(--radius-control);
+  background: #2a201f;
+  color: #edc8c3;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.shortcut-conflict p {
+  margin: 0;
+}
+
+.shortcut-conflict-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.shortcut-conflict button {
+  min-height: 32px;
+  padding: 0 11px;
+  border: 1px solid #6d5652;
+  border-radius: var(--radius-row);
+  background: #322725;
+  color: #e5d5d2;
+  font: inherit;
+  cursor: pointer;
+}
+
+.shortcut-conflict .shortcut-conflict-replace {
+  border-color: #a0783e;
+  background: #b28641;
+  color: #171b1a;
+  font-weight: 650;
+}
+
+.shortcut-conflict button:hover {
+  filter: brightness(1.08);
+}
+
+.shortcut-settings-footer {
+  padding-top: 2px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.shortcut-settings-footer > span {
+  color: #748286;
+  font-size: 11px;
+}
+
+.shortcut-reset {
+  min-height: 34px;
+  padding: 0 11px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: #aab6b4;
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color 130ms ease, background-color 130ms ease, color 130ms ease;
+}
+
+.shortcut-reset:hover {
+  border-color: #465258;
+  background: #252f34;
+  color: var(--text);
+}
+
+.shortcut-reset.confirming {
+  border-color: #b28641;
+  background: #b28641;
+  color: #171b1a;
+  font-weight: 650;
+}
+
+@media (max-width: design.$breakpoint-mobile) {
+  .shortcut-settings-view {
+    padding: 16px 18px 18px;
+  }
+
+  .shortcut-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .shortcut-slots {
+    width: 100%;
+  }
+
+  .shortcut-conflict {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .shortcut-conflict-actions {
+    justify-content: flex-end;
+  }
+
+  .shortcut-settings-footer {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 8px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shortcut-settings-button,
+  .shortcut-slot,
+  .shortcut-reset {
+    transition: none;
+  }
+}

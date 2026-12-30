@@ -115,6 +115,30 @@ import {
   planLocalSessionSync,
   type MergeableLocalTerm,
 } from './localSessionMerge'
+import {
+  SHORTCUT_ACTIONS,
+  SHORTCUT_SLOTS,
+  SHORTCUTS_STORAGE_KEY,
+  assignShortcutBinding,
+  captureShortcutChord,
+  chordDisplayParts,
+  clearShortcutBinding,
+  countShortcutBindings,
+  createDefaultShortcutConfig,
+  findShortcutConflict,
+  findShortcutMatch,
+  formatChord,
+  getShortcutActionDefinition,
+  parseShortcutConfig,
+  replaceShortcutBinding,
+  serializeShortcutConfig,
+  toAriaKeyshortcuts,
+  type KeyChord,
+  type ShortcutBindingRef,
+  type ShortcutSlotIndex,
+  type ShortcutActionId,
+} from './shortcuts'
+import { adjacentIndex, nextTermKeyAfterRemoval } from './terminalShortcutActions'
 
 type SavedProject = { path: string; name: string; terms?: PersistedTermTitle[] }
 type Project = {
@@ -210,6 +234,17 @@ type TermMenu = { x: number; y: number; path: string; key: string }
 type RenameTarget = { path: string; key: string }
 type TermDrag = { path: string; key: string; from: number; insertion: number }
 type ProjectDrag = { path: string; from: number; insertion: number }
+type SettingsView = 'settings' | 'lan-connect' | 'shortcuts'
+type ShortcutTarget = { actionId: ShortcutActionId; slotIndex: ShortcutSlotIndex }
+type ShortcutConflictPrompt = ShortcutTarget & {
+  chord: KeyChord
+  conflict: ShortcutBindingRef
+}
+type WorkspaceFocusSnapshot = {
+  element: HTMLElement
+  view: 'terminal' | 'diff'
+}
+type ShortcutFocusLocation = 'terminal-host' | 'terminal-list' | 'other'
 
 const TOKEN_KEY = 'myserver.session-token'
 const PUBLIC_REMOTE_PORT = 3397
@@ -256,6 +291,10 @@ function readTermListRatio() {
 
 function readFlatChanges() {
   return localStorage.getItem(FLAT_CHANGES_KEY) === 'true'
+}
+
+function readShortcutConfig() {
+  return parseShortcutConfig(localStorage.getItem(SHORTCUTS_STORAGE_KEY))
 }
 
 function readGlassTransparency() {
@@ -348,7 +387,7 @@ const publicAddressDraft = ref('')
 const publicConfigDirty = ref(false)
 const publicSwitching = ref(false)
 const publicAccessError = ref('')
-const settingsView = ref<'settings' | 'lan-connect'>('settings')
+const settingsView = ref<SettingsView>('settings')
 const selectedRemoteUrl = ref('')
 const remoteQrDataUrl = ref('')
 const remoteQrError = ref('')
@@ -358,6 +397,13 @@ const settingsButton = ref<HTMLButtonElement | null>(null)
 const settingsModal = ref<HTMLElement | null>(null)
 const settingsBackButton = ref<HTMLButtonElement | null>(null)
 const showQrButton = ref<HTMLButtonElement | null>(null)
+const shortcutManagerButton = ref<HTMLButtonElement | null>(null)
+const shortcutConfig = ref(readShortcutConfig())
+const recordingShortcut = ref<ShortcutTarget | null>(null)
+const shortcutConflictPrompt = ref<ShortcutConflictPrompt | null>(null)
+const shortcutMessage = ref('')
+const shortcutMessageError = ref(false)
+const shortcutResetConfirming = ref(false)
 const defaultFolder = ref(readDefaultFolder())
 const manualPathDraft = ref('')
 const manualPathBusy = ref(false)
@@ -471,11 +517,24 @@ let localSessionReacquiring = false
 let settingsPollTimer: number | undefined
 let remoteUrlCopiedTimer: number | undefined
 let firewallCommandCopiedTimer: number | undefined
+let shortcutResetTimer: number | undefined
+let lastWorkspaceFocus: WorkspaceFocusSnapshot | null = null
+const endingTermKeys = new Set<string>()
 const gitRequests = new Map<string, RequestRecord>()
 const timelineRequests = new Map<string, RequestRecord>()
 const commitRequests = new Map<string, RequestRecord>()
 
+const shortcutGroups = [
+  { id: 'terminal', label: '终端', actions: SHORTCUT_ACTIONS.filter(action => action.group === 'terminal') },
+  { id: 'workspace', label: '工作区', actions: SHORTCUT_ACTIONS.filter(action => action.group === 'workspace') },
+] as const
+
 const hasWallpaper = computed(() => !!wallpaperUrl.value)
+const shortcutBindingCount = computed(() => countShortcutBindings(shortcutConfig.value))
+const terminalSwitchAriaShortcuts = computed(() => toAriaKeyshortcuts([
+  ...shortcutConfig.value.actions['terminal.previous'],
+  ...shortcutConfig.value.actions['terminal.next'],
+]))
 const glassStyle = computed(() => glassVariables(wallpaperTransparency.value, wallpaperBlur.value))
 const terminalFontStyle = computed(() => ({
   '--terminal-list-font-size': `${terminalListFontSize(terminalFontSize.value)}px`,
@@ -1763,7 +1822,232 @@ function clearRemoteCopyFeedback() {
   firewallCopyState.value = 'idle'
 }
 
+function setShortcutMessage(message: string, error = false) {
+  shortcutMessage.value = message
+  shortcutMessageError.value = error
+}
+
+function clearShortcutResetConfirmation() {
+  window.clearTimeout(shortcutResetTimer)
+  shortcutResetTimer = undefined
+  shortcutResetConfirming.value = false
+}
+
+function cancelShortcutRecording(clearMessage = true) {
+  recordingShortcut.value = null
+  if (clearMessage) setShortcutMessage('')
+}
+
+function resetShortcutInteractionState() {
+  recordingShortcut.value = null
+  shortcutConflictPrompt.value = null
+  clearShortcutResetConfirmation()
+  setShortcutMessage('')
+}
+
+function shortcutChord(actionId: ShortcutActionId, slotIndex: ShortcutSlotIndex) {
+  return shortcutConfig.value.actions[actionId][slotIndex]
+}
+
+function shortcutDisplayParts(actionId: ShortcutActionId, slotIndex: ShortcutSlotIndex) {
+  const value = shortcutChord(actionId, slotIndex)
+  return value ? chordDisplayParts(value) : []
+}
+
+function isShortcutRecording(actionId: ShortcutActionId, slotIndex: ShortcutSlotIndex) {
+  const target = recordingShortcut.value
+  return target?.actionId === actionId && target.slotIndex === slotIndex
+}
+
+function shortcutSlotAria(actionId: ShortcutActionId, slotIndex: ShortcutSlotIndex) {
+  const action = getShortcutActionDefinition(actionId)
+  const value = shortcutChord(actionId, slotIndex)
+  const status = isShortcutRecording(actionId, slotIndex)
+    ? '正在录制'
+    : value
+      ? `当前 ${formatChord(value)}`
+      : '未设置'
+  return `${action.label}，快捷键 ${slotIndex + 1}，${status}。按下以修改`
+}
+
+function shortcutAria(actionId: ShortcutActionId) {
+  return toAriaKeyshortcuts(shortcutConfig.value.actions[actionId])
+}
+
+function shortcutActionTitle(base: string, actionId: ShortcutActionId) {
+  const values = shortcutConfig.value.actions[actionId].filter((value): value is KeyChord => !!value)
+  return values.length ? `${base}（${values.map(formatChord).join(' / ')}）` : base
+}
+
+function shortcutConflictDescription(prompt: ShortcutConflictPrompt) {
+  const action = getShortcutActionDefinition(prompt.conflict.actionId)
+  return `“${formatChord(prompt.chord)}” 已用于“${action.label}”的槽位 ${prompt.conflict.slotIndex + 1}。`
+}
+
+function focusShortcutSlot(target: ShortcutTarget) {
+  void nextTick(() => {
+    const element = Array.from(document.querySelectorAll<HTMLElement>('.shortcut-slot'))
+      .find(item => item.dataset.shortcutAction === target.actionId
+        && item.dataset.shortcutSlot === String(target.slotIndex))
+    element?.focus()
+  })
+}
+
+function beginShortcutRecording(actionId: ShortcutActionId, slotIndex: ShortcutSlotIndex) {
+  clearShortcutResetConfirmation()
+  shortcutConflictPrompt.value = null
+  recordingShortcut.value = { actionId, slotIndex }
+  const action = getShortcutActionDefinition(actionId)
+  const value = shortcutChord(actionId, slotIndex)
+  setShortcutMessage(
+    value
+      ? `正在录制“${action.label}”槽位 ${slotIndex + 1}。按 Esc 取消，按 Backspace 清空。`
+      : `正在录制“${action.label}”槽位 ${slotIndex + 1}。按 Esc 取消。`,
+  )
+}
+
+function clearShortcutSlot(target: ShortcutTarget) {
+  const action = getShortcutActionDefinition(target.actionId)
+  shortcutConfig.value = clearShortcutBinding(
+    shortcutConfig.value,
+    target.actionId,
+    target.slotIndex,
+  )
+  recordingShortcut.value = null
+  shortcutConflictPrompt.value = null
+  setShortcutMessage(`已清空“${action.label}”的槽位 ${target.slotIndex + 1}。`)
+}
+
+function handleShortcutRecordingKey(event: KeyboardEvent, target: ShortcutTarget) {
+  const hasPrimaryModifier = event.ctrlKey || event.altKey || event.metaKey
+  if (event.key === 'Tab' && !hasPrimaryModifier) {
+    recordingShortcut.value = null
+    shortcutConflictPrompt.value = null
+    setShortcutMessage('')
+    return
+  }
+
+  event.preventDefault()
+  event.stopPropagation()
+  event.stopImmediatePropagation()
+
+  if (event.isComposing || event.keyCode === 229) {
+    setShortcutMessage('请先结束输入法组合，再录制快捷键。', true)
+    return
+  }
+  if (event.key === 'Escape') {
+    recordingShortcut.value = null
+    setShortcutMessage('已取消修改。')
+    return
+  }
+
+  const clearKey = event.code === 'Backspace' || event.code === 'Delete'
+    || event.key === 'Backspace' || event.key === 'Delete'
+  if (clearKey && !hasPrimaryModifier) {
+    clearShortcutSlot(target)
+    return
+  }
+  if (event.repeat) return
+
+  const captured = captureShortcutChord(event)
+  if (captured.kind === 'modifier') {
+    setShortcutMessage('继续按下字母、数字、方向键或功能键。')
+    return
+  }
+  if (captured.kind === 'invalid') {
+    setShortcutMessage(captured.reason, true)
+    return
+  }
+
+  const chord = captured.chord
+  const conflict = findShortcutConflict(
+    shortcutConfig.value,
+    target.actionId,
+    target.slotIndex,
+    chord,
+  )
+  if (conflict) {
+    if (conflict.actionId === target.actionId) {
+      setShortcutMessage(
+        `“${formatChord(chord)}” 已用于这个动作的槽位 ${conflict.slotIndex + 1}，请换一个组合键。`,
+        true,
+      )
+      return
+    }
+    recordingShortcut.value = null
+    shortcutConflictPrompt.value = { ...target, chord, conflict }
+    setShortcutMessage('检测到快捷键冲突，请选择替换或取消。')
+    return
+  }
+
+  const action = getShortcutActionDefinition(target.actionId)
+  shortcutConfig.value = assignShortcutBinding(
+    shortcutConfig.value,
+    target.actionId,
+    target.slotIndex,
+    chord,
+  )
+  recordingShortcut.value = null
+  setShortcutMessage(
+    `已保存“${action.label}”的槽位 ${target.slotIndex + 1}：${formatChord(chord)}。`,
+  )
+}
+
+function replacePromptedShortcut() {
+  const prompt = shortcutConflictPrompt.value
+  if (!prompt) return
+  const action = getShortcutActionDefinition(prompt.actionId)
+  shortcutConfig.value = replaceShortcutBinding(
+    shortcutConfig.value,
+    prompt.actionId,
+    prompt.slotIndex,
+    prompt.chord,
+    prompt.conflict,
+  )
+  shortcutConflictPrompt.value = null
+  setShortcutMessage(
+    `已用“${formatChord(prompt.chord)}”替换“${action.label}”的槽位 ${prompt.slotIndex + 1}。`,
+  )
+  focusShortcutSlot({ actionId: prompt.actionId, slotIndex: prompt.slotIndex })
+}
+
+function cancelPromptedShortcut() {
+  const prompt = shortcutConflictPrompt.value
+  shortcutConflictPrompt.value = null
+  setShortcutMessage('未更改快捷键。')
+  if (prompt) focusShortcutSlot({ actionId: prompt.actionId, slotIndex: prompt.slotIndex })
+}
+
+function requestShortcutReset() {
+  if (!shortcutResetConfirming.value) {
+    shortcutResetConfirming.value = true
+    window.clearTimeout(shortcutResetTimer)
+    shortcutResetTimer = window.setTimeout(() => {
+      if (!shortcutResetConfirming.value) return
+      shortcutResetConfirming.value = false
+      shortcutResetTimer = undefined
+      setShortcutMessage('')
+    }, 4_000)
+    setShortcutMessage('再次点击“确认恢复默认”以重置全部快捷键。')
+    return
+  }
+  clearShortcutResetConfirmation()
+  recordingShortcut.value = null
+  shortcutConflictPrompt.value = null
+  shortcutConfig.value = createDefaultShortcutConfig()
+  setShortcutMessage('已恢复默认快捷键。')
+}
+
+function onShortcutViewClickCapture(event: MouseEvent) {
+  const target = event.target
+  if (!(target instanceof Element)) return
+  if (!target.closest('.shortcut-reset')) clearShortcutResetConfirmation()
+  if (target.closest('.shortcut-slot, .shortcut-conflict')) return
+  if (recordingShortcut.value) cancelShortcutRecording()
+}
+
 function closeSettings() {
+  resetShortcutInteractionState()
   settings.value = false
   void nextTick(() => settingsButton.value?.focus())
 }
@@ -1771,12 +2055,21 @@ function closeSettings() {
 function openSettings() {
   terminalFontSizeDraft.value = String(terminalFontSize.value)
   termTitleDisplayLengthDraft.value = String(termTitleDisplayLength.value)
+  resetShortcutInteractionState()
   settingsView.value = 'settings'
   clearRemoteCopyFeedback()
   settings.value = true
   void loadRemoteServiceInfo()
   void loadPublicAccessInfo()
   void loadLocalShells()
+}
+
+async function openShortcutSettings() {
+  resetShortcutInteractionState()
+  settingsView.value = 'shortcuts'
+  await nextTick()
+  settingsModal.value?.scrollTo({ top: 0 })
+  settingsBackButton.value?.focus()
 }
 
 async function loadLocalShells() {
@@ -1861,9 +2154,18 @@ function stopSettingsPolling() {
   settingsPollTimer = undefined
 }
 
+watch(
+  shortcutConfig,
+  config => {
+    localStorage.setItem(SHORTCUTS_STORAGE_KEY, serializeShortcutConfig(config))
+  },
+  { deep: true },
+)
+
 watch(settings, open => {
   stopSettingsPolling()
   if (!open) {
+    resetShortcutInteractionState()
     settingsView.value = 'settings'
     publicConfigDirty.value = false
     clearRemoteCopyFeedback()
@@ -1923,11 +2225,14 @@ async function openLanConnect() {
 }
 
 async function backToSettings() {
+  const previousView = settingsView.value
+  resetShortcutInteractionState()
   settingsView.value = 'settings'
   clearRemoteCopyFeedback()
   await nextTick()
   settingsModal.value?.scrollTo({ top: 0 })
-  showQrButton.value?.focus()
+  if (previousView === 'shortcuts') shortcutManagerButton.value?.focus()
+  else showQrButton.value?.focus()
 }
 
 function selectRemoteUrl(event: Event) {
@@ -2339,7 +2644,7 @@ function reorderTerm(path: string, key: string, insertion: number) {
   return true
 }
 
-async function moveTermByKeyboard(term: Term, delta: -1 | 1) {
+async function moveTermByKeyboard(term: Term, delta: -1 | 1, focusMovedItem = true) {
   const list = terms.value[term.path] ?? []
   const from = list.findIndex(item => item.key === term.key)
   if (from < 0) return
@@ -2347,9 +2652,11 @@ async function moveTermByKeyboard(term: Term, delta: -1 | 1) {
   if (target < 0 || target >= list.length) return
   if (!reorderTerm(term.path, term.key, delta < 0 ? from - 1 : from + 2)) return
   await nextTick()
-  const item = Array.from(document.querySelectorAll<HTMLElement>('.term-item'))
-    .find(element => element.dataset.termKey === term.key)
-  item?.focus()
+  if (focusMovedItem) {
+    const item = Array.from(document.querySelectorAll<HTMLElement>('.term-item'))
+      .find(element => element.dataset.termKey === term.key)
+    item?.focus()
+  }
   revealTermItem(term.key)
 }
 
@@ -2390,6 +2697,8 @@ function createTerm(path = activePath.value) {
 }
 
 async function newTerm() {
+  if (!activePath.value) return
+  mainView.value = 'terminal'
   const term = createTerm()
   if (!term) return
   activeTerm.value = term.key
@@ -2432,6 +2741,27 @@ async function selectTerm(term: Term) {
   } else {
     connect(term)
   }
+}
+
+async function switchShortcutTerminal(direction: -1 | 1) {
+  const list = currentTerms.value
+  if (!list.length) return
+  const current = list.findIndex(term => term.key === activeTerm.value)
+  const index = adjacentIndex(list.length, current, direction)
+  const target = list[index]
+  if (!target) return
+  if (mainView.value !== 'terminal') mainView.value = 'terminal'
+  await selectTerm(target)
+}
+
+async function moveSelectedTerm(direction: -1 | 1) {
+  const term = selectedTerm.value
+  if (!term) return
+  const active = document.activeElement
+  const focusMovedItem = active instanceof Element && !!active.closest('.term-item')
+  const focusTerminalHost = active instanceof Element && !!active.closest('.terminal-host')
+  await moveTermByKeyboard(term, direction, focusMovedItem)
+  if (focusTerminalHost) selectedTerm.value?.terminal?.focus()
 }
 
 async function splitTerm(term: Term) {
@@ -2733,30 +3063,65 @@ function removeTerm(term: Term, end: boolean) {
   dispose(term, end)
   term.status = 'ended'
   const remaining = list.filter(item => item.key !== term.key)
+  const nextKey = nextTermKeyAfterRemoval(list, term.key, splitKey)
   terms.value[path] = remaining
   if (splitKey === term.key) clearSplitTerm(path)
   if (path === activePath.value && activeTerm.value === term.key) {
-    if (splitKey && splitKey !== term.key && remaining.some(item => item.key === splitKey)) {
-      activeTerm.value = splitKey
-      clearSplitTerm(path)
-    } else {
-      activeTerm.value = remaining[0]?.key ?? ''
-    }
+    const fallback = remaining.find(item => item.key === nextKey)?.key ?? remaining[0]?.key ?? ''
+    activeTerm.value = fallback
+    if (splitKey && splitKey !== term.key && fallback === splitKey) clearSplitTerm(path)
   }
   save()
 }
 
-async function endTerm(term: Term) {
-  if (term.id === undefined) {
-    removeTerm(term, false)
-    return
+async function endTerm(term: Term): Promise<boolean> {
+  if (endingTermKeys.has(term.key)) return false
+  endingTermKeys.add(term.key)
+  try {
+    if (term.id === undefined) {
+      removeTerm(term, false)
+      return true
+    }
+    const ended = await requestServerSessionEnd(term.id)
+    if (ended) {
+      removeTerm(term, false)
+      return true
+    }
+    notify('terminal-end:failed', '无法结束终端，请检查本机服务连接后重试。')
+    return false
+  } finally {
+    endingTermKeys.delete(term.key)
   }
-  const ended = await requestServerSessionEnd(term.id)
-  if (ended) {
-    removeTerm(term, false)
-    return
+}
+
+async function closeSelectedTermByShortcut() {
+  const term = selectedTerm.value
+  if (!term || endingTermKeys.has(term.key)) return
+  const path = term.path
+  const focusLocation = shortcutFocusLocation()
+  const targetKey = nextTermKeyAfterRemoval(
+    terms.value[path] ?? [],
+    term.key,
+    splitTermKeys.value[path] ?? '',
+  )
+  if (!await endTerm(term)) return
+  if (activePath.value !== path) return
+  await nextTick()
+  if (activeTerm.value && targetKey && activeTerm.value !== targetKey) return
+  const remaining = terms.value[path] ?? []
+  if (focusLocation === 'terminal-host') {
+    const target = remaining.find(item => item.key === targetKey) ?? selectedTerm.value
+    if (target) {
+      mainView.value = 'terminal'
+      await selectTerm(target)
+    } else {
+      focusNewTerminalControl()
+    }
+  } else if (focusLocation === 'terminal-list') {
+    const target = remaining.find(item => item.key === targetKey) ?? selectedTerm.value
+    if (target) focusTermListItem(target.key)
+    else focusNewTerminalControl()
   }
-  alert('无法结束终端，请检查本机服务连接后重试。')
 }
 
 function openTermMenu(event: MouseEvent, term: Term) {
@@ -3095,10 +3460,166 @@ watch(mainView, async view => {
   fitTerminal(selectedSplitTerm.value)
 })
 
+function isFocusableAndVisible(element: HTMLElement | null): element is HTMLElement {
+  return !!element
+    && element.isConnected
+    && !(element as HTMLButtonElement).disabled
+    && element.getClientRects().length > 0
+}
+
+function visibleFocusTarget(selector: string) {
+  return Array.from(document.querySelectorAll<HTMLElement>(selector))
+    .find(element => isFocusableAndVisible(element)) ?? null
+}
+
+function focusTermListItem(key: string) {
+  void nextTick(() => {
+    const item = Array.from(document.querySelectorAll<HTMLElement>('.term-item'))
+      .find(element => element.dataset.termKey === key)
+    item?.focus()
+  })
+}
+
+function focusNewTerminalControl() {
+  const target = visibleFocusTarget('.new-term-row')
+    ?? visibleFocusTarget('.add-term')
+    ?? visibleFocusTarget('.open-button')
+  target?.focus()
+}
+
+function shortcutFocusLocation(): ShortcutFocusLocation {
+  const active = document.activeElement
+  if (!(active instanceof Element)) return 'other'
+  if (mainView.value === 'terminal' && active.closest('.terminal-host.visible')) return 'terminal-host'
+  if (active.closest('.term-pane')) return 'terminal-list'
+  return 'other'
+}
+
+function recordWorkspaceFocus(target: EventTarget | null = document.activeElement) {
+  if (!(target instanceof HTMLElement)) return
+  if (target.closest('.terminal-host')) return
+  if (settings.value || target.closest('.modal-backdrop, .terminal-context-menu')) return
+  if (!target.closest('.workspace') && !target.closest('.project-tabs')) return
+  lastWorkspaceFocus = { element: target, view: mainView.value }
+}
+
+function onWorkspaceFocusIn(event: FocusEvent) {
+  if (settings.value) return
+  recordWorkspaceFocus(event.target)
+}
+
+async function restoreWorkspaceFocus() {
+  const snapshot = lastWorkspaceFocus
+  if (snapshot?.view === 'diff' && selection.value && mainView.value !== 'diff') {
+    mainView.value = 'diff'
+    await nextTick()
+  }
+  if (snapshot && isFocusableAndVisible(snapshot.element)) {
+    snapshot.element.focus()
+    return
+  }
+  const fallback = visibleFocusTarget('.git-pane .sc-tree-row[tabindex="0"]')
+    ?? visibleFocusTarget('.git-pane button:not(:disabled)')
+    ?? visibleFocusTarget('.project-tab.active')
+    ?? visibleFocusTarget('.main-tab.active')
+  fallback?.focus()
+}
+
+async function toggleTerminalFocus() {
+  if (shortcutFocusLocation() === 'terminal-host') {
+    await restoreWorkspaceFocus()
+    return
+  }
+  recordWorkspaceFocus(document.activeElement)
+  const term = selectedTerm.value
+  if (!term) {
+    focusNewTerminalControl()
+    return
+  }
+  if (mainView.value !== 'terminal') mainView.value = 'terminal'
+  await nextTick()
+  await selectTerm(term)
+}
+
+function shortcutInputBlocked(target: EventTarget | null) {
+  if (!(target instanceof Element)) return false
+  if (target.closest('.terminal-host')) return false
+  return !!target.closest(
+    'input, textarea, select, [contenteditable=""], [contenteditable="true"], [role="textbox"]',
+  )
+}
+
+function executeShortcutAction(actionId: ShortcutActionId) {
+  switch (actionId) {
+    case 'terminal.previous':
+      void switchShortcutTerminal(-1)
+      break
+    case 'terminal.next':
+      void switchShortcutTerminal(1)
+      break
+    case 'terminal.new':
+      void newTerm()
+      break
+    case 'terminal.close':
+      void closeSelectedTermByShortcut()
+      break
+    case 'focus.toggle':
+      void toggleTerminalFocus()
+      break
+    case 'terminal.moveUp':
+      void moveSelectedTerm(-1)
+      break
+    case 'terminal.moveDown':
+      void moveSelectedTerm(1)
+      break
+    case 'change.previous':
+      navigateChange('prev')
+      break
+    case 'change.next':
+      navigateChange('next')
+      break
+  }
+}
+
+function onShortcutKeydownCapture(event: KeyboardEvent) {
+  const recording = recordingShortcut.value
+  if (recording) {
+    handleShortcutRecordingKey(event, recording)
+    return
+  }
+  if (settings.value
+    || shortcutConflictPrompt.value
+    || termMenu.value
+    || renamingTerm.value
+    || folderBusy.value) return
+  if (event.defaultPrevented
+    || event.isComposing
+    || event.keyCode === 229
+    || shortcutInputBlocked(event.target)) return
+
+  const match = findShortcutMatch(shortcutConfig.value, event)
+  if (!match) return
+  const action = getShortcutActionDefinition(match.actionId)
+  event.preventDefault()
+  event.stopPropagation()
+  event.stopImmediatePropagation()
+  if (event.repeat && !action.repeatable) return
+  executeShortcutAction(match.actionId)
+}
+
 function onKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape' && settings.value) {
     event.preventDefault()
-    if (settingsView.value === 'lan-connect') void backToSettings()
+    if (shortcutConflictPrompt.value) {
+      cancelPromptedShortcut()
+      return
+    }
+    if (shortcutResetConfirming.value) {
+      clearShortcutResetConfirmation()
+      setShortcutMessage('')
+      return
+    }
+    if (settingsView.value !== 'settings') void backToSettings()
     else closeSettings()
     return
   }
@@ -3106,14 +3627,11 @@ function onKeydown(event: KeyboardEvent) {
     closeTermMenu()
     return
   }
-  if (!event.altKey || event.ctrlKey || event.metaKey) return
-  if (event.key === 'ArrowUp') {
-    event.preventDefault()
-    navigateChange('prev')
-  } else if (event.key === 'ArrowDown') {
-    event.preventDefault()
-    navigateChange('next')
-  } else if (event.key === 'ArrowLeft' && mainView.value === 'diff') {
+  if (event.altKey
+    && !event.ctrlKey
+    && !event.metaKey
+    && event.key === 'ArrowLeft'
+    && mainView.value === 'diff') {
     event.preventDefault()
     closeDiff()
   }
@@ -3131,16 +3649,20 @@ function cleanup() {
   window.clearTimeout(remoteUrlCopiedTimer)
   window.clearTimeout(firewallCommandCopiedTimer)
   window.clearTimeout(projectSyncTimer)
+  window.clearTimeout(shortcutResetTimer)
+  endingTermKeys.clear()
   for (const state of sessionNameSyncStates.values()) {
     if (state.timer !== undefined) window.clearTimeout(state.timer)
   }
   sessionNameSyncStates.clear()
   stopProjectDragAutoScroll()
   stopTermDragAutoScroll()
+  window.removeEventListener('keydown', onShortcutKeydownCapture, true)
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('focus', refreshWhenVisible)
   window.removeEventListener('pagehide', saveBeforeLeave)
   window.removeEventListener('online', handleBrowserOnline)
+  document.removeEventListener('focusin', onWorkspaceFocusIn, true)
   document.removeEventListener('visibilitychange', refreshWhenVisible)
   for (const record of gitRequests.values()) record.controller.abort()
   for (const record of timelineRequests.values()) record.controller.abort()
@@ -3160,10 +3682,12 @@ if (activePath.value) {
 }
 
 onMounted(async () => {
+  window.addEventListener('keydown', onShortcutKeydownCapture, true)
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('focus', refreshWhenVisible)
   window.addEventListener('pagehide', saveBeforeLeave)
   window.addEventListener('online', handleBrowserOnline)
+  document.addEventListener('focusin', onWorkspaceFocusIn, true)
   document.addEventListener('visibilitychange', refreshWhenVisible)
   headProbeTimer = window.setInterval(probeActiveHead, 2_000)
   localSessionResyncTimer = window.setInterval(() => {
@@ -3303,9 +3827,9 @@ refreshTimer = window.setInterval(() => {
       </div>
       <div class="git-resizer" :class="{ dragging: draggingResizer === 'git' }" title="拖动调整源代码管理宽度" @pointerdown="startGitResize"></div>
     </aside>
-      <section class="main-pane"><div class="main-tabs"><button class="main-tab" :class="{active:mainView==='terminal'}" @click="mainView='terminal'"><span>›_</span> 终端</button><button v-if="selection" class="main-tab diff-tab" :class="{active:mainView==='diff'}" @click="mainView='diff'"><span>↔</span><span class="main-tab-name" :title="selection.file.path">{{selection.file.path}}</span><i class="tab-x" @click.stop="closeDiff()">×</i></button><div v-if="mainView==='terminal'" class="terminal-actions"><span class="connection" :class="{online:connected}"><i></i>{{connected?'已连接':'未连接'}}</span><button v-if="selectedTerm" class="end-action" @click="endTerm(selectedTerm!)">结束终端</button></div></div>
+      <section class="main-pane"><div class="main-tabs"><button class="main-tab" :class="{active:mainView==='terminal'}" @click="mainView='terminal'"><span>›_</span> 终端</button><button v-if="selection" class="main-tab diff-tab" :class="{active:mainView==='diff'}" @click="mainView='diff'"><span>↔</span><span class="main-tab-name" :title="selection.file.path">{{selection.file.path}}</span><i class="tab-x" @click.stop="closeDiff()">×</i></button><div v-if="mainView==='terminal'" class="terminal-actions"><span class="connection" :class="{online:connected}"><i></i>{{connected?'已连接':'未连接'}}</span><button v-if="selectedTerm" class="end-action" :title="shortcutActionTitle('结束终端', 'terminal.close')" :aria-keyshortcuts="shortcutAria('terminal.close')" @click="endTerm(selectedTerm!)">结束终端</button></div></div>
         <div class="terminal-pane" v-show="mainView==='terminal'">
-          <div class="terminal-hosts" :class="{ split: !!activeSplitTermKey }"><div v-for="t in Object.values(terms).flat()" :key="t.key" :ref="el=>t.host=el as HTMLDivElement" class="terminal-host" :class="{ visible: isTermVisible(t), 'primary-pane': activeTerm===t.key }" :style="{ order: activeTerm===t.key ? 0 : 1 }" @focusin="onTerminalFocus(t)" @contextmenu.prevent.stop="openTermMenu($event,t)"></div><div v-if="!currentTerms.length" class="terminal-empty"><span class="prompt">›_</span><h2>从终端开始</h2><p>在 <code>{{activeProject.path}}</code> 中运行 Codex、Git 或其他本机命令。</p><button @click="newTerm">＋ 新建终端</button></div></div>
+          <div class="terminal-hosts" :class="{ split: !!activeSplitTermKey }"><div v-for="t in Object.values(terms).flat()" :key="t.key" :ref="el=>t.host=el as HTMLDivElement" class="terminal-host" :class="{ visible: isTermVisible(t), 'primary-pane': activeTerm===t.key }" :style="{ order: activeTerm===t.key ? 0 : 1 }" @focusin="onTerminalFocus(t)" @contextmenu.prevent.stop="openTermMenu($event,t)"></div><div v-if="!currentTerms.length" class="terminal-empty"><span class="prompt">›_</span><h2>从终端开始</h2><p>在 <code>{{activeProject.path}}</code> 中运行 Codex、Git 或其他本机命令。</p><button :title="shortcutActionTitle('新建终端', 'terminal.new')" :aria-keyshortcuts="shortcutAria('terminal.new')" @click="newTerm">＋ 新建终端</button></div></div>
           <div class="terminal-status">
             <span class="terminal-status-detail">
               <i></i>
@@ -3320,7 +3844,7 @@ refreshTimer = window.setInterval(() => {
       <aside class="term-pane">
         <div class="pane-heading">
           <span>终端</span>
-          <button class="add-term" title="新建终端" @click="newTerm">＋</button>
+          <button class="add-term" :title="shortcutActionTitle('新建终端', 'terminal.new')" :aria-label="shortcutActionTitle('新建终端', 'terminal.new')" :aria-keyshortcuts="shortcutAria('terminal.new')" @click="newTerm">＋</button>
         </div>
         <p class="visually-hidden" aria-live="polite" aria-atomic="true">{{ termOrderAnnouncement }}</p>
         <div class="term-stack" :style="termStackStyle">
@@ -3336,12 +3860,10 @@ refreshTimer = window.setInterval(() => {
               :aria-label="`${t.label}，${t.connectionError ?? terminalStatusText(t.status)}，第 ${index+1} 个终端`"
               :title="t.connectionError"
               :data-term-key="t.key"
-              aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
+              :aria-keyshortcuts="terminalSwitchAriaShortcuts"
               @click="selectTerm(t)"
               @keydown.enter.prevent="selectTerm(t)"
               @keydown.space.prevent="selectTerm(t)"
-              @keydown.alt.up.prevent.stop="moveTermByKeyboard(t, -1)"
-              @keydown.alt.down.prevent.stop="moveTermByKeyboard(t, 1)"
               @contextmenu.prevent.stop="openTermMenu($event,t)"
               @dragstart="startTermDrag($event, t)"
               @dragend="endTermDrag"
@@ -3369,7 +3891,7 @@ refreshTimer = window.setInterval(() => {
           </div>
           <div class="term-splitter" :class="{ dragging: draggingResizer === 'term-stack' }" title="拖动调整终端列表与新建终端区域高度，双击恢复默认" @pointerdown="startTermStackResize" @dblclick="resetTermStackRatio"></div>
           <section class="term-create-zone" aria-label="新建终端">
-            <button class="new-term-row" @click="newTerm"><span>＋</span> 新建终端</button>
+            <button class="new-term-row" :title="shortcutActionTitle('新建终端', 'terminal.new')" :aria-keyshortcuts="shortcutAria('terminal.new')" @click="newTerm"><span>＋</span> 新建终端</button>
             <div class="term-note">
               <span class="note-dot"></span>每个终端独立运行<br>
               <span class="note-indent">切换项目不会结束进程</span>
@@ -3381,7 +3903,7 @@ refreshTimer = window.setInterval(() => {
     </section>
     <section v-else class="no-project"><div class="welcome-mark">⌘</div><h1>先打开一个文件夹</h1><p>选择本机项目目录。终端将在该目录中启动，Git 变更也会显示在工作区。</p><button class="primary" :disabled="folderBusy" @click="openPicker">{{ folderBusy ? '正在等待系统选择…' : '打开文件夹' }}</button><div class="home-hint">默认从 <code>{{ homeLabel }}</code> 开始。其他目录可在本机明确授权。</div></section>
     <div v-if="settings" class="modal-backdrop" @click.self="closeSettings">
-      <section ref="settingsModal" class="folder-modal settings-modal" :class="{ 'is-lan-share-view': settingsView === 'lan-connect' }" role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title">
+      <section ref="settingsModal" class="folder-modal settings-modal" :class="{ 'is-lan-share-view': settingsView === 'lan-connect', 'is-shortcuts-view': settingsView === 'shortcuts' }" role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title">
         <header v-if="settingsView === 'settings'" class="settings-header">
           <h2 id="settings-dialog-title">设置</h2>
           <button class="modal-close" type="button" aria-label="关闭设置" @click="closeSettings">×</button>
@@ -3390,7 +3912,7 @@ refreshTimer = window.setInterval(() => {
           <button ref="settingsBackButton" class="settings-back-button" type="button" aria-label="返回设置" title="返回设置" @click="backToSettings">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M14.5 5.5 8 12l6.5 6.5" /></svg>
           </button>
-          <h2 id="settings-dialog-title">连接新设备</h2>
+          <h2 id="settings-dialog-title">{{ settingsView === 'lan-connect' ? '连接新设备' : '键盘快捷键' }}</h2>
           <button class="modal-close" type="button" aria-label="关闭设置" @click="closeSettings">×</button>
         </header>
 
@@ -3456,6 +3978,91 @@ refreshTimer = window.setInterval(() => {
           <div v-else class="lan-share-empty">
             <strong>{{ remoteServiceInfo ? '局域网访问已关闭' : '正在读取局域网访问状态…' }}</strong>
             <span v-if="remoteServiceInfo">返回设置重新开启后，即可生成连接二维码。</span>
+          </div>
+        </div>
+
+        <div
+          v-else-if="settingsView === 'shortcuts'"
+          class="shortcut-settings-view"
+          @click.capture="onShortcutViewClickCapture"
+        >
+          <div class="shortcut-intro">
+            <p id="shortcut-help">点击任一键位槽，然后直接按下包含 Ctrl、Alt 或 Meta 的组合键。每个动作的两个槽位会同时生效。</p>
+            <p class="shortcut-reservation-note">浏览器或系统保留的组合键可能无法被网页截获；Ctrl+Q 的实际行为取决于当前浏览器和操作系统。</p>
+          </div>
+
+          <p class="shortcut-message" :class="{ error: shortcutMessageError }" role="status" aria-live="polite">{{ shortcutMessage || ' ' }}</p>
+
+          <section
+            v-for="group in shortcutGroups"
+            :key="group.id"
+            class="shortcut-group"
+            :aria-labelledby="`shortcut-group-${group.id}`"
+          >
+            <h3 :id="`shortcut-group-${group.id}`" class="shortcut-group-title">{{ group.label }}</h3>
+            <ul class="shortcut-list">
+              <li v-for="action in group.actions" :key="action.id" class="shortcut-item">
+                <div class="shortcut-row">
+                  <div class="shortcut-copy">
+                    <strong>{{ action.label }}</strong>
+                    <span>{{ action.description }}</span>
+                  </div>
+                  <div class="shortcut-slots" role="group" :aria-label="`${action.label}快捷键`">
+                    <button
+                      v-for="slotIndex in SHORTCUT_SLOTS"
+                      :key="`${action.id}:${slotIndex}`"
+                      type="button"
+                      class="shortcut-slot"
+                      :class="{ recording: isShortcutRecording(action.id, slotIndex) }"
+                      :aria-label="shortcutSlotAria(action.id, slotIndex)"
+                      aria-describedby="shortcut-help"
+                      :data-shortcut-action="action.id"
+                      :data-shortcut-slot="slotIndex"
+                      @click="beginShortcutRecording(action.id, slotIndex)"
+                      @keydown.enter.stop.prevent="beginShortcutRecording(action.id, slotIndex)"
+                      @keydown.space.stop.prevent="beginShortcutRecording(action.id, slotIndex)"
+                    >
+                      <template v-if="isShortcutRecording(action.id, slotIndex)">
+                        <span class="shortcut-recording-dot" aria-hidden="true"></span>
+                        <span>请按组合键…</span>
+                      </template>
+                      <template v-else-if="shortcutChord(action.id, slotIndex)">
+                        <template
+                          v-for="(part, partIndex) in shortcutDisplayParts(action.id, slotIndex)"
+                          :key="`${part}:${partIndex}`"
+                        >
+                          <span v-if="partIndex > 0" class="shortcut-plus" aria-hidden="true">+</span>
+                          <kbd class="shortcut-key">{{ part }}</kbd>
+                        </template>
+                      </template>
+                      <span v-else class="shortcut-empty">未设置</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  v-if="shortcutConflictPrompt?.actionId === action.id"
+                  class="shortcut-conflict"
+                  role="alert"
+                >
+                  <p>{{ shortcutConflictDescription(shortcutConflictPrompt) }} 替换后，对方的槽位会被清空。</p>
+                  <div class="shortcut-conflict-actions">
+                    <button type="button" class="shortcut-conflict-replace" @click="replacePromptedShortcut">替换</button>
+                    <button type="button" class="shortcut-conflict-cancel" @click="cancelPromptedShortcut">取消</button>
+                  </div>
+                </div>
+              </li>
+            </ul>
+          </section>
+
+          <div class="shortcut-settings-footer">
+            <span>{{ shortcutBindingCount }} 个组合键已绑定</span>
+            <button
+              type="button"
+              class="shortcut-reset"
+              :class="{ confirming: shortcutResetConfirming }"
+              @click="requestShortcutReset"
+            >{{ shortcutResetConfirming ? '确认恢复默认' : '恢复默认' }}</button>
           </div>
         </div>
 
@@ -3595,6 +4202,14 @@ refreshTimer = window.setInterval(() => {
               <input id="terminal-title-display-length" :value="termTitleDisplayLengthDraft" type="number" :min="MIN_TERMINAL_TITLE_DISPLAY_LENGTH" :max="MAX_TERMINAL_TITLE_DISPLAY_LENGTH" step="1" inputmode="numeric" @input="onTermTitleDisplayLengthInput" @blur="commitTermTitleDisplayLength" @keydown.enter.stop.prevent="commitTermTitleDisplayLength" />
               <span>个字符</span>
             </div>
+          </div>
+
+          <div class="setting-row shortcut-setting-row">
+            <div class="setting-copy">
+              <span class="setting-label">键盘快捷键</span>
+              <p>已绑定 {{ shortcutBindingCount }} 个组合键，每个动作最多两个</p>
+            </div>
+            <button ref="shortcutManagerButton" type="button" class="shortcut-settings-button" @click="openShortcutSettings">管理</button>
           </div>
 
           <div class="setting-row wallpaper-row">

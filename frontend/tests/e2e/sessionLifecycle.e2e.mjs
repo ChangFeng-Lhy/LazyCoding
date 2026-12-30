@@ -573,6 +573,102 @@ async function checkTerminalConnectionToasts(page) {
   }
 }
 
+async function checkKeyboardShortcuts(page) {
+  await page.cdp.send('Page.bringToFront')
+  await evaluate(page, `document.querySelector('.terminal-host.visible .xterm-helper-textarea')?.focus()`)
+  await waitFor(page, `!!document.activeElement?.closest?.('.terminal-host.visible')`)
+  const initialKey = await evaluate(page, `document.querySelector('.term-item.selected')?.dataset.termKey`)
+  assert.ok(initialKey, '快捷键验收需要已选中的终端')
+  assert.equal(await evaluate(page, `document.querySelectorAll('.term-item').length`), 1)
+  const inputCount = await evaluate(page, 'window.__myserverTerminalInputs.length')
+
+  await pressChord(page, 'n', 'KeyN', 78, 1)
+  await waitFor(page, `document.querySelectorAll('.term-item').length === 2
+    && document.querySelector('.term-item.selected')?.dataset.termKey !== ${JSON.stringify(initialKey)}`)
+  const createdKey = await evaluate(page, `document.querySelector('.term-item.selected')?.dataset.termKey`)
+  assert.ok(createdKey && createdKey !== initialKey, 'Alt+N 应创建并选中新终端')
+  await waitFor(page, `document.querySelector('.terminal-status')?.textContent?.includes('PTY 已就绪')`)
+  await waitFor(page, `!!document.activeElement?.closest?.('.terminal-host.visible')`)
+  assert.equal(await evaluate(page, 'window.__myserverTerminalInputs.length'), inputCount, 'Alt+N 不得写入 PTY')
+
+  await pressChord(page, 'ArrowRight', 'ArrowRight', 39, 2)
+  await waitFor(page, `document.querySelector('.term-item.selected')?.dataset.termKey === ${JSON.stringify(initialKey)}`)
+  await waitFor(page, `!!document.activeElement?.closest?.('.terminal-host.visible')`)
+  assert.equal(await evaluate(page, 'window.__myserverTerminalInputs.length'), inputCount, 'Ctrl+Right 不得写入 PTY')
+
+  await pressChord(page, 'ArrowDown', 'ArrowDown', 40, 1)
+  await waitFor(page, `document.querySelector('.term-item.selected')?.dataset.termKey === ${JSON.stringify(createdKey)}`)
+  await waitFor(page, `!!document.activeElement?.closest?.('.terminal-host.visible')`)
+  assert.equal(await evaluate(page, 'window.__myserverTerminalInputs.length'), inputCount, 'Alt+Down 不得写入 PTY')
+
+  await pressChord(page, 'f', 'KeyF', 70, 2)
+  await waitFor(page, `document.activeElement !== document.body && !document.activeElement?.closest?.('.terminal-host')`)
+  const focusAfterLeave = await evaluate(page, `document.activeElement?.className || document.activeElement?.tagName || ''`)
+  await pressChord(page, 'f', 'KeyF', 70, 2)
+  await waitFor(page, `!!document.activeElement?.closest?.('.terminal-host.visible')`)
+  assert.equal(await evaluate(page, 'window.__myserverTerminalInputs.length'), inputCount, 'Ctrl+F 不得写入 PTY')
+
+  await pressChord(page, 'q', 'KeyQ', 81, 2)
+  await waitFor(page, `document.querySelectorAll('.term-item').length === 1
+    && document.querySelector('.term-item.selected')?.dataset.termKey === ${JSON.stringify(initialKey)}`)
+  await waitFor(page, `!!document.activeElement?.closest?.('.terminal-host.visible')`)
+  assert.equal(await evaluate(page, 'window.__myserverTerminalInputs.length'), inputCount, 'Ctrl+Q 不得写入 PTY')
+
+  await evaluate(page, `document.querySelector('.settings-button').click()`)
+  await waitFor(page, `!!document.querySelector('.settings-modal')`)
+  await evaluate(page, `document.querySelector('.shortcut-settings-button').click()`)
+  await waitFor(page, `!!document.querySelector('.shortcut-settings-view')`)
+  assert.equal(await evaluate(page, `document.querySelectorAll('.shortcut-item').length`), 9, '设置页应列出全部快捷键动作')
+  assert.equal(await evaluate(page, `document.querySelectorAll('.shortcut-slot').length`), 18, '每个动作必须保留两个槽位')
+
+  await evaluate(page, `(() => {
+    const slot = document.querySelector('.shortcut-slot[data-shortcut-action="focus.toggle"][data-shortcut-slot="1"]')
+    slot.click()
+    slot.focus()
+  })()`)
+  await pressChord(page, 'n', 'KeyN', 78, 1)
+  await waitFor(page, `!!document.querySelector('.shortcut-conflict')`)
+  await evaluate(page, `document.querySelector('.shortcut-conflict-replace').click()`)
+  await waitFor(page, `(() => {
+    const config = JSON.parse(localStorage.getItem('myserver.shortcuts.v1') || 'null')
+    return config?.actions?.['terminal.new']?.[0] === null
+      && config?.actions?.['focus.toggle']?.[1]?.code === 'KeyN'
+  })()`)
+
+  await evaluate(page, `(() => {
+    const slot = document.querySelector('.shortcut-slot[data-shortcut-action="focus.toggle"][data-shortcut-slot="1"]')
+    slot.click()
+    slot.focus()
+  })()`)
+  await pressChord(page, 'Backspace', 'Backspace', 8, 0)
+  await waitFor(page, `JSON.parse(localStorage.getItem('myserver.shortcuts.v1') || 'null')?.actions?.['focus.toggle']?.[1] === null`)
+
+  await evaluate(page, `document.querySelector('.shortcut-reset').click()`)
+  await waitFor(page, `document.querySelector('.shortcut-reset')?.textContent?.includes('确认恢复默认')`)
+  await evaluate(page, `document.querySelector('.shortcut-reset').click()`)
+  await waitFor(page, `(() => {
+    const config = JSON.parse(localStorage.getItem('myserver.shortcuts.v1') || 'null')
+    return config?.actions?.['terminal.new']?.[0]?.code === 'KeyN'
+      && config?.actions?.['focus.toggle']?.[1] === null
+  })()`)
+  await evaluate(page, `document.querySelector('.settings-modal .modal-close').click()`)
+  await waitFor(page, `!document.querySelector('.settings-modal')`)
+
+  assert.equal(await evaluate(page, 'window.__myserverTerminalInputs.length'), inputCount, '快捷键操作不得产生终端输入')
+  await evaluate(page, `document.querySelector('.terminal-host.visible .xterm-helper-textarea')?.focus()`)
+  return {
+    newTerminalShortcut: true,
+    dualTerminalSwitchBindings: true,
+    focusToggle: true,
+    inputLeaked: false,
+    focusRestoredTo: focusAfterLeave,
+    twoSlotsPerAction: 18,
+    conflictReplacement: true,
+    clearBinding: true,
+    resetDefaults: true,
+  }
+}
+
 function readLocalTermsExpression() {
   return `Array.from(document.querySelectorAll('.term-item')).map(item => ({
     key: item.getAttribute('data-term-key'),
@@ -851,6 +947,7 @@ try {
     result.checks.windowsTerminalClipboard = ['Ctrl+V', 'Ctrl+C', 'Ctrl+Insert', 'Shift+Insert']
   }
   result.checks.terminalConnectionToasts = await checkTerminalConnectionToasts(localTab1)
+  result.checks.keyboardShortcuts = await checkKeyboardShortcuts(localTab1)
   await evaluate(localTab1, `(async () => {
     await fetch('/api/local/projects', {
       method: 'POST',
