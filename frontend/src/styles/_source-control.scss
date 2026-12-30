@@ -606,15 +606,12 @@
   height: 24px;
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 0 7px;
-  border: 0;
+  padding: 0 3px 0 0;
   background: transparent;
   color: #9eaaa8;
   font-size: 10px;
   font-weight: 600;
-  text-align: left;
-  cursor: pointer;
+  user-select: none;
 }
 
 .sc-group-head:hover {
@@ -622,13 +619,90 @@
   color: #d7dfdc;
 }
 
-.sc-group-head[aria-disabled="true"] {
+.sc-group-toggle {
+  min-width: 0;
+  height: 24px;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 4px 0 7px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sc-group-toggle[aria-disabled="true"] {
   cursor: default;
 }
 
-.sc-group-head[aria-disabled="true"]:hover {
+.sc-group-toggle:focus-visible {
+  outline: 1px solid #4b9bd8;
+  outline-offset: -1px;
+}
+
+.sc-group-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  margin-left: 1px;
+  transition: opacity .12s ease, transform .12s ease;
+}
+
+.sc-group-action {
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
   background: transparent;
-  color: #9eaaa8;
+  color: #899697;
+  cursor: pointer;
+}
+
+.sc-group-action:hover:not([aria-disabled="true"]) {
+  background: #2b3438;
+  color: #e5ebe8;
+}
+
+.sc-group-action.discard:hover:not([aria-disabled="true"]) {
+  color: #d77a6f;
+}
+
+.sc-group-action:focus-visible {
+  outline: 1px solid #4b9bd8;
+  outline-offset: -2px;
+  color: #e5ebe8;
+}
+
+.sc-group-action[aria-disabled="true"] {
+  opacity: .32;
+  cursor: default;
+}
+
+.sc-group-action-icon {
+  width: 14px;
+  height: 14px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sc-group-actions {
+    opacity: 0;
+    transform: translateX(2px);
+  }
+
+  .sc-group-head:hover .sc-group-actions,
+  .sc-group-head:focus-within .sc-group-actions {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 .sc-chevron {
@@ -1243,10 +1317,83 @@
   .sc-chevron,
   .zone-chevron,
   .history-chevron,
+  .sc-group-actions,
   .sc-spinner {
     animation: none !important;
     transition: none !important;
   }
+}
+
+.sc-discard-backdrop {
+  z-index: 120;
+}
+
+.sc-discard-modal {
+  width: min(410px, 100%);
+}
+
+.sc-discard-copy {
+  padding: 16px 18px;
+  color: #c7d0cc;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.sc-discard-copy p {
+  margin: 0;
+}
+
+.sc-discard-copy p + p {
+  margin-top: 7px;
+}
+
+.sc-discard-copy strong {
+  color: #f3f7f5;
+  font: 700 12px var(--mono);
+}
+
+.sc-discard-warning {
+  color: #e4aaaa;
+}
+
+.sc-discard-modal footer {
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.sc-discard-cancel,
+.sc-discard-confirm {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 3px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.sc-discard-cancel {
+  border: 1px solid #48545a;
+  background: #2a3338;
+  color: #dce5e2;
+}
+
+.sc-discard-cancel:hover,
+.sc-discard-cancel:focus-visible {
+  border-color: #66757d;
+  background: #344047;
+  color: #f3f7f5;
+}
+
+.sc-discard-confirm {
+  border: 1px solid #a85b57;
+  background: #8e3737;
+  color: #ffe9e9;
+}
+
+.sc-discard-confirm:hover,
+.sc-discard-confirm:focus-visible {
+  border-color: #d77a6f;
+  background: #a14343;
+  color: #fff;
 }
 
 .sc-file-menu {

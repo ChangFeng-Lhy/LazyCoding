@@ -438,6 +438,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/git", get(git::git_status))
         .route("/api/git/diff", get(git::git_diff))
         .route(git::ACTION_ROUTE, post(git::git_action))
+        .route(git::BATCH_ACTION_ROUTE, post(git::git_batch_action))
         .route("/api/commit/file", get(git::git_commit_file))
         .route("/api/timeline", get(git_timeline))
         .route("/api/head", get(git::git_head))
@@ -1418,8 +1419,10 @@ async fn request_guard(
         if !ws::request_host_allowed_with_authority(request.headers(), authority, &state) {
             return api_error(StatusCode::FORBIDDEN, "请求主机不受允许").into_response();
         }
-        let is_git_action = request.uri().path() == git::ACTION_ROUTE
-            && request.method() == axum::http::Method::POST;
+        let is_git_action = matches!(
+            request.uri().path(),
+            git::ACTION_ROUTE | git::BATCH_ACTION_ROUTE
+        ) && request.method() == axum::http::Method::POST;
         let origin = request.headers().get(axum::http::header::ORIGIN);
         let invalid_action_origin = is_git_action
             && (origin.is_some() || state.endpoint == EndpointKind::Lan)
@@ -1502,7 +1505,10 @@ fn public_client_ip(headers: &HeaderMap, peer: IpAddr) -> IpAddr {
 }
 
 fn public_api_route_allowed(path: &str, method: &axum::http::Method) -> bool {
-    if matches!(path, "/api/pair" | git::ACTION_ROUTE) {
+    if matches!(
+        path,
+        "/api/pair" | git::ACTION_ROUTE | git::BATCH_ACTION_ROUTE
+    ) {
         return *method == axum::http::Method::POST;
     }
     if path == "/api/pair/info" || path == "/api/remote/sessions" {
@@ -1528,8 +1534,11 @@ fn public_static_route_allowed(path: &str, method: &axum::http::Method) -> bool 
 }
 
 fn remote_git_access_allowed(request: &Request<Body>, state: &AppState) -> bool {
-    let is_action =
-        request.method() == axum::http::Method::POST && request.uri().path() == git::ACTION_ROUTE;
+    let is_action = request.method() == axum::http::Method::POST
+        && matches!(
+            request.uri().path(),
+            git::ACTION_ROUTE | git::BATCH_ACTION_ROUTE
+        );
     let is_read = request.method() == axum::http::Method::GET
         && matches!(
             request.uri().path(),
@@ -4569,23 +4578,21 @@ mod tests {
                     .finish();
                 format!("{}?{query}", git::ACTION_ROUTE)
             };
-            let send =
-                |route: String, token: Option<&str>, origin: Option<&str>, method: Method| {
-                    let mut request = api_json_request_for(
-                        endpoint,
-                        &route,
-                        method,
-                        token,
-                        json!({ "action": "stage", "file": "pick me", "code": "??" }),
-                    );
-                    request.headers_mut().remove(ORIGIN);
-                    if let Some(origin) = origin {
-                        request
-                            .headers_mut()
-                            .insert(ORIGIN, origin.parse().unwrap());
-                    }
-                    app.clone().oneshot(request)
-                };
+            let send = |route: String,
+                        token: Option<&str>,
+                        origin: Option<&str>,
+                        method: Method,
+                        body: Value| {
+                let mut request = api_json_request_for(endpoint, &route, method, token, body);
+                request.headers_mut().remove(ORIGIN);
+                if let Some(origin) = origin {
+                    request
+                        .headers_mut()
+                        .insert(ORIGIN, origin.parse().unwrap());
+                }
+                app.clone().oneshot(request)
+            };
+            let single_body = || json!({ "action": "stage", "file": "pick me", "code": "??" });
             let route = route_for(&root);
             let status_route = route.replacen(git::ACTION_ROUTE, "/api/git", 1);
             let status = || async {
@@ -4609,15 +4616,22 @@ mod tests {
                 status().await["changes"][0]["actions"],
                 json!(["discard", "stage", "ignore"])
             );
-            let denied = send(route.clone(), None, Some(&origin), Method::POST)
-                .await
-                .unwrap();
+            let denied = send(
+                route.clone(),
+                None,
+                Some(&origin),
+                Method::POST,
+                single_body(),
+            )
+            .await
+            .unwrap();
             assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
             let denied = send(
                 route.clone(),
                 Some(token),
                 Some("https://foreign.example"),
                 Method::POST,
+                single_body(),
             )
             .await
             .unwrap();
@@ -4630,9 +4644,15 @@ mod tests {
                     (format!("{route}&path=."), Some(origin.as_str())),
                     (route.clone(), None),
                 ] {
-                    let denied = send(route, Some(token), request_origin, Method::POST)
-                        .await
-                        .unwrap();
+                    let denied = send(
+                        route,
+                        Some(token),
+                        request_origin,
+                        Method::POST,
+                        single_body(),
+                    )
+                    .await
+                    .unwrap();
                     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
                 }
                 assert!(
@@ -4642,9 +4662,15 @@ mod tests {
                         .is_empty()
                 );
             }
-            let read = send(route.clone(), Some(token), Some(&origin), Method::GET)
-                .await
-                .unwrap();
+            let read = send(
+                route.clone(),
+                Some(token),
+                Some(&origin),
+                Method::GET,
+                single_body(),
+            )
+            .await
+            .unwrap();
             assert_eq!(
                 read.status(),
                 if endpoint == EndpointKind::Local {
@@ -4653,9 +4679,15 @@ mod tests {
                     StatusCode::FORBIDDEN
                 }
             );
-            let accepted = send(route.clone(), Some(token), Some(&origin), Method::POST)
-                .await
-                .unwrap();
+            let accepted = send(
+                route.clone(),
+                Some(token),
+                Some(&origin),
+                Method::POST,
+                single_body(),
+            )
+            .await
+            .unwrap();
             assert_eq!(accepted.status(), StatusCode::OK, "{endpoint:?}");
             assert_eq!(accepted.headers()[CACHE_CONTROL], "no-store");
             assert_eq!(
@@ -4664,12 +4696,51 @@ mod tests {
             );
 
             assert_eq!(status().await["staged"][0]["actions"], json!(["unstage"]));
-            let stale = send(route, Some(token), Some(&origin), Method::POST)
-                .await
-                .unwrap();
+            let stale = send(
+                route.clone(),
+                Some(token),
+                Some(&origin),
+                Method::POST,
+                single_body(),
+            )
+            .await
+            .unwrap();
             assert_eq!(stale.status(), StatusCode::CONFLICT);
             let body = axum::body::to_bytes(stale.into_body(), 4096).await.unwrap();
             assert!(serde_json::from_slice::<Value>(&body).unwrap()["error"].is_string());
+
+            let batch_route = route.replacen(git::ACTION_ROUTE, git::BATCH_ACTION_ROUTE, 1);
+            let batch_body = json!({
+                "action": "unstage",
+                "files": [{ "file": "pick me", "code": "A." }],
+            });
+            let denied = send(
+                batch_route.clone(),
+                Some(token),
+                Some("https://foreign.example"),
+                Method::POST,
+                batch_body.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            let accepted = send(
+                batch_route,
+                Some(token),
+                Some(&origin),
+                Method::POST,
+                batch_body,
+            )
+            .await
+            .unwrap();
+            assert_eq!(accepted.status(), StatusCode::OK, "{endpoint:?}");
+            assert_eq!(accepted.headers()[CACHE_CONTROL], "no-store");
+            assert!(
+                git::run_git(&root, &["ls-files"])
+                    .unwrap()
+                    .stdout
+                    .is_empty()
+            );
             fs::remove_dir_all(&context.state.config_dir).unwrap();
         }
     }

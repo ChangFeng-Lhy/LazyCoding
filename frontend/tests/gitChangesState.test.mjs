@@ -47,3 +47,14 @@ test('GitChanges 模板旧实现中会失败的回归断言', () => {
   assert.match(source, /v-if="stagedGroup\.rowsVisible"/)
   assert.match(source, /没有工作区更改/)
 })
+
+test('分组标题按可用动作提供暂存、取消暂存和丢弃入口', () => {
+  const source = readFileSync(new URL('../src/components/GitChanges.vue', import.meta.url), 'utf8')
+  assert.match(source, /v-if="staged\.length" class="sc-group-actions"/)
+  assert.match(source, /v-if="changes\.length" class="sc-group-actions"/)
+  assert.match(source, /data-group-action="unstage"/)
+  assert.match(source, /data-group-action="stage"/)
+  assert.match(source, /data-group-action="discard"/)
+  assert.match(source, /:aria-disabled="!changesStageFiles\.length \|\| actionBusy"/)
+  assert.match(source, /sc-discard-modal/)
+})

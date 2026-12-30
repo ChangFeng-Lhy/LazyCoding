@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::state::AppState;
 
 mod actions;
-pub use actions::{ACTION_ROUTE, git_action};
+pub use actions::{ACTION_ROUTE, BATCH_ACTION_ROUTE, git_action, git_batch_action};
 
 /// 单侧内容大小上限（512 KiB）：超过后不返回正文，避免把大文件整段送进浏览器。
 const MAX_SIDE_BYTES: u64 = 512 * 1024;

@@ -10,6 +10,7 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use super::*;
 
 pub const ACTION_ROUTE: &str = "/api/git/action";
+pub const BATCH_ACTION_ROUTE: &str = "/api/git/actions";
 
 // Serialize status checks and mutations from this server. Git still owns the index lock.
 static ACTION_LOCK: Mutex<()> = Mutex::new(());
@@ -27,6 +28,21 @@ pub(super) enum Action {
 #[serde(rename_all = "camelCase")]
 pub struct ActionRequest {
     action: Action,
+    file: String,
+    code: String,
+    orig_path: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchActionRequest {
+    action: Action,
+    files: Vec<BatchActionFile>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchActionFile {
     file: String,
     code: String,
     orig_path: Option<String>,
@@ -66,6 +82,42 @@ pub async fn git_action(
     })
     .await
     .unwrap_or_else(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Git 文件操作未完成"))
+}
+
+pub async fn git_batch_action(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    query: Result<Query<RepoQuery>, QueryRejection>,
+    body: Result<Json<BatchActionRequest>, JsonRejection>,
+) -> Response {
+    if let Err(response) = require_auth(&headers, &state) {
+        return response;
+    }
+    let Ok(Query(query)) = query else {
+        return api_error(StatusCode::BAD_REQUEST, "仓库路径参数无效");
+    };
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(error) => return api_error(error.status(), "Git 批量操作参数无效"),
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let _lock = ACTION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let result = open_repo_with(&state, query.path.as_deref(), action_git)
+            .map_err(OpenRepoError::into_response)
+            .and_then(|repo| {
+                validate_git_dir(&repo)?;
+                apply_batch_action(&repo, &body)
+            });
+        match result {
+            Ok(applied) => json_value(json!({ "ok": true, "applied": applied })),
+            Err(response) => response,
+        }
+    })
+    .await
+    .unwrap_or_else(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Git 批量操作未完成"))
 }
 
 fn action_git(root: &Path, args: &[&str]) -> io::Result<Output> {
@@ -261,6 +313,194 @@ impl<'a> ActionAvailability<'a> {
         }
         actions
     }
+}
+
+struct PreparedAction {
+    action: Action,
+    file: String,
+    path: PathBuf,
+    paths: Vec<String>,
+    untracked: bool,
+}
+
+fn prepare_batch_action<'a>(
+    repo: &Repo,
+    records: &[StatusRecord<'a>],
+    availability: &ActionAvailability<'a>,
+    request: &ActionRequest,
+) -> Result<PreparedAction, Response> {
+    let path = action_path(repo, &request.file)?;
+    if let Some(old) = &request.orig_path {
+        normalize_repo_path(old)?;
+    }
+
+    let staged = request.action == Action::Unstage;
+    let record = records
+        .iter()
+        .find(|record| {
+            record.path == request.file.as_bytes()
+                && record.code == request.code
+                && record.orig_path == request.orig_path.as_deref().map(str::as_bytes)
+                && if staged {
+                    record.staged()
+                } else {
+                    record.unstaged()
+                }
+        })
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::CONFLICT,
+                format!("“{}”的 Git 状态已变化，请刷新后重试", request.file),
+            )
+        })?;
+
+    if !availability
+        .for_row(repo, record, staged)
+        .contains(&request.action)
+    {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            format!("“{}”当前不支持该 Git 操作", request.file),
+        ));
+    }
+
+    let mut paths = vec![request.file.clone()];
+    if staged && record.xy().0 == 'R' {
+        paths.extend(request.orig_path.clone());
+    }
+    let untracked = record.untracked();
+    if !(request.action == Action::Discard && untracked) {
+        let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        check_index_paths(repo, &path_refs, false)?;
+        if staged && let Some(head) = &repo.head_hash {
+            check_head_paths(repo, &path_refs, head)?;
+        }
+    }
+    if staged && repo.head_hash.is_none() {
+        let branch = git_output(repo, &["symbolic-ref", "--quiet", "HEAD"])?;
+        if !branch.starts_with(b"refs/heads/") {
+            return Err(api_error(StatusCode::CONFLICT, "无法确认当前分支尚无提交"));
+        }
+    }
+
+    Ok(PreparedAction {
+        action: request.action,
+        file: request.file.clone(),
+        path,
+        paths,
+        untracked,
+    })
+}
+
+fn execute_prepared_action(repo: &Repo, prepared: &PreparedAction) -> Result<(), Response> {
+    if prepared.action == Action::Discard && prepared.untracked {
+        fs::remove_file(&prepared.path).map_err(|error| file_error("无法删除未跟踪文件", error))?;
+        return Ok(());
+    }
+
+    let paths: Vec<&str> = prepared.paths.iter().map(String::as_str).collect();
+    match prepared.action {
+        Action::Discard => {
+            git_output(repo, &["restore", "--worktree", "--", &prepared.file])?;
+        }
+        Action::Stage => {
+            git_output(repo, &["add", "-A", "--", &prepared.file])?;
+        }
+        Action::Unstage => {
+            if let Some(head) = &repo.head_hash {
+                let source = format!("--source={head}");
+                let mut args = vec!["restore", "--staged", &source, "--"];
+                args.extend(paths);
+                git_output(repo, &args)?;
+            } else {
+                let mut args = vec!["update-index", "--force-remove", "--"];
+                args.extend(paths);
+                git_output(repo, &args)?;
+            }
+        }
+        Action::Ignore => unreachable!("batch actions reject ignore"),
+    }
+    Ok(())
+}
+
+fn batch_execution_error(status: StatusCode, applied: usize, failed_path: &str) -> Response {
+    let message = match status {
+        StatusCode::CONFLICT => "Git 状态在批量操作过程中发生变化",
+        StatusCode::FORBIDDEN => "批量操作的路径不再允许访问",
+        StatusCode::SERVICE_UNAVAILABLE => "Git 在批量操作过程中不可用",
+        _ => "Git 无法完成该文件操作",
+    };
+    let mut response = (
+        status,
+        Json(json!({
+            "error": message,
+            "applied": applied,
+            "failedPath": failed_path,
+        })),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+fn apply_batch_action(repo: &Repo, request: &BatchActionRequest) -> Result<usize, Response> {
+    if request.action == Action::Ignore {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "批量操作不支持加入 ignore",
+        ));
+    }
+    if request.files.is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "没有可执行的 Git 文件操作",
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    if request
+        .files
+        .iter()
+        .any(|file| !seen.insert(file.file.as_str()))
+    {
+        return Err(api_error(StatusCode::BAD_REQUEST, "批量操作包含重复文件"));
+    }
+
+    let output = git_output(
+        repo,
+        &["status", "--porcelain=v2", "-z", "--untracked-files=all"],
+    )?;
+    let records = parse_status(&output)
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    let availability = ActionAvailability::new(repo, &records);
+    let mut prepared = Vec::with_capacity(request.files.len());
+    for file in &request.files {
+        let action_request = ActionRequest {
+            action: request.action,
+            file: file.file.clone(),
+            code: file.code.clone(),
+            orig_path: file.orig_path.clone(),
+        };
+        prepared.push(prepare_batch_action(
+            repo,
+            &records,
+            &availability,
+            &action_request,
+        )?);
+    }
+
+    for (index, action) in prepared.iter().enumerate() {
+        if let Err(response) = execute_prepared_action(repo, action) {
+            return Err(batch_execution_error(
+                response.status(),
+                index,
+                &action.file,
+            ));
+        }
+    }
+    Ok(prepared.len())
 }
 
 fn apply_action(repo: &Repo, request: &ActionRequest) -> Result<(), Response> {

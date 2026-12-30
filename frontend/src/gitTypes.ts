@@ -1,4 +1,5 @@
 export type GitFileAction = 'discard' | 'stage' | 'ignore' | 'unstage'
+export type GitBulkAction = Exclude<GitFileAction, 'ignore'>
 
 export type GitFile = {
   path: string

@@ -4,7 +4,13 @@ import { FitAddon } from '@xterm/addon-fit'
 import { Terminal } from '@xterm/xterm'
 import * as QRCode from 'qrcode'
 import GitChanges from './components/GitChanges.vue'
-import { resolveWorktreeSelection, selectionKey, worktreeFiles, type GitFileMutation } from './gitChangesState'
+import {
+  mutationAffectsSelection,
+  resolveWorktreeSelection,
+  selectionKey,
+  worktreeFiles,
+  type WorktreeMutation,
+} from './gitChangesState'
 import { useGitFileActions } from './useGitFileActions'
 import GitHistory from './components/GitHistory.vue'
 import GitBranchFilter from './components/GitBranchFilter.vue'
@@ -595,7 +601,13 @@ const terminalFontStyle = computed(() => ({
 }))
 const activeProject = computed(() => projects.value.find(project => project.path === activePath.value))
 const activeGitProject = computed(() => activeProject.value)
-const { busy: gitActionBusy, busyPath: gitActionPath, feedback: gitActionFeedback, run: runGitAction } = useGitFileActions({
+const {
+  busy: gitActionBusy,
+  busyPath: gitActionPath,
+  feedback: gitActionFeedback,
+  run: runGitAction,
+  runBatch: runGitBatchAction,
+} = useGitFileActions({
   path: () => activeGitProject.value?.path,
   token: () => authToken.value,
   async refresh(path, mutation) {
@@ -1238,7 +1250,7 @@ const historyEmptyHint = computed(() => {
   return ''
 })
 
-async function refreshGit(project: Project, showLoading = false, actionRefresh?: { mutation?: GitFileMutation }) {
+async function refreshGit(project: Project, showLoading = false, actionRefresh?: { mutation?: WorktreeMutation }) {
   if (!actionRefresh && gitActionPath.value === project.path) return
   gitRequests.get(project.path)?.controller.abort()
   const controller = new AbortController()
@@ -1395,12 +1407,12 @@ async function refreshTimeline(project: Project, loadMore = false, silent = fals
   }
 }
 
-async function reconcileSelection(mutation?: GitFileMutation) {
+async function reconcileSelection(mutation?: WorktreeMutation) {
   const project = activeGitProject.value
   const current = selection.value
   const diffOpen = mainView.value === 'diff'
   if (!project || !current || current.commitHash || (!diffOpen && !mutation)) return
-  const target = mutation && current.key === selectionKey(mutation.file) ? mutation : undefined
+  const target = mutation && mutationAffectsSelection(mutation, current.file) ? mutation : undefined
   const exists = resolveWorktreeSelection(worktreeFiles(project.staged, project.files), current.file, target)
   if (!exists) {
     if (target) workspace.dispatch({ type: 'view/clearDiffSelection' })
@@ -4002,6 +4014,7 @@ refreshTimer = window.setInterval(() => {
             :action-busy="gitActionBusy"
             :action-feedback="gitActionFeedback"
             :run-action="runGitAction"
+            :run-batch="runGitBatchAction"
             @select="selectWorktreeFile"
             @navigate="navigateChange"
             @refresh="refreshActive(true)"

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import FileIcon from './FileIcon.vue'
-import type { GitFile, GitFileAction } from '../gitTypes'
+import type { GitBulkAction, GitFile, GitFileAction } from '../gitTypes'
 import {
   clampMenuPosition,
   gitActionLabels,
@@ -9,6 +9,7 @@ import {
   resolveWorktreeSelection,
   selectionKey as fileKey,
   worktreeFiles,
+  type GitFileBatchMutation,
   type GitFileMutation,
 } from '../gitChangesState'
 
@@ -22,8 +23,9 @@ const props = defineProps<{
   flat: boolean
   projectPath?: string
   actionBusy: boolean
-  actionFeedback: { path: string; message: string; error: boolean } | null
+  actionFeedback: { path?: string; message: string; error: boolean } | null
   runAction: (mutation: GitFileMutation) => Promise<void>
+  runBatch: (mutation: GitFileBatchMutation) => Promise<void>
 }>()
 
 const emit = defineEmits<{
@@ -170,6 +172,43 @@ const changesRows = computed(() => props.flat ? flatRows(props.changes, 'change'
 const stagedGroup = computed(() => resolveStagedGroupDisplay(props.staged.length, stagedExpanded.value))
 const rootEl = ref<HTMLElement | null>(null)
 
+function eligibleBulkFiles(group: 'staged' | 'change', action: GitBulkAction) {
+  const files = group === 'staged' ? props.staged : props.changes
+  return files
+    .filter(file => file.actions?.includes(action))
+    .map(file => ({ ...file, staged: group === 'staged' }))
+}
+
+const stagedUnstageFiles = computed(() => eligibleBulkFiles('staged', 'unstage'))
+const changesStageFiles = computed(() => eligibleBulkFiles('change', 'stage'))
+const changesDiscardFiles = computed(() => eligibleBulkFiles('change', 'discard'))
+
+function bulkActionTitle(label: string, eligibleCount: number, totalCount: number, emptyReason: string) {
+  if (!eligibleCount) return emptyReason
+  return eligibleCount < totalCount
+    ? `${label}（${eligibleCount}/${totalCount}）`
+    : `${label}（${eligibleCount}）`
+}
+
+const stagedUnstageTitle = computed(() => bulkActionTitle(
+  '取消暂存全部更改',
+  stagedUnstageFiles.value.length,
+  props.staged.length,
+  '没有可取消暂存的文件',
+))
+const changesStageTitle = computed(() => bulkActionTitle(
+  '暂存全部更改',
+  changesStageFiles.value.length,
+  props.changes.length,
+  '没有可暂存的更改',
+))
+const changesDiscardTitle = computed(() => bulkActionTitle(
+  '丢弃全部更改',
+  changesDiscardFiles.value.length,
+  props.changes.length,
+  '没有可丢弃的工作区更改',
+))
+
 watch(() => props.staged.length, async (next, previous) => {
   if (previous <= 0 || next > 0) return
 
@@ -188,7 +227,7 @@ watch(() => props.staged.length, async (next, previous) => {
     target = [...root.querySelectorAll<HTMLElement>('[data-git-group="change"] .sc-tree-row')]
       .find(row => row.dataset.path === focusedPath) ?? null
   }
-  target ??= root.querySelector<HTMLElement>('[data-git-group="change"] .sc-group-head')
+  target ??= root.querySelector<HTMLElement>('[data-git-group="change"] .sc-group-toggle')
   target ??= document.querySelector<HTMLElement>('.pane-heading button[title="刷新 Git 状态"]')
   target?.focus()
 })
@@ -196,6 +235,127 @@ watch(() => props.staged.length, async (next, previous) => {
 function toggleStagedGroup() {
   if (stagedGroup.value.empty) return
   stagedExpanded.value = !stagedExpanded.value
+}
+
+const discardConfirmation = shallowRef<{ files: GitFile[] } | null>(null)
+const discardDialogEl = ref<HTMLElement | null>(null)
+const discardCancelButton = ref<HTMLButtonElement | null>(null)
+let discardTrigger: HTMLElement | null = null
+
+async function openDiscardDialog(event: MouseEvent) {
+  if (props.actionBusy || !changesDiscardFiles.value.length) return
+  discardTrigger = event.currentTarget as HTMLElement
+  discardConfirmation.value = { files: changesDiscardFiles.value.map(file => ({ ...file })) }
+  await nextTick()
+  discardCancelButton.value?.focus({ preventScroll: true })
+}
+
+function closeDiscardDialog(restoreFocus = true) {
+  const trigger = discardTrigger
+  discardConfirmation.value = null
+  discardTrigger = null
+  if (restoreFocus) void nextTick(() => {
+    if (trigger?.isConnected && trigger.getAttribute('aria-disabled') !== 'true') {
+      trigger.focus({ preventScroll: true })
+    }
+  })
+}
+
+function onDiscardDialogKey(event: KeyboardEvent) {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    closeDiscardDialog(true)
+    return
+  }
+  if (event.key !== 'Tab') return
+  const dialog = discardDialogEl.value
+  const controls = dialog
+    ? [...dialog.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')]
+    : []
+  if (!controls.length) {
+    event.preventDefault()
+    dialog?.focus({ preventScroll: true })
+    return
+  }
+  const first = controls[0]!
+  const last = controls[controls.length - 1]!
+  const active = document.activeElement
+  if (event.shiftKey && (active === first || !dialog?.contains(active))) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && (active === last || !dialog?.contains(active))) {
+    event.preventDefault()
+    first.focus()
+  }
+}
+
+function findRowByKey(root: HTMLElement, key: string) {
+  return [...root.querySelectorAll<HTMLElement>('[data-git-file-key]')]
+    .find(element => element.dataset.gitFileKey === key) ?? null
+}
+
+function findRowByPath(root: HTMLElement, path: string) {
+  return [...root.querySelectorAll<HTMLElement>('.sc-tree-row[data-path]')]
+    .find(element => element.dataset.path === path) ?? null
+}
+
+function focusBulkFallback(root: HTMLElement, group: 'staged' | 'change') {
+  return root.querySelector<HTMLElement>(`[data-git-group="${group}"] .sc-group-toggle`)
+    ?? root.querySelector<HTMLElement>('.sc-state[tabindex], .sc-error-actions button')
+    ?? root.querySelector<HTMLElement>('.sc-nav')
+}
+
+async function runBulkAction(
+  action: GitBulkAction,
+  group: 'staged' | 'change',
+  files: GitFile[],
+  trigger: HTMLElement | null,
+) {
+  if (props.actionBusy || !files.length) return
+  const project = props.projectPath
+  const previousFiles = allFiles.value
+  const selectedIndexBefore = selectedIndex.value
+  const selectedFile = previousFiles[selectedIndexBefore]
+  const mutation: GitFileBatchMutation = {
+    action,
+    files: files.map(file => ({ ...file, staged: group === 'staged' })),
+  }
+
+  await props.runBatch(mutation)
+  await nextTick()
+  const root = rootEl.value
+  if (!root || props.projectPath !== project) return
+  const active = document.activeElement
+  if (trigger?.isConnected && trigger.getAttribute('aria-disabled') !== 'true' && active === trigger) return
+
+  let target = props.selectedKey ? findRowByKey(root, props.selectedKey) : null
+  if (!target && selectedFile) {
+    const remainingPaths = new Set(allFiles.value.map(file => file.path))
+    const next = previousFiles.slice(selectedIndexBefore + 1).find(file => remainingPaths.has(file.path))
+      ?? previousFiles.slice(0, selectedIndexBefore).reverse().find(file => remainingPaths.has(file.path))
+    target = next ? findRowByPath(root, next.path) : findRowByPath(root, selectedFile.path)
+  }
+  target ??= focusBulkFallback(root, group)
+  target?.focus({ preventScroll: true })
+}
+
+function onGroupAction(
+  action: 'stage' | 'unstage',
+  group: 'staged' | 'change',
+  event: MouseEvent,
+) {
+  const files = action === 'stage' ? changesStageFiles.value : stagedUnstageFiles.value
+  void runBulkAction(action, group, files, event.currentTarget as HTMLElement)
+}
+
+async function confirmDiscardAll() {
+  const pending = discardConfirmation.value
+  if (!pending) return
+  const trigger = discardTrigger
+  discardConfirmation.value = null
+  discardTrigger = null
+  await runBulkAction('discard', 'change', pending.files, trigger)
 }
 
 const menu = shallowRef<{ file: GitFile; trigger: HTMLElement } | null>(null)
@@ -304,7 +464,7 @@ async function invokeAction(action: GitFileAction) {
   const replacement = resolveWorktreeSelection(allFiles.value, context.file, mutation)
   const row = replacement && [...root.querySelectorAll<HTMLElement>('[data-git-file-key]')]
     .find(element => element.dataset.gitFileKey === fileKey(replacement))
-  const fallback = root.querySelector<HTMLElement>('[data-git-group="change"] .sc-group-head, .sc-error-actions button')
+  const fallback = root.querySelector<HTMLElement>('[data-git-group="change"] .sc-group-toggle, .sc-error-actions button')
     ?? root.querySelector<HTMLElement>('.sc-nav')
   const target = row || fallback
   target?.focus({ preventScroll: true })
@@ -317,6 +477,18 @@ watch([allFiles, () => props.projectPath, () => props.error, () => props.flat], 
   if (path !== previousPath || flat !== previousFlat || error || !current
     || current.code !== context.file.code || current.origPath !== context.file.origPath
     || current.actions?.join() !== context.file.actions?.join()) closeMenu(!error && path === previousPath)
+})
+
+watch(() => props.projectPath, () => {
+  if (discardConfirmation.value) closeDiscardDialog(false)
+})
+
+watch(() => props.changes, changes => {
+  if (!discardConfirmation.value) return
+  const current = new Set(changes.map(file => file.path))
+  if (!discardConfirmation.value.files.every(file => current.has(file.path))) {
+    closeDiscardDialog(true)
+  }
 })
 
 onMounted(() => {
@@ -393,7 +565,7 @@ async function copyDiagnostics() {
     <div v-if="actionBusy" class="sc-action-feedback" role="status">正在更新 Git 更改…</div>
     <div v-else-if="actionFeedback" class="sc-action-feedback" :class="{ failed: actionFeedback.error }"
       :role="actionFeedback.error ? 'alert' : 'status'" :title="actionFeedback.path">
-      {{ actionFeedback.message }} · {{ actionFeedback.path }}
+      {{ actionFeedback.message }}<template v-if="actionFeedback.path"> · {{ actionFeedback.path }}</template>
     </div>
     <div v-if="error" class="sc-error-state" role="alert">
       <div class="sc-error-icon">!</div>
@@ -420,21 +592,38 @@ async function copyDiagnostics() {
         <span class="sc-total">{{ total ? `${total} 个变更` : '无变更' }}</span>
       </div>
 
-      <div v-if="noRepo" class="sc-state">
+      <div v-if="noRepo" class="sc-state" tabindex="-1">
         <strong>不是 Git 仓库</strong>
         <p>此文件夹尚未初始化 Git 仓库</p>
       </div>
-      <div v-else-if="!total && !loading" class="sc-state">
+      <div v-else-if="!total && !loading" class="sc-state" tabindex="-1">
         <strong>工作区干净</strong>
         <p>没有可显示的变更</p>
       </div>
       <div v-else class="sc-groups" :class="{ under: loading }">
         <section class="sc-group" data-git-group="staged">
-          <button class="sc-group-head" type="button" data-workspace-focus-key="changes:group:staged" :aria-expanded="stagedGroup.expanded" :aria-disabled="stagedGroup.empty ? 'true' : undefined" @click="toggleStagedGroup">
-            <span class="sc-chevron" :class="{ open: stagedGroup.expanded }">›</span>
-            <span class="sc-group-title">暂存的更改</span>
-            <span class="sc-group-count">{{ staged.length }}</span>
-          </button>
+          <div class="sc-group-head">
+            <button class="sc-group-toggle" type="button" data-workspace-focus-key="changes:group:staged" :aria-expanded="stagedGroup.expanded" :aria-disabled="stagedGroup.empty ? 'true' : undefined" @click="toggleStagedGroup">
+              <span class="sc-chevron" :class="{ open: stagedGroup.expanded }">›</span>
+              <span class="sc-group-title">暂存的更改</span>
+              <span class="sc-group-count">{{ staged.length }}</span>
+            </button>
+            <div v-if="staged.length" class="sc-group-actions" role="group" aria-label="暂存更改操作">
+              <button
+                class="sc-group-action"
+                type="button"
+                data-group-action="unstage"
+                :aria-disabled="!stagedUnstageFiles.length || actionBusy"
+                :title="stagedUnstageTitle"
+                :aria-label="stagedUnstageTitle"
+                @click="onGroupAction('unstage', 'staged', $event)"
+              >
+                <svg class="sc-group-action-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true" focusable="false">
+                  <path d="M3 8h10" />
+                </svg>
+              </button>
+            </div>
+          </div>
           <div v-if="stagedGroup.rowsVisible" class="sc-tree">
             <button
               v-for="row in stagedRows"
@@ -475,11 +664,42 @@ async function copyDiagnostics() {
         </section>
 
         <section class="sc-group" data-git-group="change">
-          <button class="sc-group-head" type="button" data-workspace-focus-key="changes:group:change" :aria-expanded="changesExpanded" @click="changesExpanded = !changesExpanded">
-            <span class="sc-chevron" :class="{ open: changesExpanded }">›</span>
-            <span class="sc-group-title">更改</span>
-            <span class="sc-group-count">{{ changes.length }}</span>
-          </button>
+          <div class="sc-group-head">
+            <button class="sc-group-toggle" type="button" data-workspace-focus-key="changes:group:change" :aria-expanded="changesExpanded" @click="changesExpanded = !changesExpanded">
+              <span class="sc-chevron" :class="{ open: changesExpanded }">›</span>
+              <span class="sc-group-title">更改</span>
+              <span class="sc-group-count">{{ changes.length }}</span>
+            </button>
+            <div v-if="changes.length" class="sc-group-actions" role="group" aria-label="工作区更改操作">
+              <button
+                class="sc-group-action"
+                type="button"
+                data-group-action="stage"
+                :aria-disabled="!changesStageFiles.length || actionBusy"
+                :title="changesStageTitle"
+                :aria-label="changesStageTitle"
+                @click="onGroupAction('stage', 'change', $event)"
+              >
+                <svg class="sc-group-action-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true" focusable="false">
+                  <path d="M8 3v10M3 8h10" />
+                </svg>
+              </button>
+              <button
+                class="sc-group-action discard"
+                type="button"
+                data-group-action="discard"
+                :aria-disabled="!changesDiscardFiles.length || actionBusy"
+                :title="changesDiscardTitle"
+                :aria-label="changesDiscardTitle"
+                @click="openDiscardDialog"
+              >
+                <svg class="sc-group-action-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                  <path d="M4.2 5.3h5.3a3.1 3.1 0 0 1 0 6.2H5.2" />
+                  <path d="m6.2 2.9-2.5 2.4 2.5 2.5" />
+                </svg>
+              </button>
+            </div>
+          </div>
           <div v-if="changesExpanded && changesRows.length" class="sc-tree">
             <button
               v-for="row in changesRows"
@@ -531,6 +751,29 @@ async function copyDiagnostics() {
           @focus="activeAction = index" @click="invokeAction(action)">
           {{ gitActionLabels[action] }}
         </button>
+      </div>
+    </Teleport>
+
+    <Teleport to="body">
+      <div v-if="discardConfirmation" class="modal-backdrop sc-discard-backdrop" @click.self="closeDiscardDialog(true)">
+        <section ref="discardDialogEl" class="folder-modal sc-discard-modal" role="dialog" aria-modal="true"
+          aria-labelledby="sc-discard-title" aria-describedby="sc-discard-description" tabindex="-1"
+          @keydown="onDiscardDialogKey">
+          <header>
+            <div>
+              <h2 id="sc-discard-title">丢弃全部更改？</h2>
+              <p>只影响“更改”分组中的工作区内容</p>
+            </div>
+          </header>
+          <div id="sc-discard-description" class="sc-discard-copy">
+            <p>将永久丢弃 <strong>{{ discardConfirmation.files.length }}</strong> 个文件的工作区更改。已暂存的内容不会受影响。</p>
+            <p class="sc-discard-warning">此操作无法撤销。</p>
+          </div>
+          <footer>
+            <button ref="discardCancelButton" class="sc-discard-cancel" type="button" @click="closeDiscardDialog(true)">取消</button>
+            <button class="sc-discard-confirm" type="button" @click="confirmDiscardAll">丢弃全部</button>
+          </footer>
+        </section>
       </div>
     </Teleport>
   </div>

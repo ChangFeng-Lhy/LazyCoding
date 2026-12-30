@@ -90,12 +90,125 @@ impl Fixture {
         let repo = self.repo();
         ActionAvailability::new(&repo, &records).for_row(&repo, record, staged)
     }
+
+    fn batch(
+        &self,
+        action: Action,
+        files: &[(&str, &str, Option<&str>)],
+    ) -> Result<usize, Response> {
+        let repo = self.repo();
+        validate_git_dir(&repo)?;
+        apply_batch_action(
+            &repo,
+            &BatchActionRequest {
+                action,
+                files: files
+                    .iter()
+                    .map(|(file, code, orig_path)| BatchActionFile {
+                        file: (*file).into(),
+                        code: (*code).into(),
+                        orig_path: orig_path.map(str::to_owned),
+                    })
+                    .collect(),
+            },
+        )
+    }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn batch_stage_unstage_and_discard_are_scoped_to_their_group() {
+    let repo = Fixture::new();
+    repo.write("a", "head\n");
+    repo.write("b", "head\n");
+    repo.commit();
+    repo.write("a", "working a\n");
+    repo.write("b", "working b\n");
+    repo.write("c", "untracked\n");
+
+    assert_eq!(
+        repo.batch(
+            Action::Stage,
+            &[("a", ".M", None), ("b", ".M", None), ("c", "??", None)]
+        )
+        .unwrap(),
+        3
+    );
+    assert_eq!(repo.git(&["diff", "--cached", "--name-only"]), "a\nb\nc\n");
+
+    repo.write("a", "after stage\n");
+    assert_eq!(
+        repo.batch(
+            Action::Unstage,
+            &[("a", "MM", None), ("b", "M.", None), ("c", "A.", None)]
+        )
+        .unwrap(),
+        3
+    );
+    assert_eq!(repo.git(&["diff", "--cached", "--name-only"]), "");
+    assert!(!repo.git(&["ls-files"]).lines().any(|line| line == "c"));
+    assert_eq!(repo.read("a"), "after stage\n");
+    assert_eq!(repo.read("b"), "working b\n");
+    assert_eq!(repo.read("c"), "untracked\n");
+
+    assert_eq!(
+        repo.batch(
+            Action::Discard,
+            &[("a", ".M", None), ("b", ".M", None), ("c", "??", None)]
+        )
+        .unwrap(),
+        3
+    );
+    assert_eq!(repo.read("a"), "head\n");
+    assert_eq!(repo.read("b"), "head\n");
+    assert!(!repo.0.join("c").exists());
+}
+
+#[test]
+fn batch_prevalidation_rejects_stale_entry_before_any_mutation() {
+    let repo = Fixture::new();
+    repo.write("a", "head\n");
+    repo.write("b", "head\n");
+    repo.commit();
+    repo.write("a", "working a\n");
+    repo.write("b", "working b\n");
+
+    let stale = repo
+        .batch(Action::Discard, &[("a", ".M", None), ("b", "MM", None)])
+        .unwrap_err();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(repo.read("a"), "working a\n");
+    assert_eq!(repo.read("b"), "working b\n");
+    assert_eq!(repo.git(&["diff", "--cached", "--name-only"]), "");
+}
+
+#[test]
+fn batch_rejects_empty_duplicate_and_ignore_requests() {
+    let repo = Fixture::new();
+    repo.write("a", "content\n");
+
+    assert_eq!(
+        repo.batch(Action::Stage, &[]).unwrap_err().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        repo.batch(Action::Stage, &[("a", "??", None), ("a", "??", None)])
+            .unwrap_err()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        repo.batch(Action::Ignore, &[("a", "??", None)])
+            .unwrap_err()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(!repo.0.join(".gitignore").exists());
 }
 
 #[test]

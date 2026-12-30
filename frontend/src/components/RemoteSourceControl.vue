@@ -3,7 +3,13 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import DiffPanel, { type DiffPayload } from './DiffPanel.vue'
 import GitBranchFilter from './GitBranchFilter.vue'
 import GitChanges from './GitChanges.vue'
-import { resolveWorktreeSelection, selectionKey, worktreeFiles, type GitFileMutation } from '../gitChangesState'
+import {
+  mutationAffectsSelection,
+  resolveWorktreeSelection,
+  selectionKey,
+  worktreeFiles,
+  type WorktreeMutation,
+} from '../gitChangesState'
 import { useGitFileActions } from '../useGitFileActions'
 import GitHistory from './GitHistory.vue'
 import type {
@@ -72,7 +78,13 @@ const view = ref<'source' | 'diff'>('source')
 const diffData = ref<DiffPayload | null>(null)
 const diffLoading = ref(false)
 const diffError = ref('')
-const { busy: gitActionBusy, busyPath: gitActionPath, feedback: gitActionFeedback, run: runGitAction } = useGitFileActions({
+const {
+  busy: gitActionBusy,
+  busyPath: gitActionPath,
+  feedback: gitActionFeedback,
+  run: runGitAction,
+  runBatch: runGitBatchAction,
+} = useGitFileActions({
   path: () => props.project.path,
   token: () => props.token,
   async refresh(path, mutation) {
@@ -181,7 +193,7 @@ function sameFilter(left: HistoryFilter, right: HistoryFilter) {
     && left.refs.every((ref, index) => ref === right.refs[index])
 }
 
-async function refreshGit(showLoading = false, actionRefresh?: { mutation?: GitFileMutation }) {
+async function refreshGit(showLoading = false, actionRefresh?: { mutation?: WorktreeMutation }) {
   if (!props.project.path || (!actionRefresh && gitActionPath.value === props.project.path)) return
   gitRequest?.controller.abort()
   const controller = new AbortController()
@@ -379,11 +391,11 @@ function toggleCommit(commit: TimelineCommit) {
   if (!commitDetails.value[commit.hash]?.data) loadCommitDetail(commit)
 }
 
-async function reconcileSelection(mutation?: GitFileMutation) {
+async function reconcileSelection(mutation?: WorktreeMutation) {
   const current = selection.value
   const diffOpen = view.value === 'diff'
   if (!current || current.commitHash || (!diffOpen && !mutation)) return
-  const target = mutation && current.key === selectionKey(mutation.file) ? mutation : undefined
+  const target = mutation && mutationAffectsSelection(mutation, current.file) ? mutation : undefined
   const exists = resolveWorktreeSelection(worktreeFiles(staged.value, files.value), current.file, target)
   if (!exists) {
     if (target) selection.value = null
@@ -571,6 +583,7 @@ onBeforeUnmount(abortRequests)
             :action-busy="gitActionBusy"
             :action-feedback="gitActionFeedback"
             :run-action="runGitAction"
+            :run-batch="runGitBatchAction"
             @select="selectWorktreeFile"
             @navigate="navigateChange"
             @refresh="refreshGit(true)"

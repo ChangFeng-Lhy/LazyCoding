@@ -1,12 +1,28 @@
-import type { GitFile, GitFileAction } from './gitTypes'
+import type { GitBulkAction, GitFile, GitFileAction } from './gitTypes'
 
 export type GitFileMutation = { action: GitFileAction; file: GitFile }
+export type GitFileBatchMutation = { action: GitBulkAction; files: GitFile[] }
+export type WorktreeMutation = GitFileMutation | GitFileBatchMutation
 
 export const gitActionLabels: Record<GitFileAction, string> = {
   discard: '撤销更改',
   stage: '暂存更改',
   ignore: '加入 ignore',
   unstage: '取消暂存',
+}
+
+export const gitBatchActionLabels: Record<GitBulkAction, string> = {
+  discard: '丢弃全部更改',
+  stage: '暂存全部更改',
+  unstage: '取消暂存全部',
+}
+
+export function gitBatchSuccessMessage(action: GitBulkAction, count: number) {
+  switch (action) {
+    case 'stage': return `已暂存 ${count} 个更改`
+    case 'unstage': return `已取消暂存 ${count} 个更改`
+    case 'discard': return `已丢弃 ${count} 个工作区更改`
+  }
 }
 
 export function selectionKey(file: GitFile) {
@@ -20,13 +36,28 @@ export function worktreeFiles(staged: GitFile[], changes: GitFile[]) {
   ]
 }
 
+export function mutationAffectsSelection(mutation: WorktreeMutation, current: GitFile) {
+  if ('file' in mutation) return selectionKey(current) === selectionKey(mutation.file)
+  return mutation.files.some(file =>
+    selectionKey(file) === selectionKey(current)
+    || (file.path === current.path && !!file.staged === !!current.staged),
+  )
+}
+
 export function resolveWorktreeSelection(
   files: GitFile[],
   current: GitFile,
-  mutation?: GitFileMutation,
+  mutation?: WorktreeMutation,
 ) {
-  if (mutation && selectionKey(current) === selectionKey(mutation.file)) {
-    const { action, file } = mutation
+  if (mutation) {
+    const file = 'file' in mutation
+      ? (selectionKey(current) === selectionKey(mutation.file) ? mutation.file : undefined)
+      : mutation.files.find(candidate => selectionKey(candidate) === selectionKey(current))
+    if (!file) {
+      return files.find(candidate => selectionKey(candidate) === selectionKey(current))
+        ?? files.find(candidate => candidate.path === current.path)
+    }
+    const { action } = mutation
     if (action === 'stage' || action === 'unstage') {
       const moved = files.find(candidate => candidate.path === file.path && !!candidate.staged === (action === 'stage'))
       if (moved) return moved
