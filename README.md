@@ -8,7 +8,7 @@ Lazy Coding 是一个运行在本机的浏览器终端。Rust 服务在项目目
 - 支持本机 shell、终端重连和多标签页会话同步
 - 提供 Git 状态、提交历史和差异查看
 - 可通过局域网连接手机、平板和其他电脑
-- 支持固定 `3397` 端口的公网 HTTPS / WSS 入口，并可由 HTTPS 反向代理在标准 `443` 提供公网远程访问
+- 支持由公网服务器托管正常本地工作台页面并转发请求，本机 `myserver` 主动连接，公网访问等同于正常本地工作台（无密码直通）
 - Windows 使用 ConPTY，支持 CMD、Windows PowerShell、PowerShell 7 和 Git Bash
 
 ## 环境要求
@@ -73,7 +73,8 @@ cargo build --release --bins
 构建产物如下
 
 - `frontend/dist` 是前端静态文件目录
-- `target/release/myserver` 是服务程序
+- `target/release/myserver` 是本地工作台服务
+- `target/release/myserver-relay` 是公网页面与转发服务器
 - `target/release/myserver-pty-host` 是 Windows PTY 宿主程序，需与服务程序放在同一目录
 
 ### Linux 和 macOS
@@ -103,13 +104,15 @@ cargo build --release --bins
 | `MYSERVER_HTTPS` | 未设置 | 设为 `1`、`true`、`yes` 或 `on` 后启用本机 HTTPS |
 | `MYSERVER_HTTP` | 未设置 | 设为真值后强制本机和局域网入口使用 HTTP / WS |
 | `MYSERVER_CONFIG_DIR` | 系统配置目录 | 指定证书和服务设置的存储目录 |
-| `MYSERVER_PUBLIC_PORT` | `3397` | 仅用于测试或并行实例覆盖公网固定端口；不写入用户设置，也没有界面选项 |
+| `MYSERVER_PUBLIC_PORT` | `3397` | 公网工作台固定端口；测试或并行实例可覆盖。`myserver-relay` 默认监听该端口 |
+| `MYSERVER_PUBLIC_RELAY_URL` | 未设置 | 仅用于测试或把本机连接指向自定义转发地址；正常使用由公网地址自动生成 WSS 地址 |
+| `MYSERVER_PUBLIC_RELAY_CA` | 未设置 | 可选：指定本机连接信任的自定义 CA PEM；也可把 `relay-ca.pem` 放入配置目录。使用公网 CA 时不需要设置 |
 
 上述端口环境变量主要用于开发启动脚本。直接运行 release 服务时，使用 `--listen 127.0.0.1:端口` 修改本机端口。
 
-`MYSERVER_HTTPS=1` 或 `--https` 会为本机工作台启用 HTTPS。`MYSERVER_HTTP=1` 或 `--http` 会让本机和局域网入口使用 HTTP / WS；公网入口始终使用 HTTPS / WSS。
+`MYSERVER_HTTPS=1` 或 `--https` 会为本机工作台启用 HTTPS。`MYSERVER_HTTP=1` 或 `--http` 会让本机和局域网入口使用 HTTP / WS。
 
-本机工作台只监听 IPv4 回环地址。局域网入口由工作台设置单独启停，默认端口为 `3443`；公网入口由工作台设置单独启停，固定监听 IPv4 `0.0.0.0:3397`，也可由同机 HTTPS 反向代理转发这个固定上游。
+本机工作台只监听 IPv4 回环地址。局域网入口由工作台设置单独启停，默认端口为 `3443`，页面保持 `/remote`。公网服务器独立部署，只托管正常本地工作台前端并转发请求；本机 `myserver` 不开放公网入站端口，而是在设置中启用公网远程后主动连接公网服务器。
 
 ## 远程访问
 
@@ -121,17 +124,44 @@ cargo build --release --bins
 
 ### 公网
 
-在工作台设置中只填写公网域名或 IPv4 地址并开启“公网远程访问”。服务会固定监听 IPv4 `0.0.0.0:3397`，使用 HTTPS / WSS 提供 `/remote`、远程静态资源、允许的远程 API、终端 `/ws` 和 session-event `/ws/events`。设置中没有可配置的端口或代理字段。
+公网服务器只提供正常本地工作台的前端页面和请求/WebSocket 转发；所有 API、终端、Git、项目和权限处理仍在本地 Rust 服务执行。
 
-配置域名时，界面生成 `https://<domain>/remote`，可由 Nginx 等 HTTPS 反向代理在标准 `443` 转发到固定 `3397` 上游；代理需要保留 `Host`、写入 `X-Real-IP` 并转发 WebSocket Upgrade。IPv4 地址仍生成 `https://<address>:3397/remote`，也可直接访问该固定端口。
+先构建前端和二进制，然后在公网服务器运行 `myserver-relay`。公网服务器需要提供覆盖公网 IP 的有效 HTTPS 证书；下面是直接监听 `3397` 的示例：
 
-公网服务器证书由 myserver 本地 CA 签发，SAN 包含配置的公网域名或 IPv4 地址。直连 `3397` 时，远程设备可先打开 `https://<address>:3397/remote`，按浏览器提示继续一次并下载 `/ca.crt`，安装信任 CA 后即可无警告连接；通过标准 `443` 反向代理访问时，浏览器验证的是反向代理的证书。公网配对限速在直连时使用 TCP 对端地址，只有 TCP 对端为本机回环地址（同机反向代理）时才使用单个 `X-Real-IP`，并且始终忽略 `X-Forwarded-For`。公网入口默认关闭；开启后 12 位一次性配对码显示在本机设置中，5 分钟后过期。关闭入口会立即停止监听、断开公网 WebSocket 并撤销公网令牌。
+```sh
+./target/release/myserver-relay \
+  --listen 0.0.0.0:3397 \
+  --web-root frontend/dist \
+  --public-origin https://159.75.109.124:3397 \
+  --cert /path/to/ip-cert.pem \
+  --key /path/to/ip-key.pem
+```
+
+如果由 Nginx 等外层 HTTPS 反向代理终止 TLS，可以省略 `--cert`/`--key`，但代理必须保留 Host 和 WebSocket Upgrade，并把 `--public-origin` 设为浏览器访问的规范地址。
+
+在本机工作台设置中填写公网地址（例如 `159.75.109.124`）并开启“公网远程访问”。本机会主动连接 `wss://159.75.109.124:3397/__myserver/tunnel`，不需要在本地监听或暴露 `3397`。访问 `https://159.75.109.124:3397/` 后看到的是正常本地工作台，不是 `/remote`。
+
+如果已有正在运行的本地 `myserver` 不能重启，也可以单独运行 connector，把已有进程接到公网 relay：
+
+```sh
+./target/release/myserver-connector \
+  --relay-url wss://159.75.109.124:3397/__myserver/tunnel \
+  --upstream 127.0.0.1:8088 \
+  --local-origin http://127.0.0.1:8088
+```
+
+使用自签/本地 CA 时，可额外传入 `--ca /path/to/relay-ca.pem`。
+
+公网访问不要求设备连接密钥、账号或访问密码；只要本机公网开关在线，任何知道公网地址的人都能操作完整本地工作台。这是当前确认并接受的风险。公网服务器不得记录 token、请求体、终端内容或 WebSocket 数据。
+
+局域网入口保持独立，仍使用本地直连和 `/remote` 页面；关闭公网远程不会关闭局域网入口。
 
 ## 安全与数据
 
-- 本机服务仅绑定回环地址，局域网和公网分别使用独立监听、停用与令牌作用域
-- 远程配对成功后使用随机会话令牌，PIN 不会作为后续请求的凭据
-- 远程访问受已打开项目和在线终端范围限制
+- 本机工作台仅绑定回环地址；公网访问由本机主动连接公网转发服务器，不需要本地公网入站端口
+- 公网服务器只托管前端和转发，业务状态与本地终端保留在本机 Rust
+- 公网访问没有密码和本机身份校验，按确认方案直接进入完整本地工作台
+- 局域网远程仍使用 PIN、独立令牌作用域和本地 CA 证书
 - 服务证书及持久化设置保存在系统配置目录，可用 `MYSERVER_CONFIG_DIR` 更改
 
 ## 验证
@@ -167,5 +197,6 @@ pwsh .\scripts\windows-native-probe.ps1 -SkipBuild
 ## 项目文档
 
 - [局域网远程终端规格](docs/remote-terminal-spec.md)
-- [公网远程访问规格](docs/public-remote-access-spec.md)
+- [公网页面与本地工作台转发规格](docs/remote-relay-access-spec.md)
+- [旧公网直连规格（已被取代）](docs/public-remote-access-spec.md)
 - [Windows 原生执行验证矩阵](docs/windows-native-execution-matrix-spec.md)

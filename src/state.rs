@@ -368,6 +368,7 @@ impl Runtime {
 
 pub struct PublicRuntime {
     enabled: AtomicBool,
+    connected: AtomicBool,
     enabled_tx: watch::Sender<bool>,
     slot: Mutex<PublicServerSlot>,
     config: RwLock<PublicAccessConfig>,
@@ -379,6 +380,7 @@ pub struct PublicRuntime {
 pub struct PublicServerSlot {
     pub handle: Option<Handle<SocketAddr>>,
     pub task: Option<JoinHandle<()>>,
+    pub connector_task: Option<JoinHandle<()>>,
 }
 
 impl PublicRuntime {
@@ -386,6 +388,7 @@ impl PublicRuntime {
         let (enabled_tx, _) = watch::channel(false);
         Self {
             enabled: AtomicBool::new(false),
+            connected: AtomicBool::new(false),
             enabled_tx,
             slot: Mutex::new(PublicServerSlot::default()),
             config: RwLock::new(PublicAccessConfig::default()),
@@ -398,6 +401,14 @@ impl PublicRuntime {
         self.enabled.load(Ordering::Acquire)
     }
 
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
+    }
+
+    pub fn set_connected(&self, connected: bool) {
+        self.connected.store(connected, Ordering::Release);
+    }
+
     pub fn port(&self) -> u16 {
         self.port.load(Ordering::Acquire)
     }
@@ -408,6 +419,9 @@ impl PublicRuntime {
     }
 
     pub fn set_enabled(&self, enabled: bool) {
+        if !enabled {
+            self.connected.store(false, Ordering::Release);
+        }
         self.enabled.store(enabled, Ordering::Release);
         self.config
             .write()

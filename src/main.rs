@@ -2,9 +2,11 @@ mod git;
 mod pairing;
 mod platform;
 mod public_access;
+mod relay_client;
 mod session;
 mod state;
 mod tls;
+mod tunnel;
 mod ws;
 
 use std::{
@@ -45,7 +47,7 @@ use url::Url;
 
 use crate::{
     pairing::{ClientRole, PairError, PairingManager, generate_pin},
-    public_access::PublicAccessConfig,
+    public_access::{PublicAccessConfig, ValidatedPublicAccess},
     session::{SessionLabelSource, SessionManager, ShellSpec},
     state::{AppState, EndpointKind, OpenProject, Runtime, RuntimeConfig, Transport},
     tls::TlsMaterial,
@@ -311,7 +313,7 @@ async fn main() -> Result<()> {
         .then(|| runtime.public.validated_config())
         .flatten()
     {
-        println!("公网远程访问：{}/remote", public.origin());
+        println!("公网远程访问：{}/", public.origin());
     }
     print_remote_access(&runtime, &lan_usable_addresses());
 
@@ -1088,6 +1090,7 @@ fn public_access_payload(state: &AppState) -> Value {
     let config = state.public.saved_config();
     let mut payload = json!({
         "enabled": state.public.is_enabled(),
+        "connected": state.public.is_connected(),
         "address": config.address,
     });
     if let Some(challenge) = state
@@ -1752,6 +1755,143 @@ async fn configure_public_access(
         && slot.handle.is_some()
         && runtime.public.saved_config() == normalized
     {
+        let _ = rotate_challenge;
+        return Ok(());
+    }
+
+    stop_public_server(runtime, &mut slot).await;
+    runtime
+        .public
+        .update_config(normalized)
+        .map_err(anyhow::Error::msg)?;
+
+    // 公网服务器只提供前端和转发；本地工作台由一个仅回环可达的 HTTP 入口
+    // 暴露给本机主动连接，由它保持原有完整本地工作台语义。
+    let listener = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .context("无法创建公网工作台内部回环入口")?;
+    listener.set_nonblocking(true)?;
+    let upstream_addr = listener.local_addr()?;
+    let app = build_router(AppState {
+        runtime: Arc::clone(runtime),
+        endpoint: EndpointKind::Local,
+    });
+    let handle = Handle::new();
+    let server = axum_server::from_tcp(listener)
+        .context("无法创建公网工作台内部回环服务")?
+        .handle(handle.clone());
+
+    runtime.public.set_enabled(true);
+    let server_runtime = Arc::clone(runtime);
+    let task = tokio::spawn(async move {
+        let result = server
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+            .await;
+        if server_runtime.public.is_enabled() {
+            server_runtime.public.set_enabled(false);
+            let mut slot = server_runtime.public.slot().await;
+            slot.handle.take();
+            slot.task.take();
+            if let Some(task) = slot.connector_task.take() {
+                task.abort();
+            }
+            match result {
+                Ok(()) => eprintln!("公网工作台内部入口意外结束，已关闭公网访问"),
+                Err(error) => eprintln!("公网工作台内部入口异常退出：{error}"),
+            }
+        }
+    });
+
+    let relay_url = relay_tunnel_url(&validated)?;
+    let local_origin = format!(
+        "{}://127.0.0.1:{}",
+        runtime.local_transport.scheme(),
+        runtime.local_port
+    );
+    let custom_ca = std::env::var_os("MYSERVER_PUBLIC_RELAY_CA")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let bundled = runtime.config_dir.join("relay-ca.pem");
+            bundled.is_file().then_some(bundled)
+        });
+    let status_runtime = Arc::clone(runtime);
+    let control = relay_client::Control {
+        enabled: runtime.public.subscribe(),
+        shutdown: runtime.subscribe_shutdown(),
+        custom_ca,
+        on_connected: Arc::new(move |connected| {
+            status_runtime.public.set_connected(connected);
+        }),
+    };
+    let connector_task = tokio::spawn(relay_client::run(
+        relay_url,
+        upstream_addr,
+        local_origin,
+        control,
+    ));
+    slot.handle = Some(handle);
+    slot.task = Some(task);
+    slot.connector_task = Some(connector_task);
+    Ok(())
+}
+
+fn relay_tunnel_url(config: &ValidatedPublicAccess) -> Result<String> {
+    let override_url = std::env::var("MYSERVER_PUBLIC_RELAY_URL").ok();
+    relay_tunnel_url_with_override(config, override_url.as_deref())
+}
+
+fn relay_tunnel_url_with_override(
+    config: &ValidatedPublicAccess,
+    override_url: Option<&str>,
+) -> Result<String> {
+    if let Some(override_url) = override_url
+        && !override_url.trim().is_empty()
+    {
+        let value = override_url.trim().to_string();
+        if !value.starts_with("ws://") && !value.starts_with("wss://") {
+            anyhow::bail!("MYSERVER_PUBLIC_RELAY_URL 必须使用 ws:// 或 wss://");
+        }
+        return Ok(value);
+    }
+    let origin = config.origin();
+    let base = origin
+        .strip_prefix("https://")
+        .map(|rest| format!("wss://{rest}"))
+        .or_else(|| {
+            origin
+                .strip_prefix("http://")
+                .map(|rest| format!("ws://{rest}"))
+        })
+        .ok_or_else(|| anyhow::anyhow!("公网地址必须使用 HTTP 或 HTTPS"))?;
+    Ok(format!("{base}{}", tunnel::TUNNEL_PATH))
+}
+
+#[cfg(test)]
+async fn configure_public_access_direct(
+    runtime: &Arc<Runtime>,
+    config: PublicAccessConfig,
+    enabled: bool,
+    rotate_challenge: bool,
+) -> Result<()> {
+    let mut slot = runtime.public.slot().await;
+    if !enabled {
+        stop_public_server(runtime, &mut slot).await;
+        runtime.public.load_config(PublicAccessConfig {
+            address: config.address,
+            enabled: false,
+        });
+        return Ok(());
+    }
+
+    let port = runtime.public.port();
+    let validated = config.validate(port).map_err(anyhow::Error::msg)?;
+    let normalized = PublicAccessConfig {
+        address: validated.address().to_string(),
+        enabled: true,
+    };
+    if runtime.public.is_enabled()
+        && slot.handle.is_some()
+        && runtime.public.saved_config() == normalized
+    {
         if rotate_challenge {
             runtime.pairing.create_public_challenge()?;
         }
@@ -1854,6 +1994,16 @@ async fn configure_public_access(
 async fn stop_public_server(runtime: &Arc<Runtime>, slot: &mut state::PublicServerSlot) {
     runtime.public.set_enabled(false);
     runtime.pairing.revoke_public_access();
+    runtime.public.set_connected(false);
+    let connector = slot.connector_task.take();
+    if let Some(mut connector) = connector
+        && tokio::time::timeout(Duration::from_millis(600), &mut connector)
+            .await
+            .is_err()
+    {
+        connector.abort();
+        let _ = connector.await;
+    }
     let handle = slot.handle.take();
     let task = slot.task.take();
     if let Some(handle) = handle {
@@ -3221,6 +3371,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn relay_connector_uses_the_configured_public_origin_and_supports_test_override() {
+        let ip = PublicAccessConfig {
+            address: "159.75.109.124".into(),
+            enabled: true,
+        }
+        .validate(PUBLIC_PORT)
+        .unwrap();
+        assert_eq!(
+            relay_tunnel_url_with_override(&ip, None).unwrap(),
+            "wss://159.75.109.124:3397/__myserver/tunnel"
+        );
+        assert_eq!(
+            relay_tunnel_url_with_override(&ip, Some("ws://127.0.0.1:3397/__myserver/tunnel"))
+                .unwrap(),
+            "ws://127.0.0.1:3397/__myserver/tunnel"
+        );
+        assert!(relay_tunnel_url_with_override(&ip, Some("http://127.0.0.1:3397")).is_err());
+
+        let domain = PublicAccessConfig {
+            address: "remote.example".into(),
+            enabled: true,
+        }
+        .validate(PUBLIC_PORT)
+        .unwrap();
+        assert_eq!(
+            relay_tunnel_url_with_override(&domain, None).unwrap(),
+            "wss://remote.example/__myserver/tunnel"
+        );
+    }
+
     #[tokio::test]
     async fn public_endpoint_checks_exact_host_origin_and_direct_peer() {
         let context = public_context();
@@ -3625,7 +3806,8 @@ mod tests {
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["enabled"], true);
         assert_eq!(value["address"], "remote.example");
-        assert!(value.get("pairingChallenge").is_some());
+        assert_eq!(value["connected"], false);
+        assert!(value.get("pairingChallenge").is_none());
         for removed in [
             "origin",
             "trustedProxyPeers",
@@ -3660,7 +3842,7 @@ mod tests {
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(
             value,
-            json!({ "enabled": false, "address": "remote.example" })
+            json!({ "enabled": false, "connected": false, "address": "remote.example" })
         );
         let saved = load_settings(&context.state.config_dir);
         assert!(!saved.public_access.enabled);
@@ -3677,7 +3859,7 @@ mod tests {
             address: "remote.example".into(),
             enabled: true,
         };
-        configure_public_access(&context.state.runtime, config.clone(), true, false)
+        configure_public_access_direct(&context.state.runtime, config.clone(), true, false)
             .await
             .unwrap();
         assert!(context.state.public.is_enabled());
@@ -3725,7 +3907,7 @@ mod tests {
             .unwrap();
         let mut public_watch = context.state.public.subscribe();
 
-        configure_public_access(&context.state.runtime, config, false, false)
+        configure_public_access_direct(&context.state.runtime, config, false, false)
             .await
             .unwrap();
         assert!(!context.state.public.is_enabled());
@@ -3773,7 +3955,7 @@ mod tests {
             address: "remote.example".into(),
             enabled: true,
         };
-        let error = configure_public_access(&context.state.runtime, config, true, false)
+        let error = configure_public_access_direct(&context.state.runtime, config, true, false)
             .await
             .unwrap_err();
         let message = format!("{error:#}");
@@ -3805,7 +3987,7 @@ mod tests {
             address: "remote.example".into(),
             enabled: true,
         };
-        configure_public_access(&context.state.runtime, first, true, false)
+        configure_public_access_direct(&context.state.runtime, first, true, false)
             .await
             .unwrap();
         let old_challenge = context
@@ -3824,7 +4006,7 @@ mod tests {
             address: "203.0.113.8".into(),
             enabled: true,
         };
-        configure_public_access(&context.state.runtime, second, true, false)
+        configure_public_access_direct(&context.state.runtime, second, true, false)
             .await
             .unwrap();
         assert!(context.state.public.is_enabled());
@@ -3861,7 +4043,7 @@ mod tests {
             address: "remote.example".into(),
             enabled: true,
         };
-        configure_public_access(&context.state.runtime, config.clone(), true, false)
+        configure_public_access_direct(&context.state.runtime, config.clone(), true, false)
             .await
             .unwrap();
         let token = context
@@ -3902,7 +4084,7 @@ mod tests {
         assert!(slot.task.is_none());
         drop(slot);
 
-        configure_public_access(&context.state.runtime, config, true, false)
+        configure_public_access_direct(&context.state.runtime, config, true, false)
             .await
             .unwrap();
         assert!(context.state.public.is_enabled());
@@ -4029,7 +4211,7 @@ mod tests {
             address: "remote.example".into(),
             enabled: true,
         };
-        configure_public_access(&context.state.runtime, config.clone(), true, false)
+        configure_public_access_direct(&context.state.runtime, config.clone(), true, false)
             .await
             .unwrap();
         let token = context
@@ -4123,7 +4305,7 @@ mod tests {
         .unwrap();
         assert!(output_received);
 
-        configure_public_access(&context.state.runtime, config, false, false)
+        configure_public_access_direct(&context.state.runtime, config, false, false)
             .await
             .unwrap();
         let close_reason = tokio::time::timeout(Duration::from_secs(2), async {

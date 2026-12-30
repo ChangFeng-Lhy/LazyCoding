@@ -104,6 +104,7 @@ impl ValidatedPublicAccess {
         &self.origin
     }
 
+    #[cfg(test)]
     pub fn host_for_tls(&self) -> &str {
         &self.address
     }

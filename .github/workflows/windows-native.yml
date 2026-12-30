@@ -62,7 +62,7 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build both native executables
+      - name: Build all native executables
         run: cargo build --bins
 
       - name: Build release executables
@@ -73,8 +73,12 @@ jobs:
         run: |
           foreach ($artifact in @(
             'target/debug/myserver.exe',
+            'target/debug/myserver-relay.exe',
+            'target/debug/myserver-connector.exe',
             'target/debug/myserver-pty-host.exe',
             'target/release/myserver.exe',
+            'target/release/myserver-relay.exe',
+            'target/release/myserver-connector.exe',
             'target/release/myserver-pty-host.exe'
           )) {
             if (-not (Test-Path $artifact -PathType Leaf)) { throw "Missing Windows artifact $artifact" }

@@ -2,25 +2,29 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
-test('public settings contain only the address and enabled state', () => {
+test('public settings describe the active local workbench relay without pairing challenges', () => {
   const source = readFileSync(new URL('../src/App.vue', import.meta.url), 'utf8')
   for (const token of [
     '/api/public/access',
-    '/api/public/access/challenge',
     'public-address-input',
     'PUBLIC_REMOTE_PORT = 3397',
-    '0.0.0.0:3397',
     'isIpv4Literal',
     'https://${address}',
-    '标准 443',
-    'pairingChallenge',
+    '公网服务器只提供正常本地工作台页面和转发',
+    '本机主动连接公网服务器',
+    '公网工作台',
+    'publicAccessInfo.connected',
     'JSON.stringify({ enabled, address })',
     '应用公网设置',
-    '/ca.crt',
+    '/__myserver/relay-info',
   ]) {
     assert.ok(source.includes(token), `expected public access UI to include ${token}`)
   }
   for (const removed of [
+    'pairingChallenge',
+    'rotatePublicChallenge',
+    '/api/public/access/challenge',
+    'publicRemoteOrigin}/remote',
     'trustedProxyPeers',
     'trustedProxyHops',
     'publicProxyPeersDraft',

@@ -199,9 +199,8 @@ type LocalShellInfo = {
 }
 type PublicAccessInfo = {
   enabled: boolean
+  connected?: boolean
   address: string
-  pairingChallenge?: string
-  challengeExpiresInSeconds?: number
 }
 type TermMenu = { x: number; y: number; path: string; key: string }
 type RenameTarget = { path: string; key: string }
@@ -337,6 +336,7 @@ const localShellInfo = ref<LocalShellInfo | null>(null)
 const shellChanging = ref(false)
 const shellError = ref('')
 const publicAccessInfo = ref<PublicAccessInfo | null>(null)
+const relayWorkbench = ref(false)
 const lanSwitching = ref(false)
 const lanError = ref('')
 const publicAddressDraft = ref('')
@@ -897,6 +897,30 @@ function applyLocalSessionLifecycleMessage(message: ReturnType<typeof parseSessi
   if (result.needsResync) requestLocalSessionResync()
 }
 
+function mergeRelayProjects(value: unknown) {
+  if (!relayWorkbench.value || !Array.isArray(value)) return
+  let activeServerPath = ''
+  for (const raw of value) {
+    if (!raw || typeof raw !== 'object') continue
+    const item = raw as { path?: unknown; name?: unknown; active?: unknown }
+    if (typeof item.path !== 'string' || !item.path) continue
+    if (item.active === true) activeServerPath = item.path
+    if (projects.value.some(project => project.path === item.path)) continue
+    const name = typeof item.name === 'string' && item.name
+      ? item.name
+      : item.path.split(/[\\/]/).filter(Boolean).slice(-1)[0] || '项目'
+    const project = createProject(item.path, name)
+    projects.value.push(project)
+    terms.value[item.path] ??= []
+    ensureHistoryFilter(item.path)
+    lastTerms.value[item.path] = lastTerms.value[item.path] ?? ''
+    void refreshGit(project, false)
+  }
+  if (!activePath.value || !projects.value.some(project => project.path === activePath.value)) {
+    activePath.value = activeServerPath || projects.value[0]?.path || ''
+  }
+}
+
 async function refreshLocalSessionSnapshot() {
   if (!sessionReady.value || !authToken.value) return false
   try {
@@ -919,8 +943,10 @@ async function refreshLocalSessionSnapshot() {
     const body = await response.json() as {
       epoch?: unknown
       revision?: unknown
+      projects?: unknown
       sessions?: unknown
     }
+    mergeRelayProjects(body.projects)
     const message = parseSessionLifecycleMessage({
       type: 'session_snapshot',
       epoch: body.epoch,
@@ -1666,6 +1692,33 @@ function showFolderError(message: string) {
 
 async function chooseFolder(start: string) {
   if (folderBusy.value) return null
+  if (relayWorkbench.value) {
+    const entered = window.prompt('输入电脑上的文件夹完整路径', start || '')
+    if (entered === null) return null
+    const path = entered.trim()
+    if (!path) {
+      showFolderError('请输入文件夹完整路径')
+      return null
+    }
+    folderBusy.value = true
+    folderError.value = ''
+    try {
+      const response = await fetch('/api/local/project-path/resolve', {
+        method: 'POST',
+        headers: authHeaders(authToken.value, true),
+        body: JSON.stringify({ path }),
+      })
+      if (!response.ok) throw new Error(await apiErrorText(response))
+      const data = await response.json() as { path?: string; authorized?: boolean }
+      if (!data.path) throw new Error('服务没有返回有效的项目路径')
+      return { path: data.path, authorized: data.authorized === true }
+    } catch (error) {
+      showFolderError((error as Error).message || '无法解析该项目路径')
+      return null
+    } finally {
+      folderBusy.value = false
+    }
+  }
   folderBusy.value = true
   folderError.value = ''
   try {
@@ -1787,6 +1840,17 @@ async function updateLocalShell(event: Event) {
     shellError.value = (error as Error).message || '无法保存默认 shell。'
   } finally {
     shellChanging.value = false
+  }
+}
+
+async function loadRelayMode() {
+  try {
+    const response = await fetch('/__myserver/relay-info', { cache: 'no-store' })
+    if (!response.ok) return
+    const body = await response.json() as { mode?: unknown } | null
+    relayWorkbench.value = body?.mode === 'public-workbench'
+  } catch {
+    relayWorkbench.value = false
   }
 }
 
@@ -1986,30 +2050,6 @@ async function updatePublicAccess(enabled = publicAccessInfo.value?.enabled ?? f
     publicAccessError.value = error instanceof Error && error.message
       ? error.message
       : '无法更新公网访问设置'
-  } finally {
-    publicSwitching.value = false
-  }
-}
-
-async function rotatePublicChallenge() {
-  if (publicSwitching.value) return
-  publicSwitching.value = true
-  publicAccessError.value = ''
-  try {
-    const response = await fetch('/api/public/access/challenge', {
-      method: 'POST',
-      headers: authHeaders(),
-      cache: 'no-store',
-    })
-    const body = await response.json().catch(() => null) as (PublicAccessInfo & { error?: string }) | null
-    if (!response.ok || !body) {
-      throw new Error(body?.error || `无法生成配对码（HTTP ${response.status}）`)
-    }
-    publicAccessInfo.value = body
-  } catch (error) {
-    publicAccessError.value = error instanceof Error && error.message
-      ? error.message
-      : '无法生成配对码'
   } finally {
     publicSwitching.value = false
   }
@@ -3149,6 +3189,7 @@ onMounted(async () => {
     }
   }, 10_000)
   void restoreWallpaper()
+  await loadRelayMode()
   await initializeSession()
 })
 
@@ -3503,7 +3544,7 @@ refreshTimer = window.setInterval(() => {
             </div>
 
             <div class="public-access-panel">
-              <p class="public-access-copy">公网入口固定监听 IPv4 0.0.0.0:3397，提供远程页面、API、终端和事件转发。配置域名后可通过现有 HTTPS 反向代理以标准 443 访问。</p>
+              <p class="public-access-copy">公网服务器只提供正常本地工作台页面和转发。开启后本机主动连接公网服务器，页面、API、终端和 Git 请求全部回到本地 Rust 处理。</p>
               <label class="public-access-field" for="public-address-input">
                 <span>公网地址</span>
                 <input
@@ -3517,18 +3558,11 @@ refreshTimer = window.setInterval(() => {
                   @input="publicAddressDraft = ($event.target as HTMLInputElement).value; publicConfigDirty = true"
                 />
               </label>
-              <p class="public-access-upstream">端口固定为 <code>3397</code>。配置域名时远程链接使用标准 HTTPS；直连 <code>3397</code> 时可下载 <a href="/ca.crt" download>本地 CA 证书</a>，信任后即可验证当前公网地址。</p>
-              <div v-if="publicAccessInfo?.enabled" class="public-access-challenge">
-                <div>
-                  <span>一次性配对码</span>
-                  <code>{{ publicAccessInfo.pairingChallenge || '已过期，请重新生成' }}</code>
-                  <small v-if="publicAccessInfo.challengeExpiresInSeconds">剩余 {{ publicAccessInfo.challengeExpiresInSeconds }} 秒</small>
-                </div>
-                <button type="button" :disabled="publicSwitching" @click="rotatePublicChallenge">重新生成</button>
-              </div>
+              <p class="public-access-upstream">端口固定为 <code>3397</code>。公网服务器提供覆盖该公网地址的 HTTPS 证书；开启后访问下方地址就是正常本地工作台。</p>
               <div v-if="publicAccessInfo?.enabled" class="public-access-link">
-                <span>远程页面</span>
-                <a :href="`${publicRemoteOrigin}/remote`" target="_blank" rel="noopener noreferrer">{{ publicRemoteOrigin }}/remote</a>
+                <span>公网工作台</span>
+                <a :href="`${publicRemoteOrigin}/`" target="_blank" rel="noopener noreferrer">{{ publicRemoteOrigin }}/</a>
+                <small>{{ publicAccessInfo.connected ? '本机已连接' : '等待本机连接' }}</small>
               </div>
               <p v-if="publicAccessError" class="lan-access-error" role="alert">{{ publicAccessError }}</p>
               <button
