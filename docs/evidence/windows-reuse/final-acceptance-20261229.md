@@ -66,7 +66,7 @@
 | Windows Chromium | `MYSERVER_E2E_SKIP_BUILD=1`，指定 `CHROME_PATH`，运行 `npm.cmd --prefix frontend run test:e2e` 对应的 `node frontend/tests/e2e/sessionLifecycle.e2e.mjs` | 退出 0，真实 Windows 浏览器＋ConPTY，剪贴板、共享会话、重连及生命周期通过 |
 | Windows 启动脚本 | `start.ps1`、`start.bat`，临时配置和独立端口 | 启动、前端端口占用拒绝、双向异常退出收口通过 |
 
-执行证据为 [Linux 命令输出](linux-gates-20261229.log)、[Windows Rust 命令输出](windows-msvc-rust-20261229.log)、[Windows 前端与 HTTPS 探针](windows-frontend-probe-20261229.log) 和 [Windows 启动探针](windows-start-20261229.log)。浏览器重跑另见 [Windows 浏览器](windows-browser-20261229.log) 和 [Linux 浏览器](linux-browser-20261229.log)。Rust lint、PowerShell 5.1 TLS 回调、Windows Chromium 路径与 HOME 外项目 fixture 均在修复后重跑。首次浏览器在 Ctrl+V 处观测到 xterm 接管按键。最终改为保留浏览器默认 paste，断言同一个 marker 只进入 PTY 一次。
+执行证据为 [Linux 命令输出](../../../log/windows-reuse/linux-gates-20261229.log)、[Windows Rust 命令输出](../../../log/windows-reuse/windows-msvc-rust-20261229.log)、[Windows 前端与 HTTPS 探针](../../../log/windows-reuse/windows-frontend-probe-20261229.log) 和 [Windows 启动探针](../../../log/windows-reuse/windows-start-20261229.log)。浏览器重跑另见 [Windows 浏览器](../../../log/windows-reuse/windows-browser-20261229.log) 和 [Linux 浏览器](../../../log/windows-reuse/linux-browser-20261229.log)。Rust lint、PowerShell 5.1 TLS 回调、Windows Chromium 路径与 HOME 外项目 fixture 均在修复后重跑。首次浏览器在 Ctrl+V 处观测到 xterm 接管按键。最终改为保留浏览器默认 paste，断言同一个 marker 只进入 PTY 一次。
 
 ## 完整功能矩阵
 
@@ -74,7 +74,7 @@
 
 | 需求 | 结果与证据 |
 | --- | --- |
-| W1-PTY-01 Shell 启动、ready/resume、中文、resize | CMD、Windows PowerShell 5.1、PowerShell 7.4.13 和 Git Bash 在真实 ConPTY 中从同一 Session 流程启动、输出中文、调整到 120×40、最终 Job residual 0。PowerShell 7 归档校验后仅在独立验收目录解包。[归档运行证据](windows-pwsh-provisioning-20261229.log)。PSReadLine 中文复杂重绘和桌面 resize 的视觉检查为 Manual-real pending |
+| W1-PTY-01 Shell 启动、ready/resume、中文、resize | CMD、Windows PowerShell 5.1、PowerShell 7.4.13 和 Git Bash 在真实 ConPTY 中从同一 Session 流程启动、输出中文、调整到 120×40、最终 Job residual 0。PowerShell 7 归档校验后仅在独立验收目录解包。[归档运行证据](../../../log/windows-reuse/windows-pwsh-provisioning-20261229.log)。PSReadLine 中文复杂重绘和桌面 resize 的视觉检查为 Manual-real pending |
 | W1-PTY-02 输入、历史、远端重连、viewport | 两端 B02–B05、B10、B11；本机优先、同 PTY、多端和状态修订由共享测试验证 |
 | W1-PTY-03 Ctrl+C 与剪贴板 | Windows 原生 CMD 专项证明前台 ping 退出，Job active count 回到 1，shell 接受后续输入，end 后 residual 0。Windows 原生 Chromium 合成按键验证 Ctrl+V/Shift+Insert 各发送一次，Ctrl+C 发 ETX、Ctrl+Insert 复制。桌面物理键、Ctrl+C 带选区、移动快捷球为 Manual-real pending |
 | W1-LIFE-01 重复/并发 end 与后代 | 两端 B09，原生 Windows 20 轮 shell 后代归零。用例实际后代是 CMD/ping，Node/Python 代表性应用的手工路径 pending |

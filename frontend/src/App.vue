@@ -332,6 +332,7 @@ const clientDeviceKind = currentDeviceKind()
 const authToken = ref(readSessionToken(sessionStorage))
 const sessionReady = ref(false)
 const sessionError = ref('')
+const localSessionConnecting = ref(false)
 const { current: toast, notify, dispose: disposeNotify } = createNotify()
 const remoteServiceInfo = ref<RemoteServiceInfo | null>(null)
 const caTrustBusy = ref(false)
@@ -576,48 +577,56 @@ async function verifySessionToken(value: string) {
 }
 
 async function initializeSession() {
-  sessionError.value = ''
-  if (authToken.value && await verifySessionToken(authToken.value)) {
-    sessionReady.value = true
-  } else {
-    authToken.value = ''
-    clearSessionToken(sessionStorage)
-    try {
-      const response = await fetch('/api/local/session', {
-        method: 'POST',
-        cache: 'no-store',
-      })
-      if (response.status === 403) {
-        window.location.replace('/remote')
+  if (localSessionConnecting.value) return
+  localSessionConnecting.value = true
+  try {
+    if (authToken.value && await verifySessionToken(authToken.value)) {
+      sessionReady.value = true
+    } else {
+      authToken.value = ''
+      clearSessionToken(sessionStorage)
+      try {
+        const response = await fetch('/api/local/session', {
+          method: 'POST',
+          cache: 'no-store',
+        })
+        if (response.status === 403) {
+          sessionError.value = ''
+          window.location.replace('/remote')
+          return
+        }
+        if (!response.ok) throw new Error(await apiErrorText(response))
+        const body = await response.json().catch(() => null) as { token?: string } | null
+        if (typeof body?.token !== 'string') throw new Error('本机服务未返回会话令牌')
+        authToken.value = body.token
+        writeSessionToken(sessionStorage, body.token)
+        sessionReady.value = true
+      } catch (error) {
+        const reason = error instanceof Error && error.message
+          ? error.message
+          : '请检查本机服务状态。'
+        sessionError.value = `无法连接本机服务：${reason}`
         return
       }
-      if (!response.ok) throw new Error(await apiErrorText(response))
-      const body = await response.json().catch(() => null) as { token?: string } | null
-      if (typeof body?.token !== 'string') throw new Error('本机服务未返回会话令牌')
-      authToken.value = body.token
-      writeSessionToken(sessionStorage, body.token)
-      sessionReady.value = true
-    } catch (error) {
-      sessionError.value = error instanceof Error && error.message
-        ? error.message
-        : '无法连接本机服务，请检查服务状态。'
-      return
     }
-  }
 
-  save()
-  for (const list of Object.values(terms.value)) {
-    for (const term of list) {
-      if (term.id !== undefined) {
-        syncSessionName(term.id, term.label, term.pinned ? 'manual' : 'auto', 0)
+    sessionError.value = ''
+    save()
+    for (const list of Object.values(terms.value)) {
+      for (const term of list) {
+        if (term.id !== undefined) {
+          syncSessionName(term.id, term.label, term.pinned ? 'manual' : 'auto', 0)
+        }
       }
     }
+    openLocalSessionEventsSocket()
+    void refreshLocalSessionSnapshot()
+    void loadRemoteServiceInfo()
+    for (const project of projects.value) void refreshGit(project, false)
+    if (selectedTerm.value) connect(selectedTerm.value)
+  } finally {
+    localSessionConnecting.value = false
   }
-  openLocalSessionEventsSocket()
-  void refreshLocalSessionSnapshot()
-  void loadRemoteServiceInfo()
-  for (const project of projects.value) void refreshGit(project, false)
-  if (selectedTerm.value) connect(selectedTerm.value)
 }
 
 function isAbortError(error: unknown) {
@@ -2527,7 +2536,10 @@ function connect(term: Term) {
           term.terminal?.resize(size.cols, size.rows)
         }
       } else if (message.type === 'session_missing') {
-        alert(message.message ?? '这个终端已结束，请从终端列表重新选择。')
+        notify(
+          `terminal-connection:missing:${term.id ?? term.createRequestId}`,
+          message.message ?? '这个终端已结束，请从终端列表重新选择。',
+        )
         removeTerm(term, false)
       } else if (message.type === 'input_rejected' || message.type === 'resize_rejected') {
         // 写入或调整尺寸失败通常意味着会话已经结束，等待服务端的结束消息收尾。
@@ -3003,7 +3015,10 @@ async function probeActiveHead() {
 }
 
 function refreshWhenVisible() {
-  if (!sessionReady.value) return
+  if (!sessionReady.value) {
+    if (sessionError.value && !document.hidden) void initializeSession()
+    return
+  }
   if (document.hidden) {
     save()
     return
@@ -3013,6 +3028,10 @@ function refreshWhenVisible() {
 }
 
 function handleBrowserOnline() {
+  if (!sessionReady.value) {
+    if (sessionError.value) void initializeSession()
+    return
+  }
   resumeLocalSessionSync()
 }
 
@@ -3625,17 +3644,13 @@ refreshTimer = window.setInterval(() => {
       </form>
     </div>
     <footer class="app-foot"><span><i></i>本地 PTY · WebSocket</span><span>命令在你的机器上运行</span></footer>
-    <div v-if="!sessionReady" class="pairing-gate-backdrop">
-      <section class="pairing-gate local-session-gate" role="dialog" aria-modal="true" aria-labelledby="local-session-gate-title">
-        <h1 id="local-session-gate-title">{{ sessionError ? '无法连接本机服务' : '正在连接本机终端' }}</h1>
-        <p v-if="sessionError" role="alert">{{ sessionError }}</p>
-        <p v-else>本机工作台无需输入 PIN，正在自动建立本机会话。</p>
-        <button v-if="sessionError" class="primary" type="button" @click="initializeSession">重试</button>
-      </section>
-    </div>
   </main>
   <div class="toast-host" role="status" aria-live="polite" aria-atomic="true">
-    <div v-if="toast" class="toast-message">{{ toast.message }}</div>
+    <div v-if="sessionError" class="toast-message toast-message-action">
+      <span class="toast-copy">{{ sessionError }}</span>
+      <button class="toast-action" type="button" :disabled="localSessionConnecting" @click="initializeSession">{{ localSessionConnecting ? '连接中…' : '重试' }}</button>
+    </div>
+    <div v-else-if="toast" class="toast-message">{{ toast.message }}</div>
   </div>
   <Teleport to="body">
     <template v-if="termMenu">
@@ -3677,6 +3692,47 @@ refreshTimer = window.setInterval(() => {
   font-size: 13px;
   line-height: 1.5;
   overflow-wrap: anywhere;
+}
+
+.toast-message-action {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 10px 9px 14px;
+  pointer-events: auto;
+}
+
+.toast-copy {
+  min-inline-size: 0;
+}
+
+.toast-action {
+  flex: none;
+  min-height: 30px;
+  padding: 0 10px;
+  border: 1px solid #e2ad4f66;
+  border-radius: var(--radius-row);
+  background: #e2ad4f18;
+  color: var(--amber);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.toast-action:hover:not(:disabled) {
+  border-color: #e2ad4f99;
+  background: #e2ad4f26;
+}
+
+.toast-action:focus-visible {
+  outline: 2px solid var(--amber);
+  outline-offset: 2px;
+}
+
+.toast-action:disabled {
+  opacity: .6;
+  cursor: default;
 }
 
 .terminal-status-detail {

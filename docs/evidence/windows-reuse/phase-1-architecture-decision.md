@@ -32,7 +32,7 @@ A 的实现位于 `src/platform/session_process.rs`。`Session::spawn` 保留 PT
 
 ## 原生 Ctrl+C 实验
 
-环境为 2026-12-29 的 Windows 11 build 26200.9457、`x86_64-pc-windows-msvc`、rustc 1.101.0，由 SSH 非交互会话启动。初次精确复现的 `CONIN$` + `WriteConsoleInputW` 返回成功，ping 仍在运行，Job active count 为 2，测试退出 101。原始输出见 [首次复现](windows-ctrl-c-first-20261229.log)。
+环境为 2026-12-29 的 Windows 11 build 26200.9457、`x86_64-pc-windows-msvc`、rustc 1.101.0，由 SSH 非交互会话启动。初次精确复现的 `CONIN$` + `WriteConsoleInputW` 返回成功，ping 仍在运行，Job active count 为 2，测试退出 101。原始输出见 [首次复现](../../../log/windows-reuse/windows-ctrl-c-first-20261229.log)。
 
 对照实验固定 CMD、`ping.exe -t 127.0.0.1`、看到首条 `TTL=` 回复、Job count 为 2、随后最多等待 5 秒。唯一变化为发送手段以及是否在 `CreateProcessW` 前清除继承的 Ctrl+C 忽略标志。退出 0 的用例同时核对 shell 后续命令与 Job residual 0。
 
@@ -43,7 +43,7 @@ A 的实现位于 `src/platform/session_process.rs`。`Session::spawn` 保留 PT
 | host `GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)` | 101，active count 2 | 0 |
 | host `CONIN$` 四条 key records | 101，active count 2 | 101，active count 2 |
 
-复现差分时对 `pty_host.rs` 中 `configure_console` 的 `SetConsoleCtrlHandler(None, 0)` 进行单独开关，保留 per-process handler。每次重新构建 host，再跑下列回归。完整实验 stdout 和退出码见 [原生对照日志](windows-ctrl-c-experiments-20261229.log)。
+复现差分时对 `pty_host.rs` 中 `configure_console` 的 `SetConsoleCtrlHandler(None, 0)` 进行单独开关，保留 per-process handler。每次重新构建 host，再跑下列回归。完整实验 stdout 和退出码见 [原生对照日志](../../../log/windows-reuse/windows-ctrl-c-experiments-20261229.log)。
 
 ```powershell
 cargo build --bins
@@ -55,8 +55,8 @@ cargo test --bin myserver session::tests::native_conpty_cmd_ctrl_c_stops_foregro
 
 ## 2026-12-29 执行结果
 
-Windows/MSVC 最终全量 103 个服务端测试、11 个 host 测试通过。CMD、Windows PowerShell 5.1、PowerShell 7.4.13 与 Git Bash 输出拆分构造的中文标记，原生 resize 后的 PTY 尺寸为 120×40，清理后各自 Job residual 为 0。CMD Ctrl+C、20 轮后代回收、自然退出、host/server 故障均通过。[MSVC 日志](windows-msvc-rust-20261229.log)
+Windows/MSVC 最终全量 103 个服务端测试、11 个 host 测试通过。CMD、Windows PowerShell 5.1、PowerShell 7.4.13 与 Git Bash 输出拆分构造的中文标记，原生 resize 后的 PTY 尺寸为 120×40，清理后各自 Job residual 为 0。CMD Ctrl+C、20 轮后代回收、自然退出、host/server 故障均通过。[MSVC 日志](../../../log/windows-reuse/windows-msvc-rust-20261229.log)
 
-用户工作区位于 HOME 外，浏览器测试用现有本机 API 授权独立的 Windows 验收快照。xterm 5.5 的 Ctrl+V 走浏览器默认 paste，复用 xterm 的 paste listener。真实 Chromium 已覆盖 ConPTY ready、无选区 Ctrl+C、一次粘贴和复制。Linux 对应测试通过。[Windows 浏览器](windows-browser-20261229.log) [Linux 门禁](linux-gates-20261229.log)
+用户工作区位于 HOME 外，浏览器测试用现有本机 API 授权独立的 Windows 验收快照。xterm 5.5 的 Ctrl+V 走浏览器默认 paste，复用 xterm 的 paste listener。真实 Chromium 已覆盖 ConPTY ready、无选区 Ctrl+C、一次粘贴和复制。Linux 对应测试通过。[Windows 浏览器](../../../log/windows-reuse/windows-browser-20261229.log) [Linux 门禁](../../../log/windows-reuse/linux-gates-20261229.log)
 
 阶段 1 的 B01–B11 在冻结的 13 项中全部计入。完整功能的手工项与跨阶段结果见 [最终验收](final-acceptance-20261229.md)。

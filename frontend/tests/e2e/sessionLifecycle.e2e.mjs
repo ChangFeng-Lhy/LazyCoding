@@ -372,17 +372,69 @@ function installTerminalFailureProbe() {
       socket.addEventListener('message', event => {
         if (typeof event.data === 'string') trace.push(`message:${JSON.parse(event.data).type}`)
       })
-      if (mode === 'missing-directory') {
+      if (mode === 'missing-directory' || mode === 'session-missing') {
         const send = socket.send.bind(socket)
         socket.send = data => {
           const message = JSON.parse(data)
-          if (message.type === 'auth') message.cwd += '/__missing_terminal_failure_e2e_directory__'
+          if (message.type === 'auth') {
+            if (mode === 'missing-directory') message.cwd += '/__missing_terminal_failure_e2e_directory__'
+            else message.sessionId = 999999
+          }
           send(JSON.stringify(message))
         }
       }
       return socket
     },
   })
+}
+
+function installLocalSessionFailureProbe() {
+  const probe = window.__localSessionFailureProbe = { failures: 1 }
+  const nativeFetch = window.fetch.bind(window)
+  window.fetch = (input, init) => {
+    const rawUrl = typeof input === 'string'
+      ? input
+      : input instanceof URL
+        ? input.href
+        : input.url
+    if (probe.failures > 0 && new URL(rawUrl, location.href).pathname === '/api/local/session') {
+      probe.failures -= 1
+      return Promise.resolve(new Response(JSON.stringify({
+        error: '本机服务尚未连接到公网转发服务器',
+      }), {
+        status: 503,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+    }
+    return nativeFetch(input, init)
+  }
+}
+
+async function checkLocalSessionConnectionToast(debugPort, origin) {
+  const page = await newPage(debugPort, origin, {
+    initScripts: [`(${installLocalSessionFailureProbe.toString()})()`],
+  })
+  const dialogCount = () => page.cdp.events
+    .filter(event => event.method === 'Page.javascriptDialogOpening').length
+  try {
+    await waitFor(page, `document.querySelector('.toast-message-action')?.textContent?.includes(${JSON.stringify('无法连接本机服务：本机服务尚未连接到公网转发服务器（HTTP 503）')})`)
+    assert.equal(await evaluate(page, `!!document.querySelector('.pairing-gate-backdrop, [role="dialog"][aria-modal="true"]')`), false)
+    assert.equal(await evaluate(page, `document.querySelectorAll('.toast-host').length`), 1)
+    assert.equal(await evaluate(page, `document.querySelector('.toast-action')?.textContent?.trim()`), '重试')
+    assert.equal(await evaluate(page, `document.querySelector('.toast-message-action').tabIndex`), -1)
+    assert.equal(await evaluate(page, `getComputedStyle(document.querySelector('.toast-host')).pointerEvents`), 'none')
+    assert.equal(await evaluate(page, `getComputedStyle(document.querySelector('.toast-message-action')).pointerEvents`), 'auto')
+    assert.equal(dialogCount(), 0)
+    await evaluate(page, `document.querySelector('.toast-action').click()`)
+    await waitFor(page, `!!sessionStorage.getItem('myserver.session-token')`)
+    await waitFor(page, `!document.querySelector('.toast-message-action')`)
+    assert.equal(await evaluate(page, `window.__localSessionFailureProbe.failures`), 0)
+    assert.equal(dialogCount(), 0)
+    return { retryRecovered: true, alertCalls: 0, modalCount: 0 }
+  } finally {
+    await page.cdp.send('Page.close').catch(() => {})
+    page.cdp.close()
+  }
 }
 
 async function checkTerminalConnectionToasts(page) {
@@ -493,10 +545,27 @@ async function checkTerminalConnectionToasts(page) {
     })()`)
     await waitFor(page, `!!document.querySelector('.term-item.selected i.idle')`)
     assert.equal(await evaluate(page, `document.querySelectorAll('.toast-message').length`), 0)
+    await evaluate(page, `(() => {
+      const probe = window.__terminalFailureProbe
+      probe.sockets = []
+      probe.modes.push('session-missing')
+      document.querySelector('.add-term').click()
+    })()`)
+    await waitFor(page, `window.__terminalFailureProbe.sockets.some(trace => trace.at(-1)?.startsWith('close:'))`)
+    await waitFor(page, `document.querySelector('.toast-message')?.textContent === '这个终端已结束，请刷新会话列表'`)
+    assert.equal(await evaluate(page, `document.querySelectorAll('.term-item').length`), 1)
+    assert.equal(await evaluate(page, 'window.__terminalFailureProbe.alerts'), 0)
+    assert.equal(dialogCount(), 0)
+    assert.deepEqual(
+      await evaluate(page, 'window.__terminalFailureProbe.sockets[0]'),
+      ['open', 'message:session_missing', 'close:1005:true'],
+    )
+    await waitFor(page, `document.querySelectorAll('.toast-message').length === 0`)
     await evaluate(page, `document.querySelector('.term-item.selected').click()`)
     await waitFor(page, `document.querySelector('.terminal-status')?.textContent?.includes('PTY 已就绪')`)
     assert.equal(dialogCount(), 0)
     checks.reselectReconnectedExistingTerminal = true
+    checks.sessionMissingToast = true
     return checks
   } finally {
     page.cdp.socket.removeEventListener('message', dismissDialog)
@@ -1001,6 +1070,10 @@ try {
   result.timings.endToAllClientsMs = finalEndVisibleAt - endOfflineCreatedAt
   result.snapshots.final = finalSnapshot
   result.checks.endVisibleAcrossAllClients = true
+  result.checks.localSessionConnectionToast = await checkLocalSessionConnectionToast(
+    debugPort,
+    `http://127.0.0.1:${localPort}/`,
+  )
 
   result.browserMessages = {
     localTab1: parseLifecycleFrames(localTab1),
