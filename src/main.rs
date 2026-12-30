@@ -4520,6 +4520,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status_response.status(), StatusCode::OK);
+        let status_body = axum::body::to_bytes(status_response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let status_json: Value = serde_json::from_slice(&status_body).unwrap();
+        assert_eq!(status_json["isRepo"], false);
+        assert_eq!(status_json["changes"], json!([]));
+        assert_eq!(status_json["staged"], json!([]));
 
         std::fs::remove_dir_all(open_path).unwrap();
         std::fs::remove_dir_all(private_path).unwrap();

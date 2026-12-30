@@ -636,9 +636,8 @@ const historyFilter = computed<HistoryFilter>(() => (
 ))
 const historyError = computed(() => {
   const project = activeGitProject.value
-  if (!project) return ''
+  if (!project || project.gitNoRepo) return ''
   if (project.timelineError) return project.timelineError
-  if (project.gitNoRepo) return '当前文件夹不是 Git 仓库'
   if (project.gitError) return 'Git 仓库读取失败，暂时无法加载提交历史'
   return ''
 })

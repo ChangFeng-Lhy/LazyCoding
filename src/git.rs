@@ -149,6 +149,11 @@ impl OpenRepoError {
     }
 }
 
+fn is_not_repository_message(stderr: &[u8]) -> bool {
+    let message = String::from_utf8_lossy(stderr).to_lowercase();
+    message.contains("not a git repository") || message.contains("不是 git 仓库")
+}
+
 fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
     let mut response = (
         status,
@@ -167,6 +172,19 @@ fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
 #[cfg(test)]
 mod error_tests {
     use super::*;
+
+    #[test]
+    fn recognizes_non_repository_output_in_common_locales() {
+        assert!(is_not_repository_message(
+            b"fatal: not a git repository (or any parent up to mount point /)"
+        ));
+        assert!(is_not_repository_message(
+            "致命错误：不是 Git 仓库（或者直至挂载点 / 的任何父目录）".as_bytes()
+        ));
+        assert!(!is_not_repository_message(
+            b"fatal: detected dubious ownership in repository"
+        ));
+    }
 
     #[test]
     fn missing_git_is_a_service_dependency_error() {
@@ -273,6 +291,10 @@ fn run_git_command(
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", ":")
+        // Git 的错误文本会随系统语言变化；固定为英文，避免把“不是仓库”误判成读取失败。
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .env("LANGUAGE", "C")
         .args(["-c", "log.showSignature=false"])
         .args(args)
         .stdout(Stdio::piped())
@@ -482,7 +504,7 @@ fn open_repo_with(
     let output = git(&canonical, &["rev-parse", "--show-toplevel"]).map_err(classify_git_error)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if stderr.to_ascii_lowercase().contains("not a git repository") {
+        if is_not_repository_message(&output.stderr) {
             return Err(OpenRepoError::NotRepository);
         }
         return Err(OpenRepoError::Git(if stderr.is_empty() {
@@ -1297,6 +1319,29 @@ mod tests {
         assert!(!is_binary(b"plain text\n"));
         assert!(decode_text(b"plain").is_some());
         assert!(decode_text(b"\xff\xfe").is_none());
+    }
+
+    #[test]
+    fn git_queries_use_stable_non_repository_diagnostics() {
+        let dir = std::env::temp_dir().join(format!(
+            "myserver-git-non-repo-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let output = run_git(&dir, &["rev-parse", "--show-toplevel"]).unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("not a git repository"),
+            "unexpected git diagnostic: {stderr}"
+        );
+        assert!(is_not_repository_message(&output.stderr));
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
