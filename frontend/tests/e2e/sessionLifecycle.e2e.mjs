@@ -990,14 +990,22 @@ async function checkGitBatchSelection(page, repo) {
   )
 
   await writeFile(join(repo, 'a.txt'), 'include\n')
+  git('add', '--intent-to-add', 'a.txt')
   await writeFile(join(repo, 'b.txt'), 'exclude\n')
   await openProjectThroughPicker(page, repo)
   await waitTitle(stage, '暂存全部更改（3）')
   await page.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 })
-  await waitFor(page, `['${discard}', '${file('tracked.txt')} [data-row-action="discard"]'].every(selector => {
+  const alwaysVisible = [discard, ...['stage', 'discard'].map(action => `${file('tracked.txt')} [data-row-action="${action}"]`)]
+  await waitFor(page, `${JSON.stringify(alwaysVisible)}.every(selector => {
     const button = document.querySelector(selector)
     return button && Array.from([button, button.parentElement]).every(element => getComputedStyle(element).opacity === '1')
   })`)
+  const stageButtons = [stage, ...['tracked.txt', 'a.txt'].map(path => `${file(path)} [data-row-action="stage"]`)]
+  const [bulkCenter, ...rowCenters] = await evaluate(page, `${JSON.stringify(stageButtons)}.map(selector => {
+    const { left, width } = document.querySelector(selector).querySelector('svg').getBoundingClientRect()
+    return left + width / 2
+  })`)
+  assert.deepEqual(rowCenters, [bulkCenter, bulkCenter], '单文件暂存应与批量暂存同列对齐')
   await click(`${file('a.txt')} .sc-tree-main`)
   await click(`${file('tracked.txt')} .sc-tree-main`, process.platform === 'darwin' ? 4 : 2)
   await waitTitle(stage, '暂存所选更改（2）')

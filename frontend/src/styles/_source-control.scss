@@ -597,6 +597,10 @@
   opacity: .6;
 }
 
+$sc-group-action-size: 22px;
+$sc-group-action-inset: 3px;
+$sc-tree-inset: 2px;
+
 .sc-group {
   margin-bottom: 2px;
 }
@@ -606,7 +610,7 @@
   height: 24px;
   display: flex;
   align-items: center;
-  padding: 0 3px 0 0;
+  padding: 0 $sc-group-action-inset 0 0;
   background: transparent;
   color: #9eaaa8;
   font-size: 10px;
@@ -645,7 +649,8 @@
   outline-offset: -1px;
 }
 
-.sc-group-actions {
+.sc-group-actions,
+.sc-row-actions {
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -653,9 +658,29 @@
   margin-left: 1px;
 }
 
+.sc-group[data-git-group="change"] {
+  .sc-group-actions,
+  .sc-row-actions {
+    display: grid;
+    grid-template-columns: repeat(2, $sc-group-action-size);
+    grid-template-areas: "stage discard";
+    justify-items: center;
+  }
+
+  [data-group-action="stage"],
+  [data-row-action="stage"] {
+    grid-area: stage;
+  }
+
+  [data-group-action="discard"],
+  [data-row-action="discard"] {
+    grid-area: discard;
+  }
+}
+
 .sc-group-action {
-  width: 22px;
-  height: 22px;
+  width: $sc-group-action-size;
+  height: $sc-group-action-size;
   display: grid;
   place-items: center;
   padding: 0;
@@ -692,7 +717,7 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .sc-row-action:not(.discard) {
+  .sc-row-action[data-row-action="unstage"] {
     opacity: 0;
   }
 
@@ -745,7 +770,7 @@
 }
 
 .sc-tree {
-  padding: 0 2px;
+  padding: 0 $sc-tree-inset;
 }
 
 .sc-tree-row {
@@ -821,12 +846,8 @@
   outline-offset: -1px;
 }
 
-.sc-row-actions {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 1px;
-  margin-left: 1px;
+.sc-group[data-git-group="change"] .sc-tree-row:has(.sc-row-actions) {
+  padding-right: $sc-group-action-inset - $sc-tree-inset;
 }
 
 .sc-row-action {
