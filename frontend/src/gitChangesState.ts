@@ -12,9 +12,9 @@ export const gitActionLabels: Record<GitFileAction, string> = {
 }
 
 export const gitBatchActionLabels: Record<GitBulkAction, string> = {
-  discard: '丢弃全部更改',
-  stage: '暂存全部更改',
-  unstage: '取消暂存全部',
+  discard: '批量丢弃更改',
+  stage: '批量暂存更改',
+  unstage: '批量取消暂存',
 }
 
 export function gitBatchSuccessMessage(action: GitBulkAction, count: number) {

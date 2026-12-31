@@ -172,12 +172,13 @@ const stagedRows = computed(() => props.flat ? flatRows(props.staged, 'staged') 
 const changesRows = computed(() => props.flat ? flatRows(props.changes, 'change') : flattenTree(changesTree.value))
 const stagedGroup = computed(() => resolveStagedGroupDisplay(props.staged.length, stagedExpanded.value))
 const rootEl = ref<HTMLElement | null>(null)
+const batchSelection = shallowRef(new Set<string>())
+let batchAnchor: string | undefined
 
-function eligibleBulkFiles(group: 'staged' | 'change', action: GitBulkAction) {
-  const files = group === 'staged' ? props.staged : props.changes
-  return files
-    .filter(file => file.actions?.includes(action))
-    .map(file => ({ ...file, staged: group === 'staged' }))
+function batchScope(staged: boolean) {
+  const group = allFiles.value.filter(file => file.staged === staged)
+  const selected = group.filter(file => batchSelection.value.has(fileKey(file)))
+  return { files: selected.length ? selected : group, selected: selected.length > 0 }
 }
 
 function rowActionTitle(action: GitBulkAction) {
@@ -203,17 +204,43 @@ function actionIconPaths(action: GitBulkAction) {
   }
 }
 
-function onRowClick(row: VisibleRow, staged: boolean) {
+function selectForBatch(file: GitFile, range: boolean) {
+  const key = fileKey(file)
+  const rows = file.staged ? stagedRows.value : changesRows.value
+  const keys = rows.flatMap(row => row.file ? [fileKey(row.file)] : [])
+  const anchorIndex = keys.indexOf(batchAnchor ?? '')
+  const index = keys.indexOf(key)
+  if (range && anchorIndex >= 0) {
+    batchSelection.value = new Set(keys.slice(Math.min(index, anchorIndex), Math.max(index, anchorIndex) + 1))
+    return
+  }
+
+  const next = new Set(batchSelection.value)
+  if (!next.size && anchorIndex >= 0 && batchAnchor !== key) next.add(keys[anchorIndex])
+  if (!next.delete(key)) next.add(key)
+  batchSelection.value = next
+  batchAnchor = key
+}
+
+function onRowClick(row: VisibleRow, event: MouseEvent) {
   if (row.kind === 'folder') {
     toggleFolder(row.key)
   } else if (row.file) {
-    emit('select', { ...row.file, staged })
+    if (event.shiftKey || event.ctrlKey || event.metaKey) {
+      selectForBatch(row.file, event.shiftKey)
+      return
+    }
+    batchSelection.value = new Set()
+    batchAnchor = fileKey(row.file)
+    emit('select', row.file)
   }
 }
 
-const stagedUnstageFiles = computed(() => eligibleBulkFiles('staged', 'unstage'))
-const changesStageFiles = computed(() => eligibleBulkFiles('change', 'stage'))
-const changesDiscardFiles = computed(() => eligibleBulkFiles('change', 'discard'))
+const stagedBatchScope = computed(() => batchScope(true))
+const changesBatchScope = computed(() => batchScope(false))
+const stagedUnstageFiles = computed(() => stagedBatchScope.value.files.filter(file => file.actions?.includes('unstage')))
+const changesStageFiles = computed(() => changesBatchScope.value.files.filter(file => file.actions?.includes('stage')))
+const changesDiscardFiles = computed(() => changesBatchScope.value.files.filter(file => file.actions?.includes('discard')))
 
 function bulkActionTitle(label: string, eligibleCount: number, totalCount: number, emptyReason: string) {
   if (!eligibleCount) return emptyReason
@@ -223,23 +250,25 @@ function bulkActionTitle(label: string, eligibleCount: number, totalCount: numbe
 }
 
 const stagedUnstageTitle = computed(() => bulkActionTitle(
-  '取消暂存全部更改',
+  stagedBatchScope.value.selected ? '取消暂存所选更改' : '取消暂存全部更改',
   stagedUnstageFiles.value.length,
-  props.staged.length,
+  stagedBatchScope.value.files.length,
   '没有可取消暂存的文件',
 ))
 const changesStageTitle = computed(() => bulkActionTitle(
-  '暂存全部更改',
+  changesBatchScope.value.selected ? '暂存所选更改' : '暂存全部更改',
   changesStageFiles.value.length,
-  props.changes.length,
+  changesBatchScope.value.files.length,
   '没有可暂存的更改',
 ))
 const changesDiscardTitle = computed(() => bulkActionTitle(
-  '丢弃全部更改',
+  changesBatchScope.value.selected ? '丢弃所选更改' : '丢弃全部更改',
   changesDiscardFiles.value.length,
-  props.changes.length,
+  changesBatchScope.value.files.length,
   '没有可丢弃的工作区更改',
 ))
+
+const selectedForBatchCount = computed(() => allFiles.value.filter(file => batchSelection.value.has(fileKey(file))).length)
 
 watch(() => props.staged.length, async (next, previous) => {
   if (previous <= 0 || next > 0) return
@@ -270,13 +299,16 @@ function toggleStagedGroup() {
   stagedExpanded.value = !stagedExpanded.value
 }
 
-type DiscardConfirmation = {
-  mode: 'bulk' | 'single'
-  files: GitFile[]
-  file?: GitFile
-}
+type DiscardConfirmation =
+  | { mode: 'bulk'; files: GitFile[]; selected: boolean }
+  | { mode: 'single'; files: [GitFile] }
 
 const discardConfirmation = shallowRef<DiscardConfirmation | null>(null)
+const discardTitle = computed(() => {
+  const pending = discardConfirmation.value
+  if (pending?.mode !== 'bulk') return '丢弃此文件的更改'
+  return pending.selected ? '丢弃所选更改' : '丢弃全部更改'
+})
 const discardDialogEl = ref<HTMLElement | null>(null)
 const discardCancelButton = ref<HTMLButtonElement | null>(null)
 let discardTrigger: HTMLElement | null = null
@@ -296,13 +328,13 @@ async function openDiscardDialog(event: MouseEvent) {
   await showDiscardConfirmation({
     mode: 'bulk',
     files: changesDiscardFiles.value.map(file => ({ ...file })),
+    selected: changesBatchScope.value.selected,
   }, event.currentTarget as HTMLElement)
 }
 
 async function openSingleDiscardDialog(file: GitFile, trigger: HTMLElement) {
   await showDiscardConfirmation({
     mode: 'single',
-    file: { ...file },
     files: [{ ...file }],
   }, trigger)
 }
@@ -441,8 +473,8 @@ async function confirmDiscard() {
   discardTrigger = null
   if (pending.mode === 'bulk') {
     await runBulkAction('discard', 'change', pending.files, trigger)
-  } else if (pending.file) {
-    await runSingleAction('discard', pending.file, trigger)
+  } else {
+    await runSingleAction('discard', pending.files[0], trigger)
   }
 }
 
@@ -481,6 +513,9 @@ async function openMenu(event: MouseEvent | KeyboardEvent, file?: GitFile) {
 function onRowKey(event: KeyboardEvent, file?: GitFile) {
   if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
     void openMenu(event, file)
+  } else if (file && event.code === 'Space' && (event.ctrlKey || event.metaKey || event.shiftKey)) {
+    event.preventDefault()
+    if (!event.repeat) selectForBatch(file, event.shiftKey)
   }
 }
 
@@ -558,7 +593,15 @@ watch([allFiles, () => props.projectPath, () => props.error, () => props.flat], 
 })
 
 watch(() => props.projectPath, () => {
+  batchSelection.value = new Set()
+  batchAnchor = undefined
   if (discardConfirmation.value) closeDiscardDialog(false)
+})
+
+watch(allFiles, files => {
+  const keys = new Set(files.map(fileKey))
+  batchSelection.value = new Set([...batchSelection.value].filter(key => keys.has(key)))
+  if (batchAnchor && !keys.has(batchAnchor)) batchAnchor = undefined
 })
 
 watch(() => props.changes, changes => {
@@ -667,7 +710,7 @@ async function copyDiagnostics() {
         <button class="sc-step" :disabled="!total" title="下一个变更 (Alt+↓)" @click="emit('navigate', 'next')">↓</button>
         <span class="sc-position" :title="`当前第 ${positionText} 个变更文件`">{{ positionText }}</span>
         <span v-if="loading" class="sc-spinner compact" aria-hidden="true"></span>
-        <span class="sc-total">{{ total ? `${total} 个变更` : '无变更' }}</span>
+        <span class="sc-total">{{ selectedForBatchCount ? `已选 ${selectedForBatchCount} 个` : total ? `${total} 个变更` : '无变更' }}</span>
       </div>
 
       <div v-if="noRepo" class="sc-state" tabindex="-1">
@@ -707,10 +750,10 @@ async function copyDiagnostics() {
               v-for="row in stagedRows"
               :key="row.key"
               class="sc-tree-row"
-              :class="{ folder: row.kind === 'folder', flat, selected: row.file && selectedKey === fileKey(row.file) }"
+              :class="{ folder: row.kind === 'folder', flat, selected: row.file && selectedKey === fileKey(row.file), 'batch-selected': row.file && batchSelection.has(fileKey(row.file)) }"
               :style="{ paddingLeft: `${7 + row.depth * 12}px` }"
               :data-path="row.path"
-              @click="onRowClick(row, true)"
+              @click="onRowClick(row, $event)"
             >
               <button
                 class="sc-tree-main"
@@ -718,7 +761,8 @@ async function copyDiagnostics() {
                 :data-workspace-focus-key="`changes:row:${row.key}`"
                 :data-git-file-key="row.file ? fileKey(row.file) : undefined"
                 :aria-haspopup="row.file?.actions?.length ? 'menu' : undefined"
-                :aria-keyshortcuts="row.file?.actions?.length ? 'Shift+F10' : undefined"
+                :aria-keyshortcuts="row.file ? 'Control+Space Meta+Space Shift+Space Shift+F10' : undefined"
+                :aria-pressed="row.file ? batchSelection.has(fileKey(row.file)) : undefined"
                 :aria-expanded="row.file?.actions?.length ? menu?.trigger.dataset.gitFileKey === fileKey(row.file) : undefined"
                 @contextmenu="openMenu($event, row.file)"
                 @keydown="onRowKey($event, row.file)"
@@ -810,10 +854,10 @@ async function copyDiagnostics() {
               v-for="row in changesRows"
               :key="row.key"
               class="sc-tree-row"
-              :class="{ folder: row.kind === 'folder', flat, selected: row.file && selectedKey === fileKey(row.file) }"
+              :class="{ folder: row.kind === 'folder', flat, selected: row.file && selectedKey === fileKey(row.file), 'batch-selected': row.file && batchSelection.has(fileKey(row.file)) }"
               :style="{ paddingLeft: `${7 + row.depth * 12}px` }"
               :data-path="row.path"
-              @click="onRowClick(row, false)"
+              @click="onRowClick(row, $event)"
             >
               <button
                 class="sc-tree-main"
@@ -821,7 +865,8 @@ async function copyDiagnostics() {
                 :data-workspace-focus-key="`changes:row:${row.key}`"
                 :data-git-file-key="row.file ? fileKey(row.file) : undefined"
                 :aria-haspopup="row.file?.actions?.length ? 'menu' : undefined"
-                :aria-keyshortcuts="row.file?.actions?.length ? 'Shift+F10' : undefined"
+                :aria-keyshortcuts="row.file ? 'Control+Space Meta+Space Shift+Space Shift+F10' : undefined"
+                :aria-pressed="row.file ? batchSelection.has(fileKey(row.file)) : undefined"
                 :aria-expanded="row.file?.actions?.length ? menu?.trigger.dataset.gitFileKey === fileKey(row.file) : undefined"
                 @contextmenu="openMenu($event, row.file)"
                 @keydown="onRowKey($event, row.file)"
@@ -894,7 +939,7 @@ async function copyDiagnostics() {
           @keydown="onDiscardDialogKey">
           <header>
             <div>
-              <h2 id="sc-discard-title">{{ discardConfirmation.mode === 'bulk' ? '丢弃全部更改？' : '丢弃此文件的更改？' }}</h2>
+              <h2 id="sc-discard-title">{{ discardTitle }}？</h2>
               <p>{{ discardConfirmation.mode === 'bulk' ? '只影响“更改”分组中的工作区内容' : '只影响该文件的工作区内容' }}</p>
             </div>
           </header>
@@ -903,14 +948,14 @@ async function copyDiagnostics() {
               将永久丢弃 <strong>{{ discardConfirmation.files.length }}</strong> 个文件的工作区更改。已暂存的内容不会受影响。
             </p>
             <p v-else>
-              将永久丢弃 <code class="sc-discard-path" :title="discardConfirmation.file ? fileTitle(discardConfirmation.file) : ''">{{ discardConfirmation.file ? fileTitle(discardConfirmation.file) : '' }}</code> 的工作区更改。已暂存的内容不会受影响。
+              将永久丢弃 <code class="sc-discard-path" :title="fileTitle(discardConfirmation.files[0])">{{ fileTitle(discardConfirmation.files[0]) }}</code> 的工作区更改。已暂存的内容不会受影响。
             </p>
             <p class="sc-discard-warning">此操作无法撤销。</p>
           </div>
           <footer>
             <button ref="discardCancelButton" class="sc-discard-cancel" type="button" @click="closeDiscardDialog(true)">取消</button>
             <button class="sc-discard-confirm" type="button" @click="confirmDiscard">
-              {{ discardConfirmation.mode === 'bulk' ? '丢弃全部' : '丢弃更改' }}
+              {{ discardConfirmation.mode === 'bulk' ? (discardConfirmation.selected ? '丢弃所选' : '丢弃全部') : '丢弃更改' }}
             </button>
           </footer>
         </section>

@@ -137,7 +137,7 @@ test('批量执行部分失败时显示完成数量和失败文件，并刷新�
   await git.runBatch({ action: 'discard', files: [change('a', '.M'), change('b', '.M')] })
   assert.equal(
     git.feedback.value?.message,
-    '丢弃全部更改失败：Git 状态在批量操作过程中发生变化；已完成 1 个，失败文件：b',
+    '批量丢弃更改失败：Git 状态在批量操作过程中发生变化；已完成 1 个，失败文件：b',
   )
   assert.deepEqual(refresh.mock.calls[0].arguments, ['/repo'])
 })

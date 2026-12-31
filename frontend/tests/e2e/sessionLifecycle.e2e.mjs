@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
@@ -965,6 +965,70 @@ async function checkDiffFocus(page, diffRepoPath) {
   }
 }
 
+async function checkGitBatchSelection(page, repo) {
+  const git = (...args) => {
+    const result = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8' })
+    assert.equal(result.status, 0, result.stderr)
+    return result.stdout
+  }
+  const file = path => `[data-git-group="change"] [data-path="${path}"]`
+  const stage = '[data-group-action="stage"]'
+  const discard = '[data-group-action="discard"]'
+  const click = async (selector, modifiers = 0) => {
+    const point = await evaluate(page, `(() => {
+      const button = document.querySelector(${JSON.stringify(selector)})
+      button.scrollIntoView({ block: 'nearest' })
+      const bounds = button.getBoundingClientRect()
+      return { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 }
+    })()`)
+    await page.cdp.send('Input.dispatchMouseEvent', { ...point, type: 'mouseMoved', modifiers })
+    await page.cdp.send('Input.dispatchMouseEvent', { ...point, type: 'mousePressed', button: 'left', clickCount: 1, modifiers })
+    await page.cdp.send('Input.dispatchMouseEvent', { ...point, type: 'mouseReleased', button: 'left', clickCount: 1, modifiers })
+  }
+  const waitTitle = (selector, title) => waitFor(
+    page, `document.querySelector(${JSON.stringify(selector)})?.title === ${JSON.stringify(title)}`,
+  )
+
+  await writeFile(join(repo, 'a.txt'), 'include\n')
+  await writeFile(join(repo, 'b.txt'), 'exclude\n')
+  await openProjectThroughPicker(page, repo)
+  await waitTitle(stage, '暂存全部更改（3）')
+  await page.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 })
+  await waitFor(page, `['${discard}', '${file('tracked.txt')} [data-row-action="discard"]'].every(selector => {
+    const button = document.querySelector(selector)
+    return button && Array.from([button, button.parentElement]).every(element => getComputedStyle(element).opacity === '1')
+  })`)
+  await click(`${file('a.txt')} .sc-tree-main`)
+  await click(`${file('tracked.txt')} .sc-tree-main`, process.platform === 'darwin' ? 4 : 2)
+  await waitTitle(stage, '暂存所选更改（2）')
+  await click(stage)
+  await waitFor(page, `document.querySelector('.sc-action-feedback')?.textContent.includes('已暂存 2 个更改')`)
+  assert.equal(git('diff', '--cached', '--name-only'), 'a.txt\ntracked.txt\n')
+  assert.equal(await readFile(join(repo, 'b.txt'), 'utf8'), 'exclude\n')
+
+  await writeFile(join(repo, 'c.txt'), 'discard\n')
+  await writeFile(join(repo, 'tracked.txt'), 'after stage\n')
+  await click('.pane-heading button[title="刷新 Git 状态"]')
+  await waitTitle(discard, '丢弃全部更改（3）')
+  await click(`${file('c.txt')} .sc-tree-main`)
+  await click(`${file('tracked.txt')} .sc-tree-main`, 8)
+  await waitTitle(discard, '丢弃所选更改（2）')
+  await click(discard)
+  await waitFor(page, `document.querySelector('#sc-discard-title')?.textContent === '丢弃所选更改？'`)
+  await click('.sc-discard-cancel')
+  assert.equal(await readFile(join(repo, 'tracked.txt'), 'utf8'), 'after stage\n')
+  await click(discard)
+  await click('.sc-discard-confirm')
+  await waitFor(page, `document.querySelector('.sc-action-feedback')?.textContent.includes('已丢弃 2 个工作区更改')`)
+  assert.equal(git('status', '--short'), 'A  a.txt\nM  tracked.txt\n?? b.txt\n')
+  assert.equal(await readFile(join(repo, 'tracked.txt'), 'utf8'), 'after\n')
+  assert.equal(await readFile(join(repo, 'b.txt'), 'utf8'), 'exclude\n')
+
+  await evaluate(page, `document.querySelector('.project-tab.active .tab-close')?.click()`)
+  await waitFor(page, `document.querySelectorAll('.project-tab').length === 1`)
+  return true
+}
+
 function readLocalTermsExpression() {
   return `Array.from(document.querySelectorAll('.term-item')).map(item => ({
     key: item.getAttribute('data-term-key'),
@@ -1259,6 +1323,7 @@ try {
   result.checks.terminalConnectionToasts = await checkTerminalConnectionToasts(localTab1)
   result.checks.keyboardShortcuts = await checkKeyboardShortcuts(localTab1)
   result.checks.diffFocus = await checkDiffFocus(localTab1, diffFixtureRepo)
+  result.checks.gitBatchSelection = await checkGitBatchSelection(localTab1, diffFixtureRepo)
   await evaluate(localTab1, `(async () => {
     await fetch('/api/local/projects', {
       method: 'POST',

@@ -66,7 +66,7 @@ test('文件行把打开文件与行内动作拆成独立按钮，并复用丢�
   assert.match(source, /data-row-action="action"/)
   assert.match(source, /inlineRowActions\(row\.file, 'staged'\)/)
   assert.match(source, /inlineRowActions\(row\.file, 'change'\)/)
-  assert.match(source, /丢弃此文件的更改？/)
+  assert.match(source, /丢弃此文件的更改/)
   assert.match(source, /mode: 'single'/)
   assert.match(source, /<div\s+v-for="row in stagedRows"/)
   assert.match(source, /<div\s+v-for="row in changesRows"/)
