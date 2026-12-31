@@ -5,6 +5,7 @@ import type { GitBulkAction, GitFile, GitFileAction } from '../gitTypes'
 import {
   clampMenuPosition,
   gitActionLabels,
+  inlineRowActions,
   resolveStagedGroupDisplay,
   resolveWorktreeSelection,
   selectionKey as fileKey,
@@ -179,6 +180,37 @@ function eligibleBulkFiles(group: 'staged' | 'change', action: GitBulkAction) {
     .map(file => ({ ...file, staged: group === 'staged' }))
 }
 
+function rowActionTitle(action: GitBulkAction) {
+  switch (action) {
+    case 'stage': return '暂存此文件'
+    case 'unstage': return '取消暂存此文件'
+    case 'discard': return '丢弃此文件的工作区更改'
+  }
+}
+
+function rowActionAriaLabel(action: GitBulkAction, file: GitFile) {
+  return `${rowActionTitle(action)}：${file.path}`
+}
+
+function actionIconPaths(action: GitBulkAction) {
+  switch (action) {
+    case 'stage': return ['M8 3v10M3 8h10']
+    case 'unstage': return ['M3 8h10']
+    case 'discard': return [
+      'M4.2 5.3h5.3a3.1 3.1 0 0 1 0 6.2H5.2',
+      'm6.2 2.9-2.5 2.4 2.5 2.5',
+    ]
+  }
+}
+
+function onRowClick(row: VisibleRow, staged: boolean) {
+  if (row.kind === 'folder') {
+    toggleFolder(row.key)
+  } else if (row.file) {
+    emit('select', { ...row.file, staged })
+  }
+}
+
 const stagedUnstageFiles = computed(() => eligibleBulkFiles('staged', 'unstage'))
 const changesStageFiles = computed(() => eligibleBulkFiles('change', 'stage'))
 const changesDiscardFiles = computed(() => eligibleBulkFiles('change', 'discard'))
@@ -224,8 +256,9 @@ watch(() => props.staged.length, async (next, previous) => {
   if (!root) return
   let target: HTMLElement | null = null
   if (focusedPath) {
-    target = [...root.querySelectorAll<HTMLElement>('[data-git-group="change"] .sc-tree-row')]
-      .find(row => row.dataset.path === focusedPath) ?? null
+    const row = [...root.querySelectorAll<HTMLElement>('[data-git-group="change"] .sc-tree-row')]
+      .find(candidate => candidate.dataset.path === focusedPath)
+    target = row?.querySelector<HTMLElement>('.sc-tree-main') ?? null
   }
   target ??= root.querySelector<HTMLElement>('[data-git-group="change"] .sc-group-toggle')
   target ??= document.querySelector<HTMLElement>('.pane-heading button[title="刷新 Git 状态"]')
@@ -237,17 +270,41 @@ function toggleStagedGroup() {
   stagedExpanded.value = !stagedExpanded.value
 }
 
-const discardConfirmation = shallowRef<{ files: GitFile[] } | null>(null)
+type DiscardConfirmation = {
+  mode: 'bulk' | 'single'
+  files: GitFile[]
+  file?: GitFile
+}
+
+const discardConfirmation = shallowRef<DiscardConfirmation | null>(null)
 const discardDialogEl = ref<HTMLElement | null>(null)
 const discardCancelButton = ref<HTMLButtonElement | null>(null)
 let discardTrigger: HTMLElement | null = null
 
-async function openDiscardDialog(event: MouseEvent) {
-  if (props.actionBusy || !changesDiscardFiles.value.length) return
-  discardTrigger = event.currentTarget as HTMLElement
-  discardConfirmation.value = { files: changesDiscardFiles.value.map(file => ({ ...file })) }
+async function showDiscardConfirmation(
+  value: DiscardConfirmation,
+  trigger: HTMLElement | null,
+) {
+  if (props.actionBusy || !value.files.length) return
+  discardTrigger = trigger
+  discardConfirmation.value = value
   await nextTick()
   discardCancelButton.value?.focus({ preventScroll: true })
+}
+
+async function openDiscardDialog(event: MouseEvent) {
+  await showDiscardConfirmation({
+    mode: 'bulk',
+    files: changesDiscardFiles.value.map(file => ({ ...file })),
+  }, event.currentTarget as HTMLElement)
+}
+
+async function openSingleDiscardDialog(file: GitFile, trigger: HTMLElement) {
+  await showDiscardConfirmation({
+    mode: 'single',
+    file: { ...file },
+    files: [{ ...file }],
+  }, trigger)
 }
 
 function closeDiscardDialog(restoreFocus = true) {
@@ -296,8 +353,9 @@ function findRowByKey(root: HTMLElement, key: string) {
 }
 
 function findRowByPath(root: HTMLElement, path: string) {
-  return [...root.querySelectorAll<HTMLElement>('.sc-tree-row[data-path]')]
-    .find(element => element.dataset.path === path) ?? null
+  const row = [...root.querySelectorAll<HTMLElement>('.sc-tree-row[data-path]')]
+    .find(element => element.dataset.path === path)
+  return row?.querySelector<HTMLElement>('.sc-tree-main') ?? null
 }
 
 function focusBulkFallback(root: HTMLElement, group: 'staged' | 'change') {
@@ -349,13 +407,43 @@ function onGroupAction(
   void runBulkAction(action, group, files, event.currentTarget as HTMLElement)
 }
 
-async function confirmDiscardAll() {
+async function runSingleAction(action: GitFileAction, file: GitFile, trigger: HTMLElement | null) {
+  if (props.actionBusy) return
+  const project = props.projectPath
+  const mutation = { action, file }
+  await props.runAction(mutation)
+  await nextTick()
+  const root = rootEl.value
+  if (!root || props.projectPath !== project) return
+  const active = document.activeElement
+  if (trigger?.isConnected && trigger.getAttribute('aria-disabled') !== 'true' && active === trigger) return
+
+  const replacement = resolveWorktreeSelection(allFiles.value, file, mutation)
+  const target = (replacement ? findRowByKey(root, fileKey(replacement)) : null)
+    ?? focusBulkFallback(root, action === 'unstage' ? 'staged' : 'change')
+  target?.focus({ preventScroll: true })
+}
+
+function onRowAction(action: GitBulkAction, file: GitFile, event: MouseEvent) {
+  const trigger = event.currentTarget as HTMLElement
+  if (action === 'discard') {
+    void openSingleDiscardDialog(file, trigger)
+    return
+  }
+  void runSingleAction(action, file, trigger)
+}
+
+async function confirmDiscard() {
   const pending = discardConfirmation.value
   if (!pending) return
   const trigger = discardTrigger
   discardConfirmation.value = null
   discardTrigger = null
-  await runBulkAction('discard', 'change', pending.files, trigger)
+  if (pending.mode === 'bulk') {
+    await runBulkAction('discard', 'change', pending.files, trigger)
+  } else if (pending.file) {
+    await runSingleAction('discard', pending.file, trigger)
+  }
 }
 
 const menu = shallowRef<{ file: GitFile; trigger: HTMLElement } | null>(null)
@@ -452,22 +540,12 @@ function onResize() {
 async function invokeAction(action: GitFileAction) {
   const context = menu.value
   if (!context || props.actionBusy) return
-  const project = props.projectPath
   closeMenu(true)
-  const mutation = { action, file: context.file }
-  await props.runAction(mutation)
-  await nextTick()
-  const root = rootEl.value
-  if (!root || props.projectPath !== project || context.trigger.isConnected) return
-  const active = document.activeElement
-  if (active && active !== document.body && active !== document.documentElement) return
-  const replacement = resolveWorktreeSelection(allFiles.value, context.file, mutation)
-  const row = replacement && [...root.querySelectorAll<HTMLElement>('[data-git-file-key]')]
-    .find(element => element.dataset.gitFileKey === fileKey(replacement))
-  const fallback = root.querySelector<HTMLElement>('[data-git-group="change"] .sc-group-toggle, .sc-error-actions button')
-    ?? root.querySelector<HTMLElement>('.sc-nav')
-  const target = row || fallback
-  target?.focus({ preventScroll: true })
+  if (action === 'discard') {
+    await openSingleDiscardDialog(context.file, context.trigger)
+    return
+  }
+  await runSingleAction(action, context.file, context.trigger)
 }
 
 watch([allFiles, () => props.projectPath, () => props.error, () => props.flat], ([files, path, error, flat], [, previousPath, , previousFlat]) => {
@@ -625,41 +703,68 @@ async function copyDiagnostics() {
             </div>
           </div>
           <div v-if="stagedGroup.rowsVisible" class="sc-tree">
-            <button
+            <div
               v-for="row in stagedRows"
               :key="row.key"
               class="sc-tree-row"
               :class="{ folder: row.kind === 'folder', flat, selected: row.file && selectedKey === fileKey(row.file) }"
               :style="{ paddingLeft: `${7 + row.depth * 12}px` }"
               :data-path="row.path"
-              :data-workspace-focus-key="`changes:row:${row.key}`"
-              :data-git-file-key="row.file ? fileKey(row.file) : undefined"
-              :aria-haspopup="row.file?.actions?.length ? 'menu' : undefined"
-              :aria-keyshortcuts="row.file?.actions?.length ? 'Shift+F10' : undefined"
-              :aria-expanded="row.file?.actions?.length ? menu?.trigger.dataset.gitFileKey === fileKey(row.file) : undefined"
-              type="button"
-              @contextmenu="openMenu($event, row.file)"
-              @keydown="onRowKey($event, row.file)"
-              :title="row.file ? fileTitle(row.file) : row.path"
-              @click="row.kind === 'folder' ? toggleFolder(row.key) : row.file && emit('select', { ...row.file, staged: true })"
+              @click="onRowClick(row, true)"
             >
-              <template v-if="row.kind === 'folder'">
-                <span class="sc-chevron small" :class="{ open: !collapsedDirs.has(row.key) }">›</span>
-                <FileIcon :folder="row.name" :expanded="!collapsedDirs.has(row.key)" />
-                <span class="sc-name">{{ row.name }}</span>
-                <span class="sc-folder-count">{{ row.folder?.fileCount }}</span>
-              </template>
-              <template v-else-if="row.file">
-                <span v-if="!flat" class="sc-chevron small" aria-hidden="true"></span>
-                <FileIcon :path="row.path" />
-                <span v-if="flat" class="sc-file-copy">
-                  <span class="sc-file-name">{{ row.name }}</span>
-                  <span v-if="fileDir(row.path)" class="sc-file-dir">{{ fileDir(row.path) }}</span>
-                </span>
-                <span v-else class="sc-name">{{ row.name }}</span>
-                <span class="sc-glyph" :class="row.file.status" :title="statusText(row.file)">{{ glyph(row.file) }}</span>
-              </template>
-            </button>
+              <button
+                class="sc-tree-main"
+                type="button"
+                :data-workspace-focus-key="`changes:row:${row.key}`"
+                :data-git-file-key="row.file ? fileKey(row.file) : undefined"
+                :aria-haspopup="row.file?.actions?.length ? 'menu' : undefined"
+                :aria-keyshortcuts="row.file?.actions?.length ? 'Shift+F10' : undefined"
+                :aria-expanded="row.file?.actions?.length ? menu?.trigger.dataset.gitFileKey === fileKey(row.file) : undefined"
+                @contextmenu="openMenu($event, row.file)"
+                @keydown="onRowKey($event, row.file)"
+                :title="row.file ? fileTitle(row.file) : row.path"
+              >
+                <template v-if="row.kind === 'folder'">
+                  <span class="sc-chevron small" :class="{ open: !collapsedDirs.has(row.key) }">›</span>
+                  <FileIcon :folder="row.name" :expanded="!collapsedDirs.has(row.key)" />
+                  <span class="sc-name">{{ row.name }}</span>
+                  <span class="sc-folder-count">{{ row.folder?.fileCount }}</span>
+                </template>
+                <template v-else-if="row.file">
+                  <span v-if="!flat" class="sc-chevron small" aria-hidden="true"></span>
+                  <FileIcon :path="row.path" />
+                  <span v-if="flat" class="sc-file-copy">
+                    <span class="sc-file-name">{{ row.name }}</span>
+                    <span v-if="fileDir(row.path)" class="sc-file-dir">{{ fileDir(row.path) }}</span>
+                  </span>
+                  <span v-else class="sc-name">{{ row.name }}</span>
+                  <span class="sc-glyph" :class="row.file.status" :title="statusText(row.file)">{{ glyph(row.file) }}</span>
+                </template>
+              </button>
+              <div
+                v-if="row.file && inlineRowActions(row.file, 'staged').length"
+                class="sc-row-actions"
+                role="group"
+                :aria-label="`${row.file.path} 操作`"
+                @click.stop
+              >
+                <button
+                  v-for="action in inlineRowActions(row.file, 'staged')"
+                  :key="action"
+                  class="sc-row-action"
+                  type="button"
+                  :data-row-action="action"
+                  :aria-disabled="actionBusy"
+                  :title="rowActionTitle(action)"
+                  :aria-label="rowActionAriaLabel(action, row.file)"
+                  @click.stop="onRowAction(action, row.file, $event)"
+                >
+                  <svg class="sc-group-action-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                    <path v-for="(path, index) in actionIconPaths(action)" :key="index" :d="path" />
+                  </svg>
+                </button>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -701,41 +806,69 @@ async function copyDiagnostics() {
             </div>
           </div>
           <div v-if="changesExpanded && changesRows.length" class="sc-tree">
-            <button
+            <div
               v-for="row in changesRows"
               :key="row.key"
               class="sc-tree-row"
               :class="{ folder: row.kind === 'folder', flat, selected: row.file && selectedKey === fileKey(row.file) }"
               :style="{ paddingLeft: `${7 + row.depth * 12}px` }"
               :data-path="row.path"
-              :data-workspace-focus-key="`changes:row:${row.key}`"
-              :data-git-file-key="row.file ? fileKey(row.file) : undefined"
-              :aria-haspopup="row.file?.actions?.length ? 'menu' : undefined"
-              :aria-keyshortcuts="row.file?.actions?.length ? 'Shift+F10' : undefined"
-              :aria-expanded="row.file?.actions?.length ? menu?.trigger.dataset.gitFileKey === fileKey(row.file) : undefined"
-              type="button"
-              @contextmenu="openMenu($event, row.file)"
-              @keydown="onRowKey($event, row.file)"
-              :title="row.file ? fileTitle(row.file) : row.path"
-              @click="row.kind === 'folder' ? toggleFolder(row.key) : row.file && emit('select', { ...row.file, staged: false })"
+              @click="onRowClick(row, false)"
             >
-              <template v-if="row.kind === 'folder'">
-                <span class="sc-chevron small" :class="{ open: !collapsedDirs.has(row.key) }">›</span>
-                <FileIcon :folder="row.name" :expanded="!collapsedDirs.has(row.key)" />
-                <span class="sc-name">{{ row.name }}</span>
-                <span class="sc-folder-count">{{ row.folder?.fileCount }}</span>
-              </template>
-              <template v-else-if="row.file">
-                <span v-if="!flat" class="sc-chevron small" aria-hidden="true"></span>
-                <FileIcon :path="row.path" />
-                <span v-if="flat" class="sc-file-copy">
-                  <span class="sc-file-name">{{ row.name }}</span>
-                  <span v-if="fileDir(row.path)" class="sc-file-dir">{{ fileDir(row.path) }}</span>
-                </span>
-                <span v-else class="sc-name">{{ row.name }}</span>
-                <span class="sc-glyph" :class="row.file.status" :title="statusText(row.file)">{{ glyph(row.file) }}</span>
-              </template>
-            </button>
+              <button
+                class="sc-tree-main"
+                type="button"
+                :data-workspace-focus-key="`changes:row:${row.key}`"
+                :data-git-file-key="row.file ? fileKey(row.file) : undefined"
+                :aria-haspopup="row.file?.actions?.length ? 'menu' : undefined"
+                :aria-keyshortcuts="row.file?.actions?.length ? 'Shift+F10' : undefined"
+                :aria-expanded="row.file?.actions?.length ? menu?.trigger.dataset.gitFileKey === fileKey(row.file) : undefined"
+                @contextmenu="openMenu($event, row.file)"
+                @keydown="onRowKey($event, row.file)"
+                :title="row.file ? fileTitle(row.file) : row.path"
+              >
+                <template v-if="row.kind === 'folder'">
+                  <span class="sc-chevron small" :class="{ open: !collapsedDirs.has(row.key) }">›</span>
+                  <FileIcon :folder="row.name" :expanded="!collapsedDirs.has(row.key)" />
+                  <span class="sc-name">{{ row.name }}</span>
+                  <span class="sc-folder-count">{{ row.folder?.fileCount }}</span>
+                </template>
+                <template v-else-if="row.file">
+                  <span v-if="!flat" class="sc-chevron small" aria-hidden="true"></span>
+                  <FileIcon :path="row.path" />
+                  <span v-if="flat" class="sc-file-copy">
+                    <span class="sc-file-name">{{ row.name }}</span>
+                    <span v-if="fileDir(row.path)" class="sc-file-dir">{{ fileDir(row.path) }}</span>
+                  </span>
+                  <span v-else class="sc-name">{{ row.name }}</span>
+                  <span class="sc-glyph" :class="row.file.status" :title="statusText(row.file)">{{ glyph(row.file) }}</span>
+                </template>
+              </button>
+              <div
+                v-if="row.file && inlineRowActions(row.file, 'change').length"
+                class="sc-row-actions"
+                role="group"
+                :aria-label="`${row.file.path} 操作`"
+                @click.stop
+              >
+                <button
+                  v-for="action in inlineRowActions(row.file, 'change')"
+                  :key="action"
+                  class="sc-row-action"
+                  :class="{ discard: action === 'discard' }"
+                  type="button"
+                  :data-row-action="action"
+                  :aria-disabled="actionBusy"
+                  :title="rowActionTitle(action)"
+                  :aria-label="rowActionAriaLabel(action, row.file)"
+                  @click.stop="onRowAction(action, row.file, $event)"
+                >
+                  <svg class="sc-group-action-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                    <path v-for="(path, index) in actionIconPaths(action)" :key="index" :d="path" />
+                  </svg>
+                </button>
+              </div>
+            </div>
           </div>
           <p v-else-if="!changes.length" class="sc-group-empty">没有工作区更改</p>
         </section>
@@ -761,17 +894,24 @@ async function copyDiagnostics() {
           @keydown="onDiscardDialogKey">
           <header>
             <div>
-              <h2 id="sc-discard-title">丢弃全部更改？</h2>
-              <p>只影响“更改”分组中的工作区内容</p>
+              <h2 id="sc-discard-title">{{ discardConfirmation.mode === 'bulk' ? '丢弃全部更改？' : '丢弃此文件的更改？' }}</h2>
+              <p>{{ discardConfirmation.mode === 'bulk' ? '只影响“更改”分组中的工作区内容' : '只影响该文件的工作区内容' }}</p>
             </div>
           </header>
           <div id="sc-discard-description" class="sc-discard-copy">
-            <p>将永久丢弃 <strong>{{ discardConfirmation.files.length }}</strong> 个文件的工作区更改。已暂存的内容不会受影响。</p>
+            <p v-if="discardConfirmation.mode === 'bulk'">
+              将永久丢弃 <strong>{{ discardConfirmation.files.length }}</strong> 个文件的工作区更改。已暂存的内容不会受影响。
+            </p>
+            <p v-else>
+              将永久丢弃 <code class="sc-discard-path" :title="discardConfirmation.file ? fileTitle(discardConfirmation.file) : ''">{{ discardConfirmation.file ? fileTitle(discardConfirmation.file) : '' }}</code> 的工作区更改。已暂存的内容不会受影响。
+            </p>
             <p class="sc-discard-warning">此操作无法撤销。</p>
           </div>
           <footer>
             <button ref="discardCancelButton" class="sc-discard-cancel" type="button" @click="closeDiscardDialog(true)">取消</button>
-            <button class="sc-discard-confirm" type="button" @click="confirmDiscardAll">丢弃全部</button>
+            <button class="sc-discard-confirm" type="button" @click="confirmDiscard">
+              {{ discardConfirmation.mode === 'bulk' ? '丢弃全部' : '丢弃更改' }}
+            </button>
           </footer>
         </section>
       </div>

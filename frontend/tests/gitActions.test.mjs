@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { effectScope, ref } from 'vue'
-import { clampMenuPosition, resolveWorktreeSelection, worktreeFiles } from '../src/gitChangesState.ts'
+import { clampMenuPosition, inlineRowActions, resolveWorktreeSelection, worktreeFiles } from '../src/gitChangesState.ts'
 import { useGitFileActions } from '../src/useGitFileActions.ts'
 
 const change = (path, code = '??', origPath = null) => ({ path, code, origPath })
@@ -22,6 +22,17 @@ test('批量操作只为受影响的选中项切换分组，其他选择保持�
   assert.equal(resolveWorktreeSelection(both, working, { action: 'stage', files: [working] }), index)
   assert.equal(resolveWorktreeSelection(both, index, { action: 'unstage', files: [index] }), working)
   assert.equal(resolveWorktreeSelection(both, other, { action: 'stage', files: [working] }), other)
+})
+
+test('文件行只显示当前状态允许且与分组对应的单文件动作', () => {
+  const working = { ...change('edited', '.M'), actions: ['discard', 'stage', 'ignore'] }
+  const conflicted = { ...change('conflict', 'UU'), actions: ['stage'] }
+  const staged = { ...change('new', 'A.'), staged: true, actions: ['unstage'] }
+  assert.deepEqual(inlineRowActions(working, 'change'), ['stage', 'discard'])
+  assert.deepEqual(inlineRowActions(conflicted, 'change'), ['stage'])
+  assert.deepEqual(inlineRowActions(staged, 'staged'), ['unstage'])
+  assert.deepEqual(inlineRowActions({ ...change('link', '??'), actions: [] }, 'change'), [])
+  assert.deepEqual(inlineRowActions(undefined, 'change'), [])
 })
 
 test('撤销后清除消失的选择，取消暂存重命名后可选中原路径', () => {

@@ -36,6 +36,13 @@ export function worktreeFiles(staged: GitFile[], changes: GitFile[]) {
   ]
 }
 
+export function inlineRowActions(file: GitFile | undefined, group: 'staged' | 'change'): GitBulkAction[] {
+  if (!file?.actions?.length) return []
+  const available = new Set(file.actions)
+  const actions: GitBulkAction[] = group === 'staged' ? ['unstage'] : ['stage', 'discard']
+  return actions.filter(action => available.has(action))
+}
+
 export function mutationAffectsSelection(mutation: WorktreeMutation, current: GitFile) {
   if ('file' in mutation) return selectionKey(current) === selectionKey(mutation.file)
   return mutation.files.some(file =>

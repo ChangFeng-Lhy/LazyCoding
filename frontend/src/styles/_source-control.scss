@@ -693,13 +693,16 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .sc-group-actions {
+  .sc-group-actions,
+  .sc-row-actions {
     opacity: 0;
     transform: translateX(2px);
   }
 
   .sc-group-head:hover .sc-group-actions,
-  .sc-group-head:focus-within .sc-group-actions {
+  .sc-group-head:focus-within .sc-group-actions,
+  .sc-tree-row:hover .sc-row-actions,
+  .sc-tree-row:focus-within .sc-row-actions {
     opacity: 1;
     transform: none;
   }
@@ -758,13 +761,12 @@
   align-items: center;
   gap: 4px;
   padding-top: 0;
-  padding-right: 5px;
+  padding-right: 2px;
   padding-bottom: 0;
   border: 0;
   border-radius: 2px;
   background: transparent;
   color: #c4ceca;
-  text-align: left;
   cursor: pointer;
 
   &:hover {
@@ -796,6 +798,70 @@
     color: inherit;
     font: 12px system-ui, sans-serif;
   }
+}
+
+.sc-tree-main {
+  min-width: 0;
+  height: 22px;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sc-tree-main:focus-visible {
+  outline: 1px solid #4b9bd8;
+  outline-offset: -1px;
+}
+
+.sc-row-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  margin-left: 1px;
+  transition: opacity .12s ease, transform .12s ease;
+}
+
+.sc-row-action {
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: #899697;
+  cursor: pointer;
+}
+
+.sc-row-action:hover:not([aria-disabled="true"]) {
+  background: #2b3438;
+  color: #e5ebe8;
+}
+
+.sc-row-action.discard:hover:not([aria-disabled="true"]) {
+  color: #d77a6f;
+}
+
+.sc-row-action:focus-visible {
+  outline: 1px solid #4b9bd8;
+  outline-offset: -2px;
+  color: #e5ebe8;
+}
+
+.sc-row-action[aria-disabled="true"] {
+  opacity: .32;
+  cursor: default;
 }
 
 .sc-tree-row .file-type-icon {
@@ -1318,6 +1384,7 @@
   .zone-chevron,
   .history-chevron,
   .sc-group-actions,
+  .sc-row-actions,
   .sc-spinner {
     animation: none !important;
     transition: none !important;
@@ -1350,6 +1417,15 @@
 .sc-discard-copy strong {
   color: #f3f7f5;
   font: 700 12px var(--mono);
+}
+
+.sc-discard-path {
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: #192125;
+  color: #edf3f0;
+  font: 11px var(--mono);
+  overflow-wrap: anywhere;
 }
 
 .sc-discard-warning {
